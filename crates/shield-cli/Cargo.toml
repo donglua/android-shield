@@ -1,0 +1,14 @@
+[package]
+name = "shield-cli"
+description = "Command-line entry point for the android-shield protection pipeline"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "shield-cli"
+path = "src/main.rs"
+
+[dependencies]
+shield-apk = { path = "../shield-apk" }
+shield-core = { path = "../shield-core" }
+shield-dex = { path = "../shield-dex" }

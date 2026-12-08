@@ -1,0 +1,8 @@
+[package]
+name = "shield-apk"
+description = "Pure Rust APK workspace, aligned repacker, and v2/v3 signer"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"

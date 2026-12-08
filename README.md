@@ -38,3 +38,19 @@ android-shield/
 ```
 
 > 本地分阶段实施手册位于 `.local/` 目录（已在 `.gitignore` 中忽略，不随仓库提交）。
+
+## 当前状态
+
+已完成 Phase 1 里程碑 1.1：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换、基础 `VReg` / 算术 / 比较 / 分支解释器、桌面端 Mock JNI CTest 与跨语言 Golden 校验；`vmp-bridge.dex`、双 ABI `.so` 预编译以及 `protect`、`inspect`、`verify` 等加固流水线将在后续里程碑实现。
+
+## 本地构建检查
+
+```bash
+# 协议一致性校验与跨语言 Golden 验证（Rust -> C++）
+./scripts/verify-cross-lang.sh
+
+# 单独更新/校验单源协议产物
+./scripts/gen-protocol.sh --check
+```
+
+Android `.so` 交叉编译与 `vmp-bridge.dex` 构建脚本将在后续接入 NDK 工具链时加入。

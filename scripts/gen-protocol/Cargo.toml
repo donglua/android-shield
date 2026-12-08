@@ -1,0 +1,11 @@
+[package]
+name = "shield-gen-protocol"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "gen-protocol"
+path = "src/main.rs"

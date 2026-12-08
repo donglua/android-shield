@@ -1,0 +1,76 @@
+# Single-source SHLD contract. Rust and C++ definitions will be generated from
+# this file; handwritten protocol constants must not diverge from these values.
+
+spec_version = 1
+endianness = "little"
+
+[container]
+magic = "SHLD"
+format_version = 1
+header_size = 32
+section_directory_entry_size = 32
+
+[crypto]
+algorithm = "chacha20-poly1305"
+algorithm_id = 1
+nonce_size = 12
+auth_tag_size = 16
+
+[sections]
+vmp_isa = 0x0001
+vmp_pools = 0x0002
+vmp_methods = 0x0003
+
+[bridge]
+class_name = "com.shield.rt.VmpRuntime"
+class_descriptor = "Lcom/shield/rt/VmpRuntime;"
+native_library = "shield"
+payload_path = "assets/shield.dat"
+
+[value_kind]
+obj = 0
+bool = 1
+byte = 2
+char = 3
+short = 4
+int = 5
+long = 6
+float = 7
+double = 8
+void = 9
+
+[branch_condition]
+EQ = 0
+NE = 1
+LT = 2
+GE = 3
+LE = 4
+GT = 5
+
+# Canonical opcodes needed by the first cross-language interpreter slice.
+# The complete ISA is added here before either endpoint implements it.
+[opcodes]
+NOP = 0x00
+MOVE_32 = 0x01
+MOVE_64 = 0x02
+MOVE_OBJ = 0x03
+CONST_32 = 0x04
+CONST_64 = 0x05
+CONST_NULL = 0x06
+CONST_STR = 0x07
+CONST_CLASS = 0x08
+RETURN_VOID = 0x10
+RETURN_32 = 0x11
+RETURN_64 = 0x12
+RETURN_OBJ = 0x13
+GOTO = 0x14
+IF_I32 = 0x15
+IF_I32Z = 0x16
+IF_OBJ = 0x17
+IF_OBJZ = 0x18
+SWITCH = 0x19
+THROW = 0x1A
+MOVE_EXC = 0x1B
+ADD_I32 = 0x20
+SUB_I32 = 0x21
+MUL_I32 = 0x22

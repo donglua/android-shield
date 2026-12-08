@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/shield-core",
+    "crates/shield-dex",
+    "crates/shield-apk",
+    "crates/shield-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

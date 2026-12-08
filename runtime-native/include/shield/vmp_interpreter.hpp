@@ -1,0 +1,83 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include <jni.h>
+#include <shield/container/shld_container.hpp>
+#include <shield/status.hpp>
+#include <shld_isa.h>
+
+namespace shield {
+
+struct VReg {
+    std::uint64_t raw = 0;
+    std::uint8_t kind = shld::value_kind::INT;
+    bool is_ref = false;
+    jobject ref_handle = nullptr;
+    std::uint32_t alias_id = 0;
+
+    std::int32_t as_i32() const noexcept {
+        return static_cast<std::int32_t>(static_cast<std::uint32_t>(raw & 0xffffffffull));
+    }
+
+    std::uint32_t as_u32() const noexcept {
+        return static_cast<std::uint32_t>(raw & 0xffffffffull);
+    }
+
+    void set_i32(std::int32_t value) noexcept {
+        raw = static_cast<std::uint64_t>(static_cast<std::uint32_t>(value));
+        kind = shld::value_kind::INT;
+        is_ref = false;
+        ref_handle = nullptr;
+        alias_id = 0;
+    }
+
+    void set_u32(std::uint32_t value) noexcept {
+        raw = static_cast<std::uint64_t>(value);
+        kind = shld::value_kind::INT;
+        is_ref = false;
+        ref_handle = nullptr;
+        alias_id = 0;
+    }
+
+    void set_ref(jobject handle, std::uint32_t alias = 0) noexcept {
+        raw = 0;
+        kind = shld::value_kind::OBJ;
+        is_ref = true;
+        ref_handle = handle;
+        alias_id = alias;
+    }
+};
+
+struct ExecuteResult {
+    Status status = Status::kOk;
+    std::uint8_t ret_kind = shld::value_kind::VOID;
+    std::int32_t i32_value = 0;
+    std::size_t steps_executed = 0;
+};
+
+class VmpInterpreter final {
+public:
+    static constexpr std::size_t kDefaultMaxSteps = 1000000;
+
+    VmpInterpreter() noexcept = default;
+
+    Status execute(const container::VmpProgram& program,
+                   std::uint32_t method_id,
+                   const std::int32_t* args,
+                   std::size_t arg_count,
+                   ExecuteResult& result,
+                   JNIEnv* env = nullptr,
+                   std::size_t max_steps = kDefaultMaxSteps) const noexcept;
+
+    Status execute_jni(JNIEnv* env,
+                       const container::VmpProgram& program,
+                       std::uint32_t method_id,
+                       jobject thiz,
+                       jobjectArray args,
+                       ExecuteResult& result,
+                       std::size_t max_steps = kDefaultMaxSteps) const noexcept;
+};
+
+}  // namespace shield

@@ -1,0 +1,8 @@
+[package]
+name = "shield-dex"
+description = "Pure Rust DEX parser, mutator, and Dex-VMP extraction pass"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"

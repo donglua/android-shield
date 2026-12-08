@@ -1,0 +1,317 @@
+#include <shield/container/shld_container.hpp>
+
+#include <cstring>
+
+namespace shield::container {
+namespace {
+
+inline std::uint16_t read_u16_le(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint16_t>(p[0]) |
+           (static_cast<std::uint16_t>(p[1]) << 8);
+}
+
+inline std::uint32_t read_u32_le(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) |
+           (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) |
+           (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+bool checked_range(std::size_t offset, std::size_t len, std::size_t total) noexcept {
+    return offset <= total && len <= total - offset;
+}
+
+Status parse_isa_section(const DecryptedSection& section, VmpIsaTable& out) noexcept {
+    if (section.plaintext.size() != 256) {
+        return Status::kInvalidSection;
+    }
+    std::array<bool, 256> seen{};
+    for (std::size_t i = 0; i < 256; ++i) {
+        const std::uint8_t canonical = section.plaintext[i];
+        if (seen[canonical]) {
+            return Status::kInvalidSection;
+        }
+        seen[canonical] = true;
+        out.decode_table[i] = canonical;
+    }
+    return Status::kOk;
+}
+
+Status parse_pools_section(const DecryptedSection& section, VmpPoolsHeader& out) noexcept {
+    const auto& bytes = section.plaintext;
+    if (bytes.size() < kPoolHeaderSize) {
+        return Status::kInvalidSection;
+    }
+    const std::uint8_t* p = bytes.data();
+    out.string_count = read_u32_le(p + 0);
+    out.type_count = read_u32_le(p + 4);
+    out.field_count = read_u32_le(p + 8);
+    out.method_count = read_u32_le(p + 12);
+    out.string_tbl_off = read_u32_le(p + 16);
+    out.type_tbl_off = read_u32_le(p + 20);
+    out.field_tbl_off = read_u32_le(p + 24);
+    out.method_tbl_off = read_u32_le(p + 28);
+    out.param_kinds_off = read_u32_le(p + 32);
+    out.param_kinds_len = read_u32_le(p + 36);
+    out.str_blob_off = read_u32_le(p + 40);
+    out.str_blob_len = read_u32_le(p + 44);
+
+    if (out.string_tbl_off < kPoolHeaderSize || out.type_tbl_off < kPoolHeaderSize ||
+        out.field_tbl_off < kPoolHeaderSize || out.method_tbl_off < kPoolHeaderSize ||
+        out.param_kinds_off < kPoolHeaderSize || out.str_blob_off < kPoolHeaderSize) {
+        return Status::kInvalidSection;
+    }
+    if (!checked_range(out.string_tbl_off, static_cast<std::size_t>(out.string_count) * 8u,
+                       bytes.size()) ||
+        !checked_range(out.type_tbl_off, static_cast<std::size_t>(out.type_count) * 8u,
+                       bytes.size()) ||
+        !checked_range(out.field_tbl_off, static_cast<std::size_t>(out.field_count) * 16u,
+                       bytes.size()) ||
+        !checked_range(out.method_tbl_off, static_cast<std::size_t>(out.method_count) * 24u,
+                       bytes.size()) ||
+        !checked_range(out.param_kinds_off, out.param_kinds_len, bytes.size()) ||
+        !checked_range(out.str_blob_off, out.str_blob_len, bytes.size())) {
+        return Status::kInvalidSection;
+    }
+    return Status::kOk;
+}
+
+Status parse_methods_section(const DecryptedSection& section, VmpMethodsTable& out) noexcept {
+    const auto& bytes = section.plaintext;
+    if (bytes.size() < kMethodsHeaderSize) {
+        return Status::kInvalidSection;
+    }
+    const std::uint8_t* p = bytes.data();
+    out.method_count = read_u32_le(p + 0);
+    out.dir_off = read_u32_le(p + 4);
+    out.param_kinds_off = read_u32_le(p + 8);
+    out.param_kinds_len = read_u32_le(p + 12);
+    out.code_blob_off = read_u32_le(p + 16);
+    out.code_blob_len = read_u32_le(p + 20);
+    out.try_blob_off = read_u32_le(p + 24);
+    out.try_entry_count = read_u32_le(p + 28);
+
+    const std::size_t dir_bytes = static_cast<std::size_t>(out.method_count) * kMethodMetaSize;
+    const std::size_t try_bytes = static_cast<std::size_t>(out.try_entry_count) * kTryEntrySize;
+    if (out.dir_off < kMethodsHeaderSize ||
+        !checked_range(out.dir_off, dir_bytes, bytes.size()) ||
+        !checked_range(out.param_kinds_off, out.param_kinds_len, bytes.size()) ||
+        !checked_range(out.code_blob_off, out.code_blob_len, bytes.size()) ||
+        !checked_range(out.try_blob_off, try_bytes, bytes.size())) {
+        return Status::kInvalidSection;
+    }
+
+    out.methods.clear();
+    out.methods.reserve(out.method_count);
+    for (std::uint32_t i = 0; i < out.method_count; ++i) {
+        const std::uint8_t* m =
+            bytes.data() + out.dir_off + static_cast<std::size_t>(i) * kMethodMetaSize;
+        MethodMeta meta;
+        meta.declaring_class_idx = read_u32_le(m + 0);
+        meta.code_off = read_u32_le(m + 4);
+        meta.code_len = read_u32_le(m + 8);
+        meta.try_start_idx = read_u32_le(m + 12);
+        meta.param_kinds_rel_off = read_u32_le(m + 16);
+        meta.registers_size = read_u16_le(m + 20);
+        meta.ins_size = read_u16_le(m + 22);
+        meta.try_count = read_u16_le(m + 24);
+        meta.flags = read_u16_le(m + 26);
+        meta.ret_kind = m[28];
+        meta.param_count = m[29];
+        meta.reserved = read_u16_le(m + 30);
+
+        if (meta.registers_size > kMaxVmpRegisters || meta.ins_size > meta.registers_size) {
+            return Status::kInvalidSection;
+        }
+        if (!checked_range(meta.code_off, meta.code_len, out.code_blob_len)) {
+            return Status::kInvalidSection;
+        }
+        if (!checked_range(meta.try_start_idx, meta.try_count, out.try_entry_count)) {
+            return Status::kInvalidSection;
+        }
+        if (!checked_range(meta.param_kinds_rel_off, meta.param_count, out.param_kinds_len)) {
+            return Status::kInvalidSection;
+        }
+        out.methods.push_back(meta);
+    }
+
+    out.param_kinds.assign(bytes.begin() + out.param_kinds_off,
+                           bytes.begin() + out.param_kinds_off + out.param_kinds_len);
+    out.code_blob.assign(bytes.begin() + out.code_blob_off,
+                         bytes.begin() + out.code_blob_off + out.code_blob_len);
+
+    out.tries.clear();
+    out.tries.reserve(out.try_entry_count);
+    for (std::uint32_t i = 0; i < out.try_entry_count; ++i) {
+        const std::uint8_t* t =
+            bytes.data() + out.try_blob_off + static_cast<std::size_t>(i) * kTryEntrySize;
+        TryEntry entry;
+        entry.start_pc = read_u32_le(t + 0);
+        entry.end_pc = read_u32_le(t + 4);
+        entry.handler_pc = read_u32_le(t + 8);
+        entry.catch_type_idx = read_u32_le(t + 12);
+        out.tries.push_back(entry);
+    }
+
+    return Status::kOk;
+}
+
+}  // namespace
+
+const DecryptedSection* ShldContainer::find_section(std::uint16_t section_type) const noexcept {
+    for (const auto& section : sections) {
+        if (section.section_type == section_type) {
+            return &section;
+        }
+    }
+    return nullptr;
+}
+
+const MethodMeta* VmpMethodsTable::find_method(std::uint32_t method_id) const noexcept {
+    if (method_id >= methods.size()) {
+        return nullptr;
+    }
+    return &methods[method_id];
+}
+
+Status parse_and_decrypt_shld(
+    const std::uint8_t* data,
+    std::size_t size,
+    const std::array<std::uint8_t, crypto::kKeySize>& key,
+    ShldContainer& out) noexcept {
+    out.sections.clear();
+    if (data == nullptr) {
+        return Status::kInvalidArgument;
+    }
+    if (size < shld::container::HEADER_SIZE) {
+        return Status::kTruncatedInput;
+    }
+    if (std::memcmp(data, shld::container::MAGIC.data(), shld::container::MAGIC.size()) != 0) {
+        return Status::kInvalidMagic;
+    }
+
+    FileHeader header;
+    header.version = read_u16_le(data + 4);
+    if (header.version != shld::container::FORMAT_VERSION) {
+        return Status::kUnsupportedVersion;
+    }
+    header.flags = read_u16_le(data + 6);
+    header.section_count = read_u16_le(data + 8);
+    header.reserved = read_u16_le(data + 10);
+    if (header.reserved != 0) {
+        return Status::kMalformedContainer;
+    }
+    std::memcpy(header.base_nonce.data(), data + 12, crypto::kNonceSize);
+    std::memcpy(header.salt.data(), data + 24, 4);
+    header.header_flags = read_u32_le(data + 28);
+
+    const std::size_t dir_bytes =
+        static_cast<std::size_t>(header.section_count) * shld::container::SECTION_DIRECTORY_ENTRY_SIZE;
+    const std::size_t dir_end = shld::container::HEADER_SIZE + dir_bytes;
+    if (size < dir_end) {
+        return Status::kTruncatedInput;
+    }
+
+    out.header = header;
+    out.sections.reserve(header.section_count);
+
+    for (std::uint16_t idx = 0; idx < header.section_count; ++idx) {
+        const std::size_t entry_pos =
+            shld::container::HEADER_SIZE +
+            static_cast<std::size_t>(idx) * shld::container::SECTION_DIRECTORY_ENTRY_SIZE;
+        const std::uint8_t* entry = data + entry_pos;
+
+        const std::uint16_t section_type = read_u16_le(entry + 0);
+        const std::uint8_t crypto_id = entry[2];
+        const std::uint8_t flags = entry[3];
+        const std::uint32_t offset = read_u32_le(entry + 4);
+        const std::uint32_t raw_size = read_u32_le(entry + 8);
+        const std::uint32_t enc_size = read_u32_le(entry + 12);
+
+        if (crypto_id != shld::crypto::ALGORITHM_ID) {
+            out.sections.clear();
+            return Status::kUnsupportedCrypto;
+        }
+        if (raw_size != enc_size) {
+            out.sections.clear();
+            return Status::kMalformedContainer;
+        }
+        if (offset < dir_end || !checked_range(offset, enc_size, size)) {
+            out.sections.clear();
+            return Status::kMalformedContainer;
+        }
+
+        std::array<std::uint8_t, crypto::kTagSize> tag{};
+        std::memcpy(tag.data(), entry + 16, crypto::kTagSize);
+
+        // AAD = header[0..32] || directory_entry[0..16]
+        std::array<std::uint8_t, 48> aad{};
+        std::memcpy(aad.data(), data, shld::container::HEADER_SIZE);
+        std::memcpy(aad.data() + shld::container::HEADER_SIZE, entry, 16);
+
+        const auto section_nonce =
+            crypto::derive_section_nonce(header.base_nonce, static_cast<std::uint32_t>(idx));
+
+        DecryptedSection decrypted;
+        decrypted.section_type = section_type;
+        decrypted.flags = flags;
+        const Status dec_status = crypto::chacha20_poly1305_decrypt(
+            key,
+            section_nonce,
+            aad.data(),
+            aad.size(),
+            data + offset,
+            enc_size,
+            tag,
+            decrypted.plaintext);
+        if (dec_status != Status::kOk) {
+            out.sections.clear();
+            return dec_status;
+        }
+        if (decrypted.plaintext.size() != raw_size) {
+            out.sections.clear();
+            return Status::kMalformedContainer;
+        }
+        out.sections.push_back(std::move(decrypted));
+    }
+
+    return Status::kOk;
+}
+
+Status load_vmp_program(const ShldContainer& container, VmpProgram& out) noexcept {
+    const DecryptedSection* isa_sec = container.find_section(shld::section::VMP_ISA);
+    const DecryptedSection* pools_sec = container.find_section(shld::section::VMP_POOLS);
+    const DecryptedSection* methods_sec = container.find_section(shld::section::VMP_METHODS);
+    if (isa_sec == nullptr || pools_sec == nullptr || methods_sec == nullptr) {
+        return Status::kInvalidSection;
+    }
+
+    Status status = parse_isa_section(*isa_sec, out.isa);
+    if (status != Status::kOk) {
+        return status;
+    }
+    status = parse_pools_section(*pools_sec, out.pools);
+    if (status != Status::kOk) {
+        return status;
+    }
+    status = parse_methods_section(*methods_sec, out.methods);
+    if (status != Status::kOk) {
+        return status;
+    }
+    return Status::kOk;
+}
+
+Status load_vmp_program_from_bytes(
+    const std::uint8_t* data,
+    std::size_t size,
+    const std::array<std::uint8_t, crypto::kKeySize>& key,
+    VmpProgram& out) noexcept {
+    ShldContainer container;
+    Status status = parse_and_decrypt_shld(data, size, key, container);
+    if (status != Status::kOk) {
+        return status;
+    }
+    return load_vmp_program(container, out);
+}
+
+}  // namespace shield::container
