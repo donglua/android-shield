@@ -63,7 +63,7 @@ flowchart TD
 
 ### 3.2 单源协议契约与 `SHLD` TLV 容器
 
-为防止 Rust 主机端与 C/C++ 设备端之间出现二进制格式漂移，所有协议常量、Section 类型、加密算法 ID 与规范 Opcode 编号统一维护在 `protocol/shld_spec.toml`，通过代码生成脚本同步产出 Rust 模块与 C/C++ 头文件，并由跨语言 Golden 测试向量持续校验。
+为防止 Rust 主机端与 C/C++ 设备端之间出现二进制格式漂移，所有协议常量、Section 类型、加密算法 ID 与规范 Opcode 编号统一维护在 `protocol/shld_spec.toml`，通过代码生成脚本同步产出 Rust 模块（`crates/shield-core/src/shld/isa.rs`）与 C/C++ 头文件（`runtime-native/include/shld_isa.h`），并由跨语言 Golden 测试向量持续校验。
 
 `SHLD` 载荷文件统一使用 Little-Endian 字节序，采用 **ChaCha20-Poly1305（AEAD）** 对各 Section 独立加密与认证，同时将 `File Header` 与对应 `Section Directory` 元数据纳入 Poly1305 的 **AAD（附加认证数据）**，防止载荷内容或目录偏移被恶意篡改：
 

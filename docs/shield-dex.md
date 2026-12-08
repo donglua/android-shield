@@ -1,71 +1,90 @@
 # `shield-dex` 技术规格说明书
 
-本文档定义纯 Rust DEX 解析、字节码抽取、Stub 替换与外科手术式写回引擎 `shield-dex` 的内部结构、二进制不变量、重映射规则与验证标准。总体上下文见 [系统总体架构](architecture.md)。
+本文档定义纯 Rust DEX 解析、规则匹配、VMP 字节码降级、Stub 替换、`SHLD` 载荷编码与外科手术式写回引擎 `crates/shield-dex` 的完整技术规格，覆盖主机端 **Pass 1（规则匹配与资格校验）** 与 **Pass 2（Dex-VMP 虚拟化）**。总体上下文见 [系统总体架构设计](architecture.md)，APK 容器封装与签名见 [`shield-apk` 技术规格](shield-apk.md)。
 
-## 1. 模块职责与源码结构
+## 1. 模块职责、输入输出与源码结构
 
-`shield-dex` 负责零 JVM 依赖地解析与改写 DEX v35–v40 文件，严格满足 Android ART `DexFileVerifier` 的全部格式约束，并为后续 DEX 加密与方法抽取能力提供底层读写接口。
+`crates/shield-dex` 负责零 JVM 依赖地解析与改写 DEX v35–v40 文件，严格满足 Android ART `DexFileVerifier` 与字节码校验器（Verifier）的全部约束，并为后续 DEX 加密与方法抽取扩展提供底层读写接口。
+
+- **输入**：`ApkWorkspace` 中的全部 `classes*.dex` 原始字节流、YAML 策略配置（`vmp.rules`）、可选 R8 `mapping.txt`，以及构建随机种子（固定种子时输出完全确定，便于回归与 Golden 测试）。
+- **输出**：
+  - 改写并重算校验和的源 `classes*.dex`；
+  - 作为 `classes{N+1}.dex` 追加的预编译桥接包 `vmp-bridge.dex`；
+  - 符合 `protocol/shld_spec.toml` 规范的 3 个明文载荷节区（`SEC_VMP_ISA`、`SEC_VMP_POOLS`、`SEC_VMP_METHODS`），交由 `shield-core`（`shld` / `crypto` 模块）完成 ChaCha20-Poly1305 AEAD 封装；
+  - 可观测性产物 `vmp-mapping.txt` 与 `report.json` 明细。
 
 ```text
 crates/shield-dex/src/
-├── lib.rs              # 对外入口：DexFile::parse / DexMutator / DexWriter
+├── lib.rs              # 对外入口：DexFile::parse / DexMutator / DexWriter / VmpPass
 ├── leb128.rs           # ULEB128 / ULEB128p1 / SLEB128 编解码与防越界校验
 ├── mutf8.rs            # MUTF-8 编解码与严格 UTF-16 码元字典序比较器
 ├── header.rs           # DEX Header (0x70) 与 MapList 解析、校验与回写
 ├── model.rs            # 无损内存模型（ID 表、ClassDef、ClassData、CodeItem、Annotation、DebugInfo、CallSite、MethodHandle）
 ├── parser.rs           # DEX v35–v40 全段解析器（显式识别并拒绝未支持的 v41 多容器格式）
 ├── opcode.rs           # 全量 Dalvik 指令格式表、伪指令 payload 跳过与支持度白名单
-├── extractor.rs        # 目标方法字节码抽取、32 位全局符号池归一化与 try-catch 偏移转换
-├── stub.rs             # 通用方法转发 Stub 的 Dalvik 字节码生成器
+├── rules.rs            # R8 mapping 反查、注解/通配符匹配、资格校验与 64K 槽位预检
+├── extractor.rs        # 轻量 CFG 类型推断、Peephole 融合、VMP 规范 IR 降级与 try-catch 偏移转换
+├── shld_emit.rs        # SEC_VMP_ISA / SEC_VMP_POOLS / SEC_VMP_METHODS 零拷贝二进制序列化
+├── stub.rs             # 低区寄存器防越界转发 Stub 的 Dalvik 字节码生成器
 ├── remap.rs            # 全 DEX 10 类含索引结构的统一重映射引擎（RemapTable）
 └── writer.rs           # 规范排序、4 B / 1 B 对齐布局、MapList 生成与 SHA-1 / Adler-32 回填
 ```
 
 ## 2. DEX 二进制不变量（ART 校验零报错准则）
 
-写回的 DEX 必须严格满足以下格式不变量，任一违背均会导致安装失败或 `VerifyError`：
+写回的 DEX 必须严格满足以下格式不变量，任一违背均会导致安装失败、DEX 加载拒绝或 `VerifyError`：
 
 | 数据区域 | 强制不变量 | `shield-dex` 实现保障 |
 | :--- | :--- | :--- |
-| **Header 校验值** | `checksum` = Adler-32(`bytes[12..]`)；`signature` = SHA-1(`bytes[32..]`) | 序列化收尾阶段统一计算回填 |
-| **`string_ids` 排序** | 按解码后的 **UTF-16 码元序**升序排列（非标准 UTF-8 字节序；`U+0000` 编码为 `0xC0 0x80`，增补字符按代理对比较） | `mutf8.rs` 实现 `cmp_mutf8_utf16()`，统一用于所有字符串排序 |
+| **Header 校验值** | `checksum` = Adler-32(`bytes[12..]`)；`signature` = SHA-1(`bytes[32..]`) | 序列化收尾阶段先算 SHA-1 再算 Adler-32 回填 |
+| **`string_ids` 排序** | 按解码后的 **UTF-16 码元序**升序排列（非标准 UTF-8 字节序；`U+0000` 编码为 `0xC0 0x80`，增补字符按代理对比较） | `mutf8.rs` 实现 `cmp_mutf8_utf16()`，统一用于全部字符串排序 |
 | **`type_ids` 排序** | 按 `descriptor_idx` 升序，禁止重复 | 重映射后排序去重 |
 | **`proto_ids` 排序** | 按 `(return_type_idx, parameters_type_list)` 字典序（空参数列表排在非空之前） | 显式实现全序比较，自动合并相同 `type_list` |
 | **`field_ids` 排序** | 按 `(class_idx, name_idx, type_idx)` 升序 | 重映射后排序并产出 `field_remap` |
 | **`method_ids` 排序** | 按 `(class_idx, name_idx, proto_idx)` 升序 | 重映射后排序并产出 `method_remap` |
 | **`class_defs` 拓扑序** | 同 DEX 内父类与接口必须位于子类之前 | 改写过程不增删类定义，原样保留原始 `class_defs` 顺序 |
-| **`class_data_item`** | `static_fields`、`instance_fields`、`direct_methods`、`virtual_methods` 必须按索引严格升序后进行差值 ULEB128 编码 | 写回前按新索引重排再编码 `idx - prev_idx` |
-| **注解排序** | `annotations_directory_item` 内各项按 `field/method_idx` 升序；`annotation_set_item` 内按 `type_idx` 升序；`encoded_annotation` 内元素按 `name_idx` 升序 | 注解段写回前强制排序 |
-| **`code_item.tries` 对齐** | 当 `tries_size > 0` 且 `insns_size` 为奇数时，`insns[]` 与 `tries[]` 之间必须插入 2 字节 `0x0000` padding | 根据 `(insns_size & 1) != 0` 自动补齐 |
-| **64K 索引容量** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不得超过 `65535` | Pass 1 资格校验阶段按该 DEX 实际待保护方法所需 `exec*` 与装箱引用做**按需槽位预检**（最多约 12 项），超限时自动跳过该 DEX 并在 `report.json` 中告警 |
+| **`class_data_item`** | `static_fields`、`instance_fields`、`direct_methods`、`virtual_methods` 必须按新索引严格升序后执行差值 ULEB128 编码 | 写回前按新索引重排再编码 `idx - prev_idx` |
+| **注解排序** | `annotations_directory_item` 内 `field_annotations`、`method_annotations`、`parameter_annotations` 分别按 `field_idx` / `method_idx` 升序；`annotation_set_item` 按 `type_idx` 升序；`encoded_annotation` 内元素按 `name_idx` 升序 | 所有注解段写回前强制重排 |
+| **段边界对齐** | `code_item`、`type_list`、`annotation_set_item`、`annotation_set_ref_list`、`annotations_directory_item`、`call_site_ids`、`method_handles` 必须 4 字节对齐；`string_data_item`、`class_data_item`、`debug_info_item`、`annotation_item`、`encoded_array_item` 为 1 字节对齐 | `writer.rs` 按段类型统一补齐 `0x00` 对齐填充 |
+| **`code_item.tries` 对齐** | 当 `tries_size` 大于 `0` 且 `insns_size` 为奇数时，`insns[]` 与 `tries[]` 之间必须插入 2 字节 `0x0000` padding | 根据 `(insns_size & 1) != 0` 自动补齐 |
+| **64K 索引容量与 `21c` 约束** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不超过 `65535`；同时 `string_ids` 重排后不得导致任意未修改方法内 `21c` 格式 `const-string` 的目标索引达到或超过 `65536` | Pass 1 按目标 DEX 实际所需引用执行精确预检，超限时跳过该 DEX 并在 `report.json` 告警 |
+| **DEX v39+ 隐藏 API 段** | `TYPE_HIDDENAPI_CLASS_DATA_ITEM (0xF000)` 内部标志位顺序与 `class_data_item` 的字段/方法顺序严格绑定 | `parser.rs` 检测到 `0xF000` 时按新顺序同步重排，或在一期配置下触发安全降级跳过 |
 
 ## 3. 全 DEX 索引重映射清单（`remap.rs`）
 
-向 DEX 注入 `VmpRuntime`（及原 DEX 尚未引用的基本类型装箱方法，如 `Integer.valueOf`）会触发 `string_ids`、`type_ids`、`proto_ids`、`method_ids` 重新排序。`RemapTable` 必须对以下 **10 类含索引结构** 完整执行重映射：
+向源 DEX 注入 `com.shield.rt.VmpRuntime` 符号（及原 DEX 尚未引用的基本类型装箱方法，如 `Integer.valueOf`）会触发 ID 表重新排序。`RemapTable` 必须对以下 **10 类含索引结构** 完整执行重映射：
 
-1. **`type_ids`**：`descriptor_idx`（`string`）
-2. **`proto_ids`**：`shorty_idx`（`string`）、`return_type_idx`（`type`）、`parameters_type_list`（`type[]`）
-3. **`field_ids`**：`class_idx`（`type`）、`type_idx`（`type`）、`name_idx`（`string`）
-4. **`method_ids`**：`class_idx`（`type`）、`proto_idx`（`proto`）、`name_idx`（`string`）
-5. **`class_defs`**：`class_idx`（`type`）、`superclass_idx`（`type`）、`interfaces`（`type_list`）、`source_file_idx`（`string`）、`static_values_off`（`encoded_array`）
-6. **`class_data_item`**：`static_fields` 与 `instance_fields`（`field`）、`direct_methods` 与 `virtual_methods`（`method`）
+1. **`type_ids`**：`descriptor_idx`（`string`）。
+2. **`proto_ids`**：`shorty_idx`（`string`）、`return_type_idx`（`type`）、`parameters_type_list`（`type[]`）。
+3. **`field_ids`**：`class_idx`（`type`）、`type_idx`（`type`）、`name_idx`（`string`）。
+4. **`method_ids`**：`class_idx`（`type`）、`proto_idx`（`proto`）、`name_idx`（`string`）。
+5. **`class_defs`**：`class_idx`（`type`）、`superclass_idx`（`type`）、`interfaces`（`type_list`）、`source_file_idx`（`string`）、`static_values_off`（`encoded_array`）。
+6. **`class_data_item`**：`static_fields` 与 `instance_fields`（`field`）、`direct_methods` 与 `virtual_methods`（`method`）。
 7. **`code_item`**：
-   - 未保护方法的 `insns[]`：按指令格式表扫描并改写携带 `string@`、`type@`、`field@`、`method@`、`proto@`、`call_site@`、`method_handle@` 的操作数，同时准确跳过伪指令 payload。
-   - `encoded_catch_handler_list`：所有异常类 `type_idx`（`type`）。
+   - 未保护方法的 `insns[]`：按指令格式表扫描并改写携带 `string@`、`type@`、`field@`、`method@`、`proto@`、`call_site@`、`method_handle@` 的操作数，同时准确跳过伪指令 payload；若 `const-string`（`21c`）映射后越过 `65535`，Pass 1 已提前拦截，严禁原位截断。
+   - `encoded_catch_handler_list`：全部异常类 `type_idx`（`type`）。
 8. **`debug_info_item`**：
-   - `parameter_names[]`（ULEB128p1 `string_idx`）。
-   - 调试字节码中的 `DBG_START_LOCAL`（`name_idx`、`type_idx`）、`DBG_START_LOCAL_EXTENDED`（`name_idx`、`type_idx`、`sig_idx`）、`DBG_SET_FILE`（`name_idx`）。
-   - 已被 VMP 虚拟化的方法直接将 `debug_info_off` 置为 `0`，消除原局部变量名与行号泄露并避免寄存器数量失配。
-9. **注解与 `encoded_value`（递归重映射）**：
-   - `annotations_directory_item`（`field_idx`、`method_idx`）、`encoded_annotation`（`type_idx`、`name_idx`）。
-   - `encoded_value` 全部变体：`VALUE_STRING (0x17)`、`VALUE_TYPE (0x18)`、`VALUE_FIELD (0x19)`、`VALUE_METHOD (0x1a)`、`VALUE_ENUM (0x1b)`、`VALUE_METHOD_TYPE (0x15)`、`VALUE_METHOD_HANDLE (0x16)`，以及递归节点 `VALUE_ARRAY (0x1c)`、`VALUE_ANNOTATION (0x1d)`。
-10. **DEX v38+ 动态调用段**：
-    - `call_site_ids`：指向 `encoded_array_item`，复用第 9 项递归重映射。
-    - `method_handles`：按 `method_handle_type` 分别映射为新 `field_idx` 或新 `method_idx`。
+   - `parameter_names[]`（ULEB128p1 `string_idx`）；
+   - 调试字节码中的 `DBG_START_LOCAL`（`name_idx`、`type_idx`）、`DBG_START_LOCAL_EXTENDED`（`name_idx`、`type_idx`、`sig_idx`）、`DBG_SET_FILE`（`name_idx`）；
+   - 已被 VMP 虚拟化的方法直接将 `debug_info_off` 置为 `0`，消除原局部变量名与行号泄露，并避免寄存器数量失配。
+9. **注解与 `encoded_value`（递归重映射 + 变长宽度重算）**：
+   - `annotations_directory_item`（`field_idx`、`method_idx`）、`encoded_annotation`（`type_idx`、`name_idx`）；
+   - `encoded_value` 全部索引变体：`VALUE_STRING (0x17)`、`VALUE_TYPE (0x18)`、`VALUE_FIELD (0x19)`、`VALUE_METHOD (0x1a)`、`VALUE_ENUM (0x1b)`、`VALUE_METHOD_TYPE (0x15)`、`VALUE_METHOD_HANDLE (0x16)`，以及递归节点 `VALUE_ARRAY (0x1c)`、`VALUE_ANNOTATION (0x1d)`；
+   - **变长宽度重算约束**：上述索引变体采用去高阶零字节的 1–4 字节小端编码（`value_arg = byte_len - 1`）。重映射后索引跨字节边界（如 `0x00F0` 变为 `0x0110`）时，必须由 `writer.rs` 按新值重新计算 `value_arg` 与字节长度，严禁原位覆写。
+10. **DEX v38+ 动态调用段与 v39+ 扩展段**：
+    - `call_site_ids`：指向 `encoded_array_item`，复用第 9 项递归重映射；
+    - `method_handles`：按 `method_handle_type` 分别映射为新 `field_idx` 或新 `method_idx`；
+    - `hiddenapi_class_data_item (0xF000)`：若存在，需同步响应 `class_data_item` 的字段/方法新排序。
 
-## 4. 指令解码、资格校验与 VMP IR 抽取
+## 4. Pass 1：规则匹配、伪指令跳过与资格校验
 
-### 4.1 伪指令 Payload 长度规则
+### 4.1 规则匹配优先级与 R8 反查
+
+- **R8 映射反查**：若传入 `--r8-mapping`，将 ProGuard/R8 映射解析为「原始类名 / 方法签名 → 混淆后 DEX 描述符」索引表；`include` / `exclude` 规则优先按原始名匹配并自动翻译为混淆后条目，同时兼容直接写混淆后名称。
+- **注解匹配**：若配置 `rules.annotations`，解析 `annotations_directory_item` 中的方法级与类级 `RuntimeVisibleAnnotations`（类级注解默认覆盖该类下全部非合成成员方法）。
+- **集合求值**：`(annotations ∪ include) \ exclude`。
+
+### 4.2 伪指令 Payload 长度规则（`opcode.rs`）
 
 遍历 `insns: &[u16]` 时，遇到高字节非零的 `0x00` 族标识必须按以下 16-bit code-unit 长度整体跳过，防止将常量数据误解析为指令：
 
@@ -74,49 +93,119 @@ crates/shield-dex/src/
 - `0x0200`（`sparse-switch-payload`）：`size = insns[pc + 1]`，长度 `size * 4 + 2` units
 - `0x0300`（`fill-array-data-payload`）：`width = insns[pc + 1]`，`size = u32_le(insns[pc + 2..pc + 4])`，长度 `(size * width + 1) / 2 + 4` units
 
-### 4.2 方法资格校验与安全降级
+### 4.3 方法资格校验与安全降级枚举
 
-`check_eligibility()` 在改写前过滤不适合虚拟化的方法，跳过结果统一记入 `report.json`：
+命中规则的方法进入 `check_eligibility()`，不满足条件且 `skipUnsupported: true` 时保留原字节码，并在 `report.json` 记录对应 `skip_reason`：
 
-- 跳过 `abstract`、`native` 或无 `code_item` 的方法。
-- 跳过 `<init>` 构造函数（ART 校验器强制要求 `<init>` 在当前方法内直接对 `p0` 执行 `invoke-direct` 调用父类或同类构造函数，不可替换为外部 Stub）。
-- 跳过包含当前运行时暂未实现或未启用指令的方法（例如 `invoke-custom`、`invoke-polymorphic`，以及在解释器块级锁支持启用前的 `monitor-enter` / `monitor-exit`）。
-- 跳过跨分支控制流导致无法安全配对 `new-instance` 与 `<init>` 的 `java.lang.String` 构造场景（正常可配对场景经 IR 标记/融合走 `JNI->NewObjectA`）。
-- 跳过 `registers_size > 240` 的极端方法，避免 Stub 寄存器编码越界。
-- 若所在 DEX 扣除已有条目后不足以容纳本次按需新增的 `VmpRuntime` / 装箱索引，Pass 1 跳过该 DEX 并在报告中记录容量告警。
-- 保留 `ACC_SYNCHRONIZED` / `ACC_DECLARED_SYNCHRONIZED` 访问标志在 `class_data_item` 上，由 ART 在进出 Stub 时自动完成方法级锁管理。
+| `skip_reason` 枚举 | 触发条件 | 原因与约束 |
+| :--- | :--- | :--- |
+| `CONSTRUCTOR_OR_CLINIT` | 方法名为 `<init>` 或 `<clinit>` | ART 校验器禁止 `<init>` 外部转发；`<clinit>` 虚拟化易引发类初始化环路死锁与 CheckJNI `static final` 风险 |
+| `NATIVE_OR_ABSTRACT` | 含 `ACC_NATIVE`、`ACC_ABSTRACT` 或无 `code_item` | 无 Dalvik 字节码体 |
+| `REGISTER_LIMIT_EXCEEDED` | `registers_size` 大于 `240` | VMP 寄存器操作数为 `u8`，且 Stub 需预留 6 个低区工作槽位（`6 + ins_size` 不超过 `246`） |
+| `UNSUPPORTED_OPCODE` | 含 `invoke-custom*`、`invoke-polymorphic*`、`const-method-handle`、`const-method-type`，或一期未启用块级锁时的 `monitor-enter` / `monitor-exit` | 防止运行时语义缺失 |
+| `INVOKE_SUPER_INTERFACE_DEFAULT` | `invoke-super` 目标声明类为接口 | 规避 Java 8 接口默认方法分派边界 |
+| `STRING_INIT_UNPAIRABLE` | `new-instance Ljava/lang/String;` 与构造调用跨分支合并，无法静态确定唯一配对路径 | 防止 ART 6.0+ 对 `String` 调用 `AllocObject` 异常 |
+| `AMBIGUOUS_ZERO_TYPE` | 极少数混淆手写字节码中 `const/4 0` 槽位在标量与引用语义间无法唯一消歧 | 防止 JNI `IsSameObject` / `DeleteLocalRef` 误操作标量 |
+| `DEX_INDEX_OVERFLOW` | 源 DEX 新增按需 Stub 引用后，`type`/`proto`/`field`/`method` 任一表超过 `65535`，或 `string_ids` 重排使任一现有 `21c` `const-string` 索引达到 `65536` | 避免写回触发 64K 溢出或破坏未改写方法偏移 |
+| `UNSUPPORTED_DEX_FEATURE` | DEX 版本为 v41 多容器格式，或含暂未启用重排的 `0xF000` 段 | 保障写回产物 100% 合法 |
 
-### 4.3 VMP 字节码规范化编码
+> **同步方法标志保留**：方法级 `ACC_SYNCHRONIZED` / `ACC_DECLARED_SYNCHRONIZED` 完整保留在 `class_data_item` 上，由 ART 在进出 Stub 时自动完成锁获取与释放。
 
-抽取进入 `SHLD` 载荷时，不直接复用 DEX 16-bit 局部索引，而是重新编码为规范 VMP 指令流：
+## 5. Pass 2：Dalvik 到 VMP 规范 IR 降级（`extractor.rs`）
 
-- 操作码经本次打包随机生成的 `opcode_map[256]` 重映射为自定义字节。
-- 所有 `string`、`type`、`field`、`method` 引用均解引用为规范符号并写入 `SHLD` 全局去重池，在 VMP 指令流中使用 **32 位全局索引**，彻底解除 MultiDex 跨文件 65535 索引限制。
-- 所有跳转偏移与 `try-catch` PC 区间通过 `orig_pc -> vmp_pc` 映射表在两遍编码中精确回填。
+### 5.1 虚拟寄存器 1:1 映射与入参解包规则
 
-## 5. Stub 字节码生成规范（`stub.rs`）
+VMP 保留与原 Dalvik 字节码 1:1 一致的寄存器编号（`v0 .. v{registers_size - 1}`），消除宽寄存器重排偏移风险：
 
-原方法签名与类归属保持不变，仅替换其 `code_item`。
+- 设备端每个槽位 `VReg` 统一为 64-bit 标量联合体 + 引用标记 + 别名引用计数；`long` / `double` 直接写入起始槽位 `regs[r]`，`regs[r + 1]` 留空不读写。
+- 入参解包与第 6 节的 3 参数 Stub 严格对齐：起始槽位 `reg = registers_size - ins_size`。非静态方法先将独立传入的 `jobject thiz` 放入 `regs[reg]` 并 `reg += 1`；随后依次解包 `jobjectArray args`（`args[0..param_count]`），遇到 `LONG` 或 `DOUBLE` 时 `reg += 2`，其余类型 `reg += 1`（基本类型从包装对象拆箱）。
 
-### 5.1 寄存器防越界布局
+### 5.2 轻量 CFG 类型流分析与指令消歧
 
-设原方法入参占用 `ins_size` 个寄存器（实例方法包含 `this`，`J`/`D` 占 2 个连续槽位），Stub 固定配置 `registers_size = 6 + ins_size`、`outs_size = 3`、`tries_size = 0`、`debug_info_off = 0`：
+Dalvik 对 `const/4 vA, 0` 与 `if-eq`/`if-eqz` 不区分标量与引用，而 JNI 必须严格分离标量比较与引用句柄管理。`extractor.rs` 构建基本块 CFG 执行前向类型推断：
+
+- **槽位抽象状态**：`Unknown`、`Scalar32`、`Scalar64`、`Ref`、`NullConst`、`UninitializedString(alloc_site_id)`。
+- **指令消歧**：
+  - `const/4 vA, 0` 仅被引用上下文消费时降级为 `CONST_NULL (0x06)`，否则降级为 `CONST_32(0) (0x04)`；
+  - `if-eq` / `if-ne` / `if-eqz` / `if-nez` 任一操作数为 `Ref` 或 `NullConst` 时降级为 `IF_OBJ (0x17)` / `IF_OBJZ (0x18)`（设备端走 `JNI->IsSameObject`），否则降级为 `IF_I32 (0x15)` / `IF_I32Z (0x16)`。
+
+### 5.3 规范化降级、Peephole 融合与偏移回填
+
+| 转换类别 | 原 Dalvik 形态 | 规范 VMP IR 形态 |
+| :--- | :--- | :--- |
+| **常量与算术** | `const/4`, `/16`, `/high16`, `*-int/lit8`, `/lit16`, `/2addr` | 归一化为 `CONST_32` / `CONST_64` 与三操作数 `*_I32` / `*_I64` |
+| **方法调用** | `invoke-*` 与 `invoke-*/range` | 统一编码为 `method_idx:u32, argc:u8, argv[argc]:u8`（32 位全局索引，解除 MultiDex 64K 限制） |
+| **伪指令内联** | `packed-switch`、`sparse-switch`、`fill-array-data` | 剥离尾部伪载荷，直接内联为按 key 升序排列的 `SWITCH` 与定长字节块 `FILL_ARRAY` |
+| **对象构造融合** | 紧邻的 `new-instance vA, T` + `invoke-direct <init>(vA, ...)`（无中间异常边/逃逸） | 融合为单条 `NEW_OBJECT (0x51)`，设备端直走 `JNI->NewObjectA` |
+| **非紧邻 String 构造** | `new-instance Ljava/lang/String;` 经 `move-object` 传播后调用 `<init>` | 追踪 `UninitializedString` 别名集合；可配对时保留 `NEW_INSTANCE`，在 `INVOKE_DIRECT` 时由解释器走 `NewObjectA` 并回填全部别名槽位 |
+| **跳转与异常表** | 相对 16/32 位 code-unit 偏移与 `encoded_catch_handler_list` | 两遍扫描生成 `orig_pc → vmp_pc` 表，定长 `i32` 相对当前指令首字节回填；`tries` 按声明顺序映射为 `[start_pc, end_pc) → handler_pc` |
+
+### 5.4 Canonical ISA v1 规范指令分段速查
+
+全部规范号由 `protocol/shld_spec.toml` 单源维护并同步生成 Rust（`crates/shield-core/src/shld/isa.rs`）与 C++17（`runtime-native/include/shld_isa.h`）枚举。统一 `value_kind: u8` 编码为 `0=OBJ`, `1=BOOL`, `2=BYTE`, `3=CHAR`, `4=SHORT`, `5=INT`, `6=LONG`, `7=FLOAT`, `8=DOUBLE`（返回类型额外定义 `9=VOID`）：
+
+- `0x00–0x08`（移动与常量）：`NOP`、`MOVE_32`/`64`/`OBJ`、`CONST_32`/`64`/`NULL`/`STR`/`CLASS`；
+- `0x10–0x1B`（返回、分支与异常）：`RETURN_VOID`/`32`/`64`/`OBJ`、`GOTO`、`IF_I32`/`I32Z`/`OBJ`/`OBJZ`、`SWITCH`、`THROW`、`MOVE_EXC`；
+- `0x20–0x43`（算术与转换）：32/64 位整数运算 `ADD..USHR`（设备端须防有符号溢出 UB 与 `INT_MIN / -1` 硬件 SIGFPE）、`FLOAT_BIN`、`UNARY_OP`、`CAST_NUM`（浮点转整须遵循 Java 饱和语义）、`CMP_WIDE`；
+- `0x50–0x59`（对象与数组）：`NEW_INSTANCE`、`NEW_OBJECT`、`CHECK_CAST`、`INSTANCE_OF`、`NEW_ARRAY`、`ARRAY_LEN`、`AGET`、`APUT`、`FILL_ARRAY`、`FILLED_NEW_ARRAY`；
+- `0x60–0x6B`（字段与调用）：`IGET`/`IPUT`/`SGET`/`SPUT`、`INVOKE_VIRTUAL`/`DIRECT`/`STATIC`/`INTERFACE`/`SUPER`、`MOVE_RESULT_32`/`64`/`OBJ`；
+- `0x70–0x71`（二期预留）：`MONITOR_ENTER` / `MONITOR_EXIT`；
+- `0x80–0xFF`（强加固预留）：`mode: hardened` 动态生成的复合融合指令与花指令空间。
+
+## 6. `vmp-bridge.dex` 与 Stub 生成规范（`stub.rs`）
+
+### 6.1 桥接类统一契约（`vmp-bridge.dex`）
+
+预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`。桥接类名与方法签名统一定义于 `protocol/shld_spec.toml`（默认 `com.shield.rt.VmpRuntime`，强加固模式支持随机化类名），供 `vmp-bridge.dex`、`shield-dex` 与 `runtime-native` 的 `RegisterNatives` 三端共享。
+
+独立传入 `Object thiz` 与 `Object[] args`，使无参实例方法无需分配 `Object[]` 即可完成转发，同时提供 10 个精确返回类型入口以满足 ART 窄整数类型校验：
+
+```java
+package com.shield.rt;
+
+public final class VmpRuntime {
+    static {
+        System.loadLibrary("shield");
+        nativeInit(VmpRuntime.class.getClassLoader());
+    }
+
+    private static native void nativeInit(ClassLoader appClassLoader);
+
+    // 供 Native 在 Split APK 或 assets 被外部工具误压缩为 DEFLATED 时回调兜底
+    private static byte[] readPayloadFallback() { /* getResourceAsStream("assets/shield.dat") */ }
+
+    public static native void    execVoid   (int methodId, Object thiz, Object[] args);
+    public static native boolean execBoolean(int methodId, Object thiz, Object[] args);
+    public static native byte    execByte   (int methodId, Object thiz, Object[] args);
+    public static native char    execChar   (int methodId, Object thiz, Object[] args);
+    public static native short   execShort  (int methodId, Object thiz, Object[] args);
+    public static native int     execInt    (int methodId, Object thiz, Object[] args);
+    public static native long    execLong   (int methodId, Object thiz, Object[] args);
+    public static native float   execFloat  (int methodId, Object thiz, Object[] args);
+    public static native double  execDouble (int methodId, Object thiz, Object[] args);
+    public static native Object  execObject (int methodId, Object thiz, Object[] args);
+}
+```
+
+### 6.2 低区寄存器防越界布局
+
+原方法签名、类归属、访问标志（含 `ACC_SYNCHRONIZED`）及注解全部保持不变，仅替换 `code_item`。设原方法入参占用 `ins_size` 个寄存器（实例方法含 `this`，`J`/`D` 占 2 槽位），Stub 固定配置 `registers_size = 6 + ins_size`、`outs_size = 3`、`tries_size = 0`、`debug_info_off = 0`：
 
 - `v0`：`int method_id`
-- `v1`：`Object thiz`（静态方法置 `0`，实例方法执行 `move-object/from16 v1, p0`）
-- `v2`：`Object[] args`（无业务参数时置 `0`，否则新建 `Object[arg_count]`）
-- `v3`：数组长度与当前写入下标
-- `v4, v5`：装箱暂存寄存器（恒小于 `16`，确保所有 `35c` 格式的 `invoke-static` 仅使用合法的 4-bit 寄存器号 `v0..v15`，即使原方法参数总数超过 16 也不会越界）
+- `v1`：`Object thiz`（静态方法执行 `const/4 v1, 0`；实例方法执行 `move-object/from16 v1, p0`）
+- `v2`：`Object[] args`（无业务参数时执行 `const/4 v2, 0` 免堆分配；否则新建 `Object[arg_count]`）
+- `v3`：数组长度与当前写入下标。编码分段规则：`0..7` 使用 `const/4 v3, imm`（`11n` 有符号 4-bit 合法范围），`8..32767` 必须切换为 `const/16 v3, imm`（`21s`），防止参数达到 8 个及以上时出现符号溢出
+- `v4, v5`：装箱暂存寄存器（恒小于 `16`，确保所有 `35c` 格式 `invoke-static` 仅使用合法 4-bit 寄存器号 `v0..v15`，即使原方法参数总数超过 `16` 也不越界）
 - `p0 .. p{ins_size - 1}`：位于高区 `v6 .. v{6 + ins_size - 1}`
 
-### 5.2 生成字节码示例
+### 6.3 生成字节码示例与返回分发
 
 以实例方法 `public String sign(int a, long b, String c)`（`ins_size = 5`，`p0=this`、`p1=a`、`p2..p3=b`、`p4=c`）为例：
 
 ```text
 const v0, <METHOD_ID>
 move-object/from16 v1, p0
-const/4 v3, 3
+const/4 v3, 3               ; 若 arg_count >= 8 则改为 const/16 v3, <arg_count>
 new-array v2, v3, [Ljava/lang/Object;
 
 move/from16 v4, p1
@@ -132,7 +221,7 @@ const/4 v3, 1
 aput-object v4, v2, v3
 
 move-object/from16 v4, p4
-const/4 v3, 2
+const/4 v3, 2               ; 若 index >= 8 则改为 const/16 v3, <index>
 aput-object v4, v2, v3
 
 invoke-static {v0, v1, v2}, Lcom/shield/rt/VmpRuntime;->execObject(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
@@ -141,14 +230,116 @@ check-cast v0, Ljava/lang/String;
 return-object v0
 ```
 
-返回值分发规则：
+- **基本类型与 `void` 返回**：分别调用 `execVoid` / `execBoolean .. execDouble`，直接 `return-void` / `return` / `return-wide`，避免装箱拆箱。
+- **引用与数组返回**：调用 `execObject` 后，除返回类型本身为 `Ljava/lang/Object;` 外，**必须紧跟 `check-cast v0, <ReturnType>`**，确保通过 ART 字节码验证器的返回类型检查。
 
-- `V` / `Z` / `B` / `C` / `S` / `I` / `J` / `F` / `D` 分别调用 `VmpRuntime` 对应基本类型重载（`execVoid`、`execBoolean`、`execByte`、`execChar`、`execShort`、`execInt`、`execLong`、`execFloat`、`execDouble`），直接 `return` / `return-wide` / `return-void`，避免装箱拆箱。
-- 对象与数组类型调用 `execObject` 后，除返回类型本身为 `Ljava/lang/Object;` 外，**必须紧跟 `check-cast v0, <ReturnType>`**，以满足 ART 字节码校验器的类型安全检查。
+## 7. `SHLD` 容器 VMP 节区二进制格式与运行时契约
 
-## 6. 验证标准
+以下 3 个明文节区均采用 Little-Endian 字节序、头部与定长数组按 4 字节对齐，供设备端在 ChaCha20-Poly1305 AEAD 解密认证后直接零拷贝寻址。
 
-1. **基础编码单元测试**：覆盖 ULEB128 / SLEB128 边界值，以及 MUTF-8 对 `U+0000`、BMP 中文与 Emoji 代理对（如 `U+1F600`）的 UTF-16 码元排序正确性。
-2. **真实 MultiDex 恒等往返验证**：对真实编译的多 DEX 样本执行「解析 -> 无业务修改直接写回」，使用 Android SDK `dexdump -c` 校验零错误，且类、方法、字段签名清单与原文件完全一致。
-3. **重映射压力验证**：使用同时包含静态初值、运行时注解、参数注解、Lambda（`call_site` / `method_handle`）、`packed-switch`、`sparse-switch`、`fill-array-data`、`try-catch` 与超 16 个参数方法的样本 DEX，注入 `VmpRuntime` 符号触发全表重排，验证 `dexdump -c` 校验通过。
-4. **Stub 覆盖矩阵验证**：覆盖全部 10 种返回类型、静态与实例方法、`synchronized` 方法及高寄存器号参数方法，确认 `dexdump -c` 与真机 ART 加载均无 `VerifyError`。
+### 7.1 `0x0001 SEC_VMP_ISA`（256 字节置换表）
+
+固定长度 256 字节，存储本次打包随机生成的双射逆置换表 `decode_table[256]`：主机端编码查正向表 `wire_op = encode_table[canonical_op]`；设备端取指以 $O(1)$ 查表还原 `canonical_op = decode_table[wire_op]`（`mode: hardened` 下直接内联进专属 Computed Goto 表）。
+
+### 7.2 `0x0002 SEC_VMP_POOLS`（全局常量与符号池）
+
+所有 `*_off` 均为相对于 `SEC_VMP_POOLS` 明文起始位置的字节偏移：
+
+```text
++-----------------------------------------------------------------------+
+| PoolHeader (48 bytes)                                                 |
+|  string_count(u32) | type_count(u32) | field_count(u32) | method_count(u32)
+|  string_tbl_off(u32) | type_tbl_off(u32) | field_tbl_off(u32) | method_tbl_off(u32)
+|  param_kinds_off(u32)| param_kinds_len(u32) | str_blob_off(u32) | str_blob_len(u32)
++-----------------------------------------------------------------------+
+| StringEntry[string_count] (8 bytes each)                              |
+|  blob_off(u32) : 相对 str_blob_off 的字节偏移                          |
+|  byte_len(u32) : MUTF-8 有效字节数（不含尾置 '\0'）                    |
++-----------------------------------------------------------------------+
+| TypeEntry[type_count] (8 bytes each)                                  |
+|  desc_str_idx(u32)      : 完整 JNI 描述符，如 "Ljava/lang/String;"     |
+|  findclass_str_idx(u32) : 预归一化 FindClass 名称，如 "java/lang/String"|
++-----------------------------------------------------------------------+
+| FieldEntry[field_count] (16 bytes each)                               |
+|  owner_type_idx(u32) | name_str_idx(u32) | desc_str_idx(u32)          |
+|  flags(u16) [bit0: is_static] | value_kind(u8) | reserved(u8)         |
++-----------------------------------------------------------------------+
+| MethodRefEntry[method_count] (24 bytes each)                          |
+|  owner_type_idx(u32) | name_str_idx(u32) | desc_str_idx(u32)          |
+|  param_kinds_rel_off(u32) : 相对 param_kinds_off 的 u8[param_count]    |
+|  flags(u16) [bit0: is_static, bit1: is_ctor, bit2: is_interface]      |
+|  ret_kind(u8) | param_count(u8) | reserved(u32)                       |
++-----------------------------------------------------------------------+
+| ParamKinds Blob (u8 数组，尾部 4 字节对齐填充)                          |
++-----------------------------------------------------------------------+
+| String Blob (MUTF-8 字符串连续存放，每条末尾附带 '\0' 终止符)           |
++-----------------------------------------------------------------------+
+```
+
+- **零转码直传 JNI**：字符串池沿用 DEX 原生 MUTF-8 编码并附带尾置 `\0`，可直接将 `const char*` 传入 `NewStringUTF`、`FindClass`、`GetMethodID`、`GetFieldID`。
+- **零签名解析**：`findclass_str_idx`（剥离 `L...;`，保留数组 `[...`）与展开后的 `param_kinds` 均在主机端预计算完成。
+
+### 7.3 `0x0003 SEC_VMP_METHODS`（虚拟化方法表、指令流与异常表）
+
+按 `method_id`（从 `0` 递增）定长索引：
+
+```text
++-----------------------------------------------------------------------+
+| MethodsHeader (32 bytes)                                              |
+|  method_count(u32)    | dir_off(u32)                                  |
+|  param_kinds_off(u32) | param_kinds_len(u32)                          |
+|  code_blob_off(u32)   | code_blob_len(u32)                            |
+|  try_blob_off(u32)    | try_entry_count(u32)                          |
++-----------------------------------------------------------------------+
+| MethodMeta[method_count] (32 bytes each, 下标即 method_id)            |
+|  declaring_class_idx(u32) : 定义类 TypePool 索引（供 INVOKE_SUPER 锚定）|
+|  code_off(u32)            : 相对 code_blob_off 的字节偏移               |
+|  code_len(u32)            : VMP 指令流字节长度                         |
+|  try_start_idx(u32)       : 在 TryEntry 数组中的起始下标               |
+|  param_kinds_rel_off(u32) : 相对 param_kinds_off 的业务入参类型偏移    |
+|  registers_size(u16)      : 虚拟寄存器槽位数（不超过 240）              |
+|  ins_size(u16)            : Dalvik 原始入参槽位数（含 this 与宽槽位）   |
+|  try_count(u16)           : 本方法 TryEntry 条数                       |
+|  flags(u16)               : bit0=is_static, bit1=has_string_uninit    |
+|  ret_kind(u8) | param_count(u8) | reserved(u16)                       |
++-----------------------------------------------------------------------+
+| MethodParamKinds Blob (u8 数组，尾部 4 字节对齐填充)                    |
++-----------------------------------------------------------------------+
+| Bytecode Blob (各方法已置换 wire_op 的变长 VMP 指令流)                  |
++-----------------------------------------------------------------------+
+| TryEntry[try_entry_count] (16 bytes each，严格按声明顺序排列)           |
+|  start_pc(u32)       : 覆盖起始 VMP 字节偏移（含）                      |
+|  end_pc(u32)         : 覆盖结束 VMP 字节偏移（不含）                    |
+|  handler_pc(u32)     : 异常处理器入口 VMP 字节偏移                     |
+|  catch_type_idx(u32) : TypePool 索引；0xFFFF_FFFF 表示 catch_all      |
++-----------------------------------------------------------------------+
+```
+
+### 7.4 设备端解释器对接不变量（C++17 侧边界）
+
+- **并发懒缓存**：`TypePool`（`jclass` GlobalRef）、`FieldPool`（`jfieldID`）与 `MethodRefPool`（`jmethodID`）按数组下标懒加载，采用原子槽位与一次性解析锁保证多线程安全；类查找统一经由 `nativeInit` 缓存的 `appClassLoader`，规避原生后台线程 `FindClass` 失败。
+- **`INVOKE_SUPER` 定义类锚定**：必须按 `MethodMeta.declaring_class_idx` 取定义类再调用 `JNI->GetSuperclass` 获得目标父类 `jclass`，严禁调用 `JNI->GetObjectClass(this)`，防止子类多态调用陷入无限递归。
+- **显式空指针保护与异常流**：对字段、数组与实例调用前必须显式判空并主动抛 `NullPointerException`（防止 CheckJNI abort）；每次可能抛异常的 JNI 调用后统一执行 `ExceptionCheck` → `ExceptionOccurred` → `ExceptionClear` 并按 `TryEntry` 声明顺序线性匹配。
+- **LocalRef 确定性回收**：每个引用槽维护别名计数，在槽位覆写、指令临时对象销毁及帧退出时精准 `DeleteLocalRef`，防止长循环触发 JNI LocalRef 表溢出。
+
+## 8. 可观测性输出与验证标准
+
+### 8.1 `vmp-mapping.txt` 与 `report.json`
+
+`vmp-mapping.txt` 按 `method_id` 升序逐行输出：
+
+```text
+# android-shield vmp-mapping v1
+0 -> com.example.security.Signer#sign([B)[B | dex=classes.dex | vmp_bytes=148 | tries=1
+1 -> com.example.risk.Engine#eval(II)Z | dex=classes2.dex | vmp_bytes=92 | tries=0
+```
+
+`report.json` 记录各 DEX 槽位增量、受保护方法数与每个被跳过方法的精确 `skip_reason` 与定位详情，供 CI 审计与告警。
+
+### 8.2 五级自动化验证门禁
+
+1. **基础编码单元测试**：覆盖 ULEB128 / ULEB128p1 / SLEB128 边界值，以及 MUTF-8 对 `U+0000`、BMP 中文与 Emoji 代理对（如 `U+1F600`）的 UTF-16 码元排序正确性。
+2. **真实 MultiDex 恒等往返验证**：对真实编译的多 DEX 样本执行「解析 → 无业务修改直接写回」，使用 Android SDK `dexdump -c` 校验零错误，且类、方法、字段签名清单与原文件完全一致。
+3. **重映射与容量压力验证**：构造同时包含静态初值、运行时注解、参数注解、跨字节宽度 `encoded_value`、Lambda（`call_site` / `method_handle`）、`packed-switch`、`sparse-switch`、`fill-array-data`、`try-catch` 及超过 `16` 个参数方法的样本 DEX，注入 `VmpRuntime` 符号触发全表重排，验证 `dexdump -c` 零错误，并单独构造逼近 `65535` `string_ids` 阈值的负样本验证 `DEX_INDEX_OVERFLOW` 安全降级。
+4. **ART 真机 Verifier 与 Stub 全覆盖门禁**：覆盖全部 10 种返回类型、静态与实例方法、无参/超 8 参/超 16 参方法、`synchronized` 方法及高寄存器号方法；除 `dexdump -c` 外，必须安装至真机执行 `adb shell cmd package compile -m verify -f <pkg>` 拉起 `dex2oat` 全量跑通 ART Verifier，确保零 `VerifyError`。
+5. **跨语言 Golden 与等价性回归**：在 `protocol/golden/` 固化边界向量（`INT32_MIN / -1`、浮点饱和转换、`switch`、数组填充、`new-instance String`、`invoke-super` 多态继承、嵌套 `try-catch-finally`），确保 Rust 序列化输出与 C++17 宿主机解码逐字段一致，且加固前后在 API 24 与 Android 15/16（16 KB 页设备）上的 `androidTest` 返回值、副作用与抛出异常类型完全一致。
