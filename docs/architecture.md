@@ -49,7 +49,7 @@ flowchart TD
     Frontend --> Host
     Host -.-> Contract
     Device -.-> Contract
-    Host -->|注入 libshield.so + vmp-bridge.dex + shield.dat| Device
+    Host -->|注入 libshield.so + vmp-bridge.dex + assets/shield.dat| Device
 ```
 
 ## 3. 核心架构接缝
@@ -102,21 +102,24 @@ Nonce 与密钥派生约定：
 
 ### 3.4 零 `Application` 侵入加载与 MultiDex / ABI 兼容
 
-- **载荷加载**：`VmpRuntime` 静态块执行 `System.loadLibrary("shield")` 后，通过 `VmpRuntime.class.getClassLoader().getResourceAsStream("shield.dat")` 读取 APK 根目录的载荷并调用 `nativeInit(payload, appClassLoader)`。该方式不依赖 `Context`，无需修改 `AndroidManifest.xml` 或代理 `Application`，同时将 App 的 `ClassLoader` 传入 Native 缓存，避免后台线程 `FindClass` 查找业务类失败。
-- **MultiDex 注入**：不向原 `classes.dex` 追加桥接类（避免触发 65536 方法数上限），而是将预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`。
+- **载荷加载（`assets/shield.dat` 双通道）**：载荷统一存放在标准 `assets/shield.dat`（强制 `STORED` 不压缩），原生兼容 APK 与未来 AAB（`base/assets/`）目录规范。`VmpRuntime` 静态块执行 `System.loadLibrary("shield")` 后仅调用 `nativeInit(appClassLoader)`，不依赖 `Context`，无需修改 `AndroidManifest.xml` 或代理 `Application`：
+  - **主通道（Native 零拷贝直读）**：Native 层通过 `/proc/self/maps` 或 `ClassLoader` 定位 `base.apk` 路径，直接解析 ZIP Local File Header 并以 `mmap` 只读映射 `assets/shield.dat`（RASP 扩展阶段无缝切换为内联 `SVC #0` `openat`/`mmap` 绕过 `libc` Hook），避免 Java 堆整包拷贝峰值，也消除 `nativeInit(byte[], ...)` 入参被 Java 层 Hook 直接截获的风险；同时缓存 `appClassLoader` 避免后台线程 `FindClass` 查找业务类失败。
+  - **回退通道（`ClassLoader` 流式兜底）**：仅当 Split APK 或定制容器导致 Native 无法直接定位主 APK 时，回退至 `VmpRuntime.class.getClassLoader().getResourceAsStream("assets/shield.dat")` 读取。
+- **MultiDex 注入与 64K 槽位预检**：不向原 `classes.dex` 追加桥接类，而是将预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`。但将源 DEX 内的受保护方法改写为调用 `VmpRuntime.exec*` 的 Stub 时，仍会在源 DEX 中按需新增 `VmpRuntime` 与基本类型装箱的 `method_ids` / `type_ids` / `proto_ids` 引用；因此 **Pass 1 资格校验**会按目标 DEX 实际待保护方法精确估算新增引用数并核查 65535 剩余槽位，不足时自动跳过该 DEX 并在 `report.json` 输出告警。
 - **ABI 严格匹配**：仅向原 APK `lib/` 目录下已存在的 ABI 注入对应架构的 `libshield.so`；当原 APK 不包含任何 `.so`（纯 Java/Kotlin 应用）时，默认同时注入 `arm64-v8a` 与 `armeabi-v7a`。
 
 ### 3.5 可观测性与安全降级
 
 - **映射表输出**：每次加固生成 `vmp-mapping.txt`（记录 `method_id` 与原始类/方法签名映射）及 `report.json`（记录已保护方法、跳过方法及具体原因），便于线上崩溃排查与自动化审计。
-- **安全降级策略**：遇到 `<init>` 构造函数、`native` / `abstract` 方法或当前运行时暂不支持的 Dalvik 指令时，自动跳过并在报告中标明原因，避免产生 `VerifyError` 或运行时崩溃。
+- **安全降级策略**：遇到 `<init>` 构造函数、`native` / `abstract` 方法、源 DEX 64K 索引剩余槽位不足、无法安全追踪配对的复杂 `String` `<init>` 控制流、当前运行时暂不支持的 Dalvik 指令（如 `invoke-custom` / `invoke-polymorphic`，以及块级 `monitor-enter` / `monitor-exit` 支持启用前）时，自动跳过并在 `report.json` 中标明原因，避免产生 `VerifyError`、索引溢出或运行时崩溃。
 
 ## 4. 设备端 Native 运行时设计要点
 
 - **编译与符号收敛**：`runtime-native/CMakeLists.txt` 默认启用 `-fno-rtti -fno-exceptions -fvisibility=hidden -ffunction-sections -fdata-sections -Wl,--gc-sections`，通过 version script 仅暴露 `JNI_OnLoad`，同时预留 `-DSHIELD_CLANG_BIN` 与 `-DSHIELD_OLLVM_FLAGS` 开关以平滑切换 OLLVM Clang。
 - **虚拟寄存器与 LocalRef 管理**：每个虚拟寄存器槽位维护标量值、引用句柄与别名引用计数；在寄存器覆写与解释器帧退出时精准调用 `DeleteLocalRef`，防止高频循环触发 JNI LocalRef 表溢出。
-- **面向对象与异常语义**：
-  - `new-instance` 映射为 `AllocObject`，后续 `invoke-direct <init>` 映射为 `CallNonvirtualVoidMethodA`。
+- **面向对象、同步锁与异常语义**：
+  - **`new-instance` 与 `java.lang.String` 构造特判**：普通类若 `new-instance` 与对应 `invoke-direct <init>` 紧邻，由 Rust IR 层 Peephole 融合为单条 `VMP_NEW_OBJECT`（直走 `JNI->NewObjectA`）；非紧邻场景走 `AllocObject` + `CallNonvirtualVoidMethodA`。针对 `java.lang.String`（ART 6.0+ 上对其调用 `AllocObject` 会直接异常或产生非法空串），IR 与解释器标记为 `UNINITIALIZED_STRING` 状态并延迟至 `<init>` 时调用 `JNI->NewObjectA` 回填所有别名槽位；若跨分支控制流导致无法安全配对，由 Pass 1 自动降级跳过。
+  - **方法级与块级同步锁语义**：方法级 `ACC_SYNCHRONIZED` 保留在 `class_data_item` 上，由 ART 在进出 Stub 时自动管理锁；块级 `monitor-enter` / `monitor-exit` 在未启用运行时锁支持前由 Pass 1 自动跳过；启用后，执行 `JNI->MonitorEnter` 前必须显式判空（为 `null` 则主动抛出 `NullPointerException`，防止 CheckJNI abort），并在解释器帧内维护已持锁列表与 `catch_all` 异常展开路径，确保正常返回、异常跳转或帧退出时 100% 配对调用 `MonitorExit`。
   - `invoke-super` 解析当前类的父类 `jclass` 并调用 `CallNonvirtual*MethodA`。
   - 每次可能抛出异常的 JNI 调用后均执行 `ExceptionCheck()`、`ExceptionOccurred()` 与 `ExceptionClear()`，按方法异常表匹配 `try-catch` 处理器跳转或向上重抛至 Java 层。
 

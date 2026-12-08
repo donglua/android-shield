@@ -37,7 +37,7 @@ crates/shield-dex/src/
 | **`class_data_item`** | `static_fields`、`instance_fields`、`direct_methods`、`virtual_methods` 必须按索引严格升序后进行差值 ULEB128 编码 | 写回前按新索引重排再编码 `idx - prev_idx` |
 | **注解排序** | `annotations_directory_item` 内各项按 `field/method_idx` 升序；`annotation_set_item` 内按 `type_idx` 升序；`encoded_annotation` 内元素按 `name_idx` 升序 | 注解段写回前强制排序 |
 | **`code_item.tries` 对齐** | 当 `tries_size > 0` 且 `insns_size` 为奇数时，`insns[]` 与 `tries[]` 之间必须插入 2 字节 `0x0000` padding | 根据 `(insns_size & 1) != 0` 自动补齐 |
-| **64K 索引容量** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不得超过 `65535` | 注入 `VmpRuntime` 与装箱引用（最多约 12 项）前先做容量预检，超限时按配置报错或跳过该 DEX |
+| **64K 索引容量** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不得超过 `65535` | Pass 1 资格校验阶段按该 DEX 实际待保护方法所需 `exec*` 与装箱引用做**按需槽位预检**（最多约 12 项），超限时自动跳过该 DEX 并在 `report.json` 中告警 |
 
 ## 3. 全 DEX 索引重映射清单（`remap.rs`）
 
@@ -80,8 +80,10 @@ crates/shield-dex/src/
 
 - 跳过 `abstract`、`native` 或无 `code_item` 的方法。
 - 跳过 `<init>` 构造函数（ART 校验器强制要求 `<init>` 在当前方法内直接对 `p0` 执行 `invoke-direct` 调用父类或同类构造函数，不可替换为外部 Stub）。
-- 跳过包含当前运行时暂未实现指令的方法（例如 `invoke-custom`、`invoke-polymorphic`）。
+- 跳过包含当前运行时暂未实现或未启用指令的方法（例如 `invoke-custom`、`invoke-polymorphic`，以及在解释器块级锁支持启用前的 `monitor-enter` / `monitor-exit`）。
+- 跳过跨分支控制流导致无法安全配对 `new-instance` 与 `<init>` 的 `java.lang.String` 构造场景（正常可配对场景经 IR 标记/融合走 `JNI->NewObjectA`）。
 - 跳过 `registers_size > 240` 的极端方法，避免 Stub 寄存器编码越界。
+- 若所在 DEX 扣除已有条目后不足以容纳本次按需新增的 `VmpRuntime` / 装箱索引，Pass 1 跳过该 DEX 并在报告中记录容量告警。
 - 保留 `ACC_SYNCHRONIZED` / `ACC_DECLARED_SYNCHRONIZED` 访问标志在 `class_data_item` 上，由 ART 在进出 Stub 时自动完成方法级锁管理。
 
 ### 4.3 VMP 字节码规范化编码

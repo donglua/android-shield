@@ -29,7 +29,7 @@ crates/shield-apk/src/
    - 原 APK 既有的 `lib/<abi>/*.so`：**保留原压缩方式**。原为 `STORED` 的按 16 KB 偏移对齐；原为 `DEFLATED`（如 `extractNativeLibs="true"` 场景）的保持 `DEFLATED`，避免强行展开导致包体积大幅膨胀。
    - 新增注入的 `libshield.so`：强制 `STORED` 并按 16 KB 偏移对齐（体积较小，在 `extractNativeLibs` 为 `true` 或 `false` 模式下均可正常加载）。
    - `classes*.dex`：沿用原 `classes.dex` 的压缩模式；追加的 `classes{N+1}.dex` 与之保持一致。
-   - `shield.dat`：位于 APK 根目录，强制 `STORED`。
+   - `assets/shield.dat`：存放于标准 `assets/` 目录，强制 `STORED`（不压缩）并按 4 B 对齐，便于 Native 层直接解析 ZIP 并 `mmap` 读取，同时原生兼容后续 AAB（`base/assets/`）布局。
 
 ### 2.2 精确对齐算法（兼容 `zipalign -P 16 4`）
 

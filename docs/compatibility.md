@@ -40,7 +40,7 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 | **R8 / ProGuard 混淆产物** | 完全支持 | 传入 `--r8-mapping` 可将 `include/exclude` 中的原始类/方法名解析为混淆后符号；若使用 `rules.annotations`，R8 需保留注解类与 `-keepattributes RuntimeVisibleAnnotations`；同时注意为目标受保护方法保留防内联规则，避免被 R8 直接内联进调用方导致方法消失 |
 | **反射与注解框架（Retrofit、Room、Dagger、Gson）** | 完全支持 | 原类名、方法签名、修饰符与运行时注解均保留在 DEX 中，外部反射与注解读取无感知 |
 | **多进程与后台线程** | 完全支持 | 初始化阶段已缓存应用 `ClassLoader`，子线程与 Native 附着线程均可正常解析业务类 |
-| **同步方法（`synchronized`）** | 完全支持 | 方法级 `ACC_SYNCHRONIZED` 标志保留在原方法定义上，由 ART 进出 Stub 自动管理锁 |
+| **同步方法与同步块（`synchronized`）** | 方法级完全支持；块级按开关支持 | 方法级 `ACC_SYNCHRONIZED` 标志保留在原方法定义上，由 ART 进出 Stub 自动管理锁；块级 `synchronized (obj)`（`monitor-enter` / `monitor-exit`）在运行时锁支持启用前由 Pass 1 自动跳过，启用后通过显式判空与异常安全锁栈保证 100% 配对释放 |
 | **构造函数（`<init>`）** | 自动跳过 | ART 字节码校验器强制要求 `<init>` 内直接执行 `invoke-direct` 调用父类或同类构造，Phase 1 由资格校验自动跳过并记入报告 |
 | **`invoke-custom` / `invoke-polymorphic`** | 自动跳过 | 高 `minSdk` 下部分 Java 8+ 动态调用指令，遇到时自动跳过该方法，避免运行时异常 |
 | **强依赖调用栈深度的方法** | 不建议纳入规则 | 进入 VMP 后 Java 调用栈会多出一层 `VmpRuntime.exec*`，且目标方法行号信息已擦除；依赖固定 `getStackTrace()[N]` 索引的逻辑应通过 `exclude` 排除 |
@@ -50,7 +50,7 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 
 1. **64K 方法数上限**：
    - `vmp-bridge.dex` 追加为独立 `classes{N+1}.dex`，不占用原主 DEX 的方法数配额。
-   - 被改写方法所在的源 DEX 仍需新增约 10–12 条 `VmpRuntime` 与基本类型装箱方法引用；若某单个 DEX 的 `method_ids` 已逼近 `65535` 上限，`shield-dex` 在改写前会执行容量预检并按配置报错或跳过该 DEX，防止产出越界文件。
+   - 被改写方法所在的源 DEX 仍需按需新增最多约 10–12 条 `VmpRuntime` 与基本类型装箱 `method_ids` / `type_ids` / `proto_ids` 引用；**Pass 1 资格校验**在改写前精确核查源 DEX 剩余槽位，若已逼近 `65535` 上限则自动跳过该 DEX 并在 `report.json` 给出拆分告警，防止产出越界文件。
 2. **DEX 格式版本**：
    - 完整支持主流 AGP / D8 产出的 **DEX v35–v40** 单文件格式。
    - Android 15 及以上引入的 **DEX v41 多容器单文件格式**（多个 DEX 合并存放于同一文件中）在当前基线中会显式识别并拒绝处理，留待后续阶段扩展支持。
