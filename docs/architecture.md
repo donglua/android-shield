@@ -1,0 +1,154 @@
+# 系统总体架构设计
+
+本文档描述 `android-shield` 的总体技术架构、双端职责划分、二进制容器协议与商业化扩展接缝，供核心开发与架构评审使用。具体模块二进制细节见 [`shield-dex` 技术规格](shield-dex.md) 与 [`shield-apk` 技术规格](shield-apk.md)。
+
+## 1. 架构定位与设计原则
+
+1. **脱离目标构建系统**：作为独立单二进制 CLI 运行，直接处理已编译或已混淆（R8 / ProGuard）的成品 APK，不要求目标 App 引入 Gradle 插件或修改业务源码结构。
+2. **主机端全 Rust + 设备端 C/C++17 混合选型**：
+   - 主机端（`crates/`）采用纯 Rust 实现，交付单一原生可执行文件，不依赖 JVM 与外部 `apksigner`，同时获得安全的二进制解析性能与便于服务化的代码底座。
+   - 设备端（`runtime-native/`）采用纯 C/C++17（关闭 RTTI 与 C++ 异常），可直接接入 Android NDK Clang 或 OLLVM / Hikari / Polaris 混淆编译器，保持极小 `.so` 体积，并支持 Clang Computed Goto 间接跳转分发与内联汇编系统调用。
+3. **无 ART 私有结构依赖**：VMP 解释器与运行时交互完全基于标准 JNI，保障 Android 7.0 至高版本及厂商定制 ROM 的兼容性。
+4. **高版本签名与合规基线**：面向 `minSdk >= 24`，采用纯 Rust 实现 APK Signature Scheme v2 与 v3 签名，放弃旧式 v1 JAR 签名；原生满足 Android 15 及以上设备的 16 KB `.so` 页对齐要求，运行时不采集隐私敏感设备标识。
+
+## 2. 总体数据流与组件关系
+
+```mermaid
+flowchart TD
+    subgraph Frontend["输入与策略层"]
+        I1["输入制品: APK / 未来扩展 AAB、AAR、DEX"]
+        I2["策略配置: YAML 分级规则 / R8 mapping / 签名与风控策略"]
+    end
+
+    subgraph Host["主机端加固引擎 (Rust 单二进制 shield-cli)"]
+        P0["Workspace 模型: MultiDex / ABI / Manifest / ZIP Entry"]
+        P1["Pass 1: 规则匹配与资格校验"]
+        P2["Pass 2: Dex-VMP 虚拟化 Pass"]
+        P3["Pass 3: DEX 整体加密与方法抽取 Pass (扩展)"]
+        P4["Pass 4: SO 段加密与符号隐藏 Pass (扩展)"]
+        P5["Pass 5: RASP 策略与签名证书绑定 Pass (扩展)"]
+        P6["Pass 6: 运行时注入 + 4 B / 16 KB 对齐打包 + v2/v3 签名 + 映射表输出"]
+        P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6
+    end
+
+    subgraph Contract["单源协议契约 (protocol/)"]
+        C1["SHLD TLV 容器规范 + VMP 规范 Opcode 表 + 跨语言 Golden 向量"]
+    end
+
+    subgraph Device["设备端 Native 运行时 (C/C++17 + NDK / OLLVM Clang)"]
+        R1["Core: SHLD 容器解析与可插拔加密"]
+        R2["Engine A: Dex-VMP JNI 解释器"]
+        R3["Engine B: DEX 加载与解密还原引擎 (扩展)"]
+        R4["Engine C: SO 自定义装载引擎 (扩展)"]
+        R5["RASP: 内联 SVC 反调试 / 反注入 / 防 Dump / 签名校验 (扩展)"]
+        R6["Self-Hardening: OLLVM 控制流平坦化 / 虚假控制流 / 字符串加密"]
+    end
+
+    Frontend --> Host
+    Host -.-> Contract
+    Device -.-> Contract
+    Host -->|注入 libshield.so + vmp-bridge.dex + shield.dat| Device
+```
+
+## 3. 核心架构接缝
+
+### 3.1 Pass 驱动加固流水线
+
+主机端 CLI 将加固流程抽象为按序执行的 `ProtectionPass` 管道：
+
+- 每个 Pass 仅读写统一的 `ApkWorkspace` 内存模型（包含所有 `classes*.dex`、`lib/<abi>/` 条目、资源与清单元数据）。
+- 新增保护能力（例如 DEX 加密壳、ELF/SO 加固、资源混淆、AAB 支持）只需实现新的 `ProtectionPass` 并注册到管道，无需重写主框架。
+
+### 3.2 单源协议契约与 `SHLD` TLV 容器
+
+为防止 Rust 主机端与 C/C++ 设备端之间出现二进制格式漂移，所有协议常量、Section 类型、加密算法 ID 与规范 Opcode 编号统一维护在 `protocol/shld_spec.toml`，通过代码生成脚本同步产出 Rust 模块与 C/C++ 头文件，并由跨语言 Golden 测试向量持续校验。
+
+`SHLD` 载荷文件统一使用 Little-Endian 字节序，结构如下：
+
+```text
++------------------------------------------------------------------+
+| File Header (32 bytes, 明文)                                      |
+|  magic[4]="SHLD" | ver(u16)=1 | flags(u16) | section_count(u16)  |
+|  reserved(u16)   | nonce[12]  | salt[4]    | header_crc32(u32)   |
++------------------------------------------------------------------+
+| Section Directory (section_count * 20 bytes)                     |
+|  section_type(u16) | crypto_id(u8) | flags(u8)                   |
+|  offset(u32)       | raw_size(u32) | enc_size(u32) | crc32(u32)  |
++------------------------------------------------------------------+
+| Section Payloads (各自独立加密与 CRC32 校验)                      |
+|  0x0001 SEC_VMP_ISA     : 256 字节随机 Opcode 置换表              |
+|  0x0002 SEC_VMP_POOLS   : 全局 String / Type / Field / Method 池 |
+|  0x0003 SEC_VMP_METHODS : 方法元信息 + 规范 VMP 指令流 + 异常表   |
+|  0x0100+ (预留)         : 加密 DEX / SO 元数据 / RASP 与证书策略  |
++------------------------------------------------------------------+
+```
+
+### 3.3 双模式后端（快速模式与强加固模式）
+
+抽取层生成的 VMP 中间表示（IR）与最终 Stub / 运行时后端解耦，支持两种打包模式：
+
+- **快速模式（`mode: fast`）**：使用预编译的通用双 ABI `libshield.so`（通过 `include_bytes!` 内嵌在 `shield-cli` 中）与 Java Stub 转发。每次打包生成随机 Opcode 置换表与 ChaCha20 密钥流，打包机无需 NDK，耗时在秒级。
+- **强加固模式（`mode: hardened`，扩展模式）**：复用同一份 VMP IR，由 Rust 代码生成器输出本次打包专属的 C++ Opcode 分发逻辑（随机化 Computed Goto 表、复合指令与内嵌密文），调用本地 OLLVM Clang 现场编译专属 `libshield.so`，实现「一包一壳、一包一指令集」。
+
+### 3.4 零 `Application` 侵入加载与 MultiDex / ABI 兼容
+
+- **载荷加载**：`VmpRuntime` 静态块执行 `System.loadLibrary("shield")` 后，通过 `VmpRuntime.class.getClassLoader().getResourceAsStream("shield.dat")` 读取 APK 根目录的载荷并调用 `nativeInit(payload, appClassLoader)`。该方式不依赖 `Context`，无需修改 `AndroidManifest.xml` 或代理 `Application`，同时将 App 的 `ClassLoader` 传入 Native 缓存，避免后台线程 `FindClass` 查找业务类失败。
+- **MultiDex 注入**：不向原 `classes.dex` 追加桥接类（避免触发 65536 方法数上限），而是将预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`。
+- **ABI 严格匹配**：仅向原 APK `lib/` 目录下已存在的 ABI 注入对应架构的 `libshield.so`；当原 APK 不包含任何 `.so`（纯 Java/Kotlin 应用）时，默认同时注入 `arm64-v8a` 与 `armeabi-v7a`。
+
+### 3.5 可观测性与安全降级
+
+- **映射表输出**：每次加固生成 `vmp-mapping.txt`（记录 `method_id` 与原始类/方法签名映射）及 `report.json`（记录已保护方法、跳过方法及具体原因），便于线上崩溃排查与自动化审计。
+- **安全降级策略**：遇到 `<init>` 构造函数、`native` / `abstract` 方法或当前运行时暂不支持的 Dalvik 指令时，自动跳过并在报告中标明原因，避免产生 `VerifyError` 或运行时崩溃。
+
+## 4. 设备端 Native 运行时设计要点
+
+- **编译与符号收敛**：`runtime-native/CMakeLists.txt` 默认启用 `-fno-rtti -fno-exceptions -fvisibility=hidden -ffunction-sections -fdata-sections -Wl,--gc-sections`，通过 version script 仅暴露 `JNI_OnLoad`，同时预留 `-DSHIELD_CLANG_BIN` 与 `-DSHIELD_OLLVM_FLAGS` 开关以平滑切换 OLLVM Clang。
+- **虚拟寄存器与 LocalRef 管理**：每个虚拟寄存器槽位维护标量值、引用句柄与别名引用计数；在寄存器覆写与解释器帧退出时精准调用 `DeleteLocalRef`，防止高频循环触发 JNI LocalRef 表溢出。
+- **面向对象与异常语义**：
+  - `new-instance` 映射为 `AllocObject`，后续 `invoke-direct <init>` 映射为 `CallNonvirtualVoidMethodA`。
+  - `invoke-super` 解析当前类的父类 `jclass` 并调用 `CallNonvirtual*MethodA`。
+  - 每次可能抛出异常的 JNI 调用后均执行 `ExceptionCheck()`、`ExceptionOccurred()` 与 `ExceptionClear()`，按方法异常表匹配 `try-catch` 处理器跳转或向上重抛至 Java 层。
+
+## 5. CLI 接口与配置约定
+
+```bash
+# 执行加固
+shield-cli protect \
+  --input app.apk \
+  --output app-protected.apk \
+  --config shield-config.yaml \
+  --keystore release.p12 --ks-pass <pass> --ks-key-alias <alias> --key-pass <pass> \
+  --mapping-out vmp-mapping.txt \
+  --report report.json
+
+# 检查加固产物与载荷段信息
+shield-cli inspect --input app-protected.apk
+
+# 校验 APK v2/v3 签名完整性
+shield-cli verify --input app-protected.apk
+```
+
+配置文件 `shield-config.yaml` 示例：
+
+```yaml
+version: 1
+mode: fast
+
+vmp:
+  enabled: true
+  rules:
+    annotations:
+      - com.example.VmpProtect
+    include:
+      - com.example.security.Signer#sign(*)
+      - com.example.risk.*#*
+    exclude:
+      - com.example.risk.HotLoop#fastCalc(*)
+  skipUnsupported: true
+
+# 后续扩展配置块占位
+# dexEncrypt: { enabled: false }
+# soProtect:  { enabled: false }
+# rasp:       { antiDebug: false, antiHook: false, certSha256: "" }
+```
