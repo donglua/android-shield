@@ -9,7 +9,7 @@
 | **最低系统版本** | Android 7.0（API 24）及以上 | 采用纯 Rust APK Signature Scheme v2/v3 签名，不生成旧式 v1（JAR）签名 |
 | **高版本系统** | Android 7.0 至 Android 16+（API 24–37+） | 默认基线（`Core + Dex-VMP`）仅依赖标准 DEX、标准 JNI 与标准 APK 签名规范，严格零 ART/Bionic 私有结构与 `@hide` API 依赖；若启用可选 DEX 方法抽取或 SO 自定义装载扩展引擎，按各自支持矩阵单独声明兼容范围 |
 | **厂商定制 ROM** | HyperOS、EMUI / HarmonyOS 兼容层、ColorOS、OriginOS、OneUI | 不替换 `Application`，不使用 `RWX` 可执行内存，受 ROM 魔改影响极低 |
-| **16 KB 页大小设备** | 壳体原生支持（Android 15 及以上） | `libshield.so` 编译强制启用 `-Wl,-z,max-page-size=16384`，所有未压缩 `.so` 按 16 KB 文件偏移对齐；原包自带的非 16 KB 第三方 `.so` 保留原内容不破坏，详见第 2.1 节 |
+| **16 KB 页大小设备** | 壳体原生支持（Android 15 及以上） | 64 位 `libshield.so`（`arm64-v8a` / `x86_64`）编译强制启用 `-Wl,-z,max-page-size=16384` 且全部未压缩 64 位 `.so` 按 16 KB 文件偏移对齐；历史 32 位 `.so`（`armeabi-v7a` / `x86`）维持常规 4 KB 对齐；原包自带的非 16 KB 第三方 `.so` 保留原内容不破坏，详见第 2.1 节 |
 
 > 若业务确有兼容 Android 5.0–6.0（API 21–23）的历史设备需求，需在 `shield-apk` 扩展可选的 v1 签名模式，默认基线不启用。
 
@@ -18,7 +18,7 @@
 - **标准支持架构**：默认预编译 `arm64-v8a` 与 `armeabi-v7a`。
 - **ABI 严格匹配策略**：
   - 原 APK 含有 `lib/<abi>/` 目录时，仅向其已存在的 ABI 目录注入对应 `libshield.so`，不额外新增无关 ABI，避免干扰系统的 32/64 位进程选择。
-  - 原 APK 不含任何 `.so`（纯 Java / Kotlin 应用）时，默认同时注入 `arm64-v8a` 与 `armeabi-v7a`。
+  - 原 APK 不含任何 `.so`（纯 Java / Kotlin 应用）时，默认（`abiFilter: auto`）同时注入 `arm64-v8a` 与 `armeabi-v7a`；若在 YAML 中设置 `abiFilter: arm64-only`，则仅注入 `arm64-v8a`，避免为纯 64 位分发应用引入额外的 32 位 `.so` 体积。
 - **x86 / x86_64 模拟器与云手机**：
   - 具备 ARM 转译层（如 `libndk_translation` / `libhoudini`）的环境可直接运行 ARM 架构产物。
   - 纯 `x86_64` 无转译环境需额外编译并打包 `x86_64` 目标的 `libshield.so`（C/C++ 运行时源码无需改动）。若输入 APK 包含 `lib/x86_64/` 而 CLI 未内置对应库，打包阶段应显式报错提示，避免运行期出现 `UnsatisfiedLinkError`。

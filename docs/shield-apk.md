@@ -26,8 +26,8 @@ crates/shield-apk/src/
 2. **清理旧签名残留**：重打包阶段过滤原 `META-INF/MANIFEST.MF`、`META-INF/*.SF`、`META-INF/*.RSA`、`META-INF/*.DSA`、`META-INF/*.EC` 与 `META-INF/SIG-*`，避免残留失效的 v1 签名条目。
 3. **条目压缩策略**：
    - `resources.arsc`：强制 `STORED`（不压缩）。
-   - 原 APK 既有的 `lib/<abi>/*.so`：**保留原压缩方式**。原为 `STORED` 的按 16 KB 偏移对齐；原为 `DEFLATED`（如 `extractNativeLibs="true"` 场景）的保持 `DEFLATED`，避免强行展开导致包体积大幅膨胀。
-   - 新增注入的 `libshield.so`：强制 `STORED` 并按 16 KB 偏移对齐（体积较小，在 `extractNativeLibs` 为 `true` 或 `false` 模式下均可正常加载）。
+   - 原 APK 既有的 `lib/<abi>/*.so`：**保留原压缩方式**。原为 `STORED` 的，64 位 ABI（`arm64-v8a` / `x86_64`）按 16 KB 偏移对齐，32 位 ABI（`armeabi-v7a` / `x86`）按 4 KB 偏移对齐；原为 `DEFLATED`（如 `extractNativeLibs="true"` 场景）的保持 `DEFLATED`，避免强行展开导致包体积大幅膨胀。
+   - 新增注入的 `libshield.so`：强制 `STORED`，64 位 ABI 按 16 KB 偏移对齐，32 位 ABI 按 4 KB 偏移对齐（体积较小，在 `extractNativeLibs` 为 `true` 或 `false` 模式下均可正常加载）。
    - `classes*.dex`：沿用原 `classes.dex` 的压缩模式；追加的 `classes{N+1}.dex` 与之保持一致。
    - `assets/shield.dat`：存放于标准 `assets/` 目录，强制 `STORED`（不压缩）并按 4 B 对齐，便于 Native 层直接解析 ZIP 并 `mmap` 读取，同时原生兼容后续 AAB（`base/assets/`）布局。
 
@@ -37,7 +37,8 @@ crates/shield-apk/src/
 
 | 条目类型 | 压缩方式 | 对齐边界 `A` | 适用要求 |
 | :--- | :--- | :--- | :--- |
-| `lib/*/*.so` | `STORED` | **`16384`（16 KB）** | 同步满足 Android 6–14（4 KB）与 Android 15+（16 KB）页大小要求 |
+| `lib/<64-bit abi>/*.so`（`arm64-v8a` / `x86_64`） | `STORED` | **`16384`（16 KB）** | 同步满足 Android 6–14（4 KB）与 Android 15+（16 KB）页大小要求 |
+| `lib/<32-bit abi>/*.so`（`armeabi-v7a` / `x86`） | `STORED` | **`4096`（4 KB）** | 满足历史 32 位设备的 4 KB 页大小要求，避免纯 32 位老包冗余填充 |
 | `resources.arsc` 及其他 `STORED` 条目 | `STORED` | **`4`** | Android `AssetManager` mmap 强制要求 |
 | `DEFLATED` 条目 | `DEFLATED` | `1`（无需对齐） | 常规压缩条目 |
 
@@ -160,22 +161,22 @@ v3_value = LP( signers )
 | 格式 | CLI 参数形式 | 实现要点 |
 | :--- | :--- | :--- |
 | **PEM** | `--cert cert.pem --key key.pem` | 解析 PKCS#8 私钥与 X.509 证书链，适合自动化流水线密钥管理 |
-| **PKCS#12**（`.p12` / `.pfx`） | `--keystore release.p12 --ks-pass ... --ks-key-alias ...` | 现代 `keytool` 默认格式，按 alias 提取私钥与证书链 |
-| **JKS**（`.jks`） | `--keystore debug.jks --ks-pass ... --ks-key-alias ... --key-pass ...` | 实现 Java KeyStore v2（Magic `0xfeedfeed`）读取器：校验尾部 `SHA-1(password || "Mighty Aphrodite" || body)`，并使用 `SunKeyProtector` SHA-1 密钥流解密 PKCS#8 `EncryptedPrivateKeyInfo` |
+| **PKCS#12**（`.p12` / `.pfx`） | `--keystore release.p12 --ks-pass env:SHIELD_KS_PASS --ks-key-alias ...` | 现代 `keytool` 默认格式，按 alias 提取私钥与证书链；口令支持 `env:<VAR>`、`file:<PATH>`、`pass:<VALUE>`（推荐前两者） |
+| **JKS**（`.jks`） | `--keystore debug.jks --ks-pass env:SHIELD_KS_PASS --ks-key-alias ... --key-pass file:/path/to/key.pass` | 实现 Java KeyStore v2（Magic `0xfeedfeed`）读取器：校验尾部 `SHA-1(password || "Mighty Aphrodite" || body)`，并使用 `SunKeyProtector` SHA-1 密钥流解密 PKCS#8 `EncryptedPrivateKeyInfo` |
 
 ## 5. 第三方 `.so` 的 ELF 16 KB 巡检策略（`elf_audit.rs`）
 
 APK 的 16 KB 兼容由两个独立层级组成：**ZIP 容器文件偏移对齐**与 **ELF 内部 `PT_LOAD` 段对齐（`p_align >= 0x4000`）**：
 
-- **ZIP 层**：`shield-apk` 对全部 `STORED` 状态的 `.so` 统一执行 16 KB 文件偏移对齐。即使原 `.so` 是按 4 KB 页大小编译的，16 KB 偏移因是 4 KB 的整数倍而完全兼容，不影响正常加载。
+- **ZIP 层**：`shield-apk` 仅对 64 位 ABI（`arm64-v8a` / `x86_64`）的 `STORED` `.so` 执行 16 KB 文件偏移对齐，32 位 ABI（`armeabi-v7a` / `x86`）维持 4 KB 偏移对齐。即使原 64 位 `.so` 是按 4 KB 页大小编译的，16 KB 偏移因是 4 KB 的整数倍而完全兼容，不影响正常加载。
 - **ELF 层**：第三方历史 4 KB `.so` 不可通过简单改写二进制头无损转换为 16 KB（段间虚拟地址偏移已固化在指令与重定位表中），`shield-apk` 原样保留其内容不作破坏；同时在打包与 `inspect` 时解析所有 `arm64-v8a` `.so` 的 ELF64 Program Header 检查 `PT_LOAD.p_align`：
   - **默认模式（`warn`）**：检测到原 APK 含非 16 KB 的第三方 `.so` 时正常完成打包，仅在控制台与 `report.json` 中列出对应库清单并注明来源为原包自带。
   - **严格门禁模式（`--strict-16kb`）**：用于 Google Play 上架前 CI 校验，检出任意非 16 KB 的 `arm64-v8a` `.so` 即中止并报错。
-- **壳体自身约束**：`runtime-native` 编译 `libshield.so` 时强制传入 `-Wl,-z,max-page-size=16384`，确保注入的运行时库自身始终满足 16 KB ELF 对齐。
+- **壳体自身约束**：`runtime-native` 编译 64 位 `libshield.so`（`arm64-v8a` / `x86_64`）时强制传入 `-Wl,-z,max-page-size=16384`，确保注入的 64 位运行时库自身始终满足 16 KB ELF 对齐；32 位 `armeabi-v7a` 保持常规 4 KB 页对齐链接。
 
 ## 6. 验证标准
 
-1. **对齐校验**：对产物运行 Android SDK `zipalign -c -P 16 -v 4 output.apk`，确认全部 `STORED` 条目（含 16 KB `.so` 与 4 B `resources.arsc`）均校验通过。
+1. **对齐校验**：对纯 64 位或含 `arm64-v8a` 检验场景，使用 `shield-apk` 校验器确认全部 64 位 `STORED` `.so` 满足 16 KB 对齐、32 位 `STORED` `.so` 满足 4 KB 对齐、`resources.arsc` 满足 4 B 对齐；对仅含 64 位 `.so` 的产物直接运行 Android SDK `zipalign -c -P 16 -v 4 output.apk`，对含 32 位 `.so` 的产物运行 `zipalign -c -v 4 output.apk` 验证全部条目通过。
 2. **官方 `apksigner` 交叉校验**：分别使用 RSA-2048（JKS）、RSA-4096（PKCS#12）与 ECDSA P-256（PEM）证书签名测试 APK，执行 `apksigner verify --min-sdk-version 24 --verbose --print-certs output.apk`，断言 `v1 = false`、`v2 = true`、`v3 = true`。
 3. **篡改负向验证**：分别篡改 ZIP 条目区 1 bit、Central Directory 1 bit、EOCD 1 bit 或剥离 v3 Block，确认 `shield-apk` 内置校验器与 `apksigner verify` 均准确报校验未通过。
 4. **真机安装验证**：在 Android 7.0+（v2 路径）与 Android 9.0+ / Android 15+（v3 路径与 16 KB 页大小设备）上通过 `adb install` 正常安装运行。

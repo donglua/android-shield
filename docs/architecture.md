@@ -11,7 +11,7 @@
 3. **分层兼容性承诺（默认基线零 ART/Bionic 私有结构依赖）**：
    - **默认高稳定基线（`Core + Dex-VMP`）**：解释器与运行时交互完全基于标准 JNI 与标准 DEX，严格零 `libart.so` / Bionic Linker 私有结构依赖，保障 Android 7.0 至高版本及厂商定制 ROM 的稳定性。
    - **可选高对抗扩展引擎（DEX 方法抽取 / SO 自定义装载）**：默认关闭，按需启用；启用时单独声明支持的 Android API 版本矩阵、架构边界与回退策略。
-4. **高版本签名与合规基线**：面向 `minSdk >= 24`，采用纯 Rust 实现 APK Signature Scheme v2 与 v3 签名，放弃旧式 v1 JAR 签名；原生满足 Android 15 及以上设备的 16 KB `.so` 页对齐要求，运行时不采集隐私敏感设备标识。
+4. **高版本签名与合规基线**：面向 `minSdk >= 24`，采用纯 Rust 实现 APK Signature Scheme v2 与 v3 签名，放弃旧式 v1 JAR 签名；针对 64 位 ABI（`arm64-v8a` / `x86_64`）强制满足 Android 15 及以上设备的 ELF 与 ZIP 双重 16 KB 页对齐要求，历史 32 位 ABI（`armeabi-v7a` / `x86`）维持常规 4 KB 对齐，运行时不采集隐私敏感设备标识。
 
 ## 2. 总体数据流与组件关系
 
@@ -106,7 +106,7 @@ Nonce 与密钥派生约定：
   - **主通道（Native 零拷贝直读）**：Native 层通过 `/proc/self/maps` 或 `ClassLoader` 定位 `base.apk` 路径，直接解析 ZIP Local File Header 并以 `mmap` 只读映射 `assets/shield.dat`（RASP 扩展阶段无缝切换为内联 `SVC #0` `openat`/`mmap` 绕过 `libc` Hook），避免 Java 堆整包拷贝峰值，也消除 `nativeInit(byte[], ...)` 入参被 Java 层 Hook 直接截获的风险；同时缓存 `appClassLoader` 避免后台线程 `FindClass` 查找业务类失败。
   - **回退通道（`ClassLoader` 流式兜底）**：仅当 Split APK 或定制容器导致 Native 无法直接定位主 APK 时，回退至 `VmpRuntime.class.getClassLoader().getResourceAsStream("assets/shield.dat")` 读取。
 - **MultiDex 注入与 64K 槽位预检**：不向原 `classes.dex` 追加桥接类，而是将预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`。但将源 DEX 内的受保护方法改写为调用 `VmpRuntime.exec*` 的 Stub 时，仍会在源 DEX 中按需新增 `VmpRuntime` 与基本类型装箱的 `method_ids` / `type_ids` / `proto_ids` 引用；因此 **Pass 1 资格校验**会按目标 DEX 实际待保护方法精确估算新增引用数并核查 65535 剩余槽位，不足时自动跳过该 DEX 并在 `report.json` 输出告警。
-- **ABI 严格匹配**：仅向原 APK `lib/` 目录下已存在的 ABI 注入对应架构的 `libshield.so`；当原 APK 不包含任何 `.so`（纯 Java/Kotlin 应用）时，默认同时注入 `arm64-v8a` 与 `armeabi-v7a`。
+- **ABI 严格匹配与过滤开关**：仅向原 APK `lib/` 目录下已存在的 ABI 注入对应架构的 `libshield.so`；当原 APK 不包含任何 `.so`（纯 Java/Kotlin 应用）时，按 `abiFilter` 配置决定注入策略——默认 `auto` 同时注入 `arm64-v8a` 与 `armeabi-v7a`，设为 `arm64-only` 时仅注入 `arm64-v8a` 以节省 32 位原生库体积。
 
 ### 3.5 可观测性与安全降级
 
@@ -126,13 +126,16 @@ Nonce 与密钥派生约定：
 ## 5. CLI 接口与配置约定
 
 ```bash
-# 执行加固（未混淆包可省略 --r8-mapping）
+# 执行加固（未混淆包可省略 --r8-mapping；口令推荐使用 env:/file: 避免泄露于 CI 日志与 ps 进程表）
 shield-cli protect \
   --input app.apk \
   --output app-protected.apk \
   --config shield-config.yaml \
   --r8-mapping r8-mapping.txt \
-  --keystore release.p12 --ks-pass <pass> --ks-key-alias <alias> --key-pass <pass> \
+  --keystore release.p12 \
+  --ks-pass env:SHIELD_KS_PASS \
+  --ks-key-alias release \
+  --key-pass file:/path/to/key.pass \
   --mapping-out vmp-mapping.txt \
   --report report.json
 
@@ -148,6 +151,7 @@ shield-cli verify --input app-protected.apk
 ```yaml
 version: 1
 mode: fast
+abiFilter: auto # auto | arm64-only（仅对纯 Java/Kotlin 无原生库 APK 生效）
 
 vmp:
   enabled: true
