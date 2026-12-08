@@ -4,11 +4,13 @@
 
 ## 1. 架构定位与设计原则
 
-1. **脱离目标构建系统**：作为独立单二进制 CLI 运行，直接处理已编译或已混淆（R8 / ProGuard）的成品 APK，不要求目标 App 引入 Gradle 插件或修改业务源码结构。
+1. **脱离目标构建系统**：作为独立单二进制 CLI 运行，直接处理已编译或已混淆（R8 / ProGuard）的成品 APK，不要求目标 App 引入 Gradle 插件或修改业务源码结构。完全零侵入时可通过 `R8 mapping.txt`（`--r8-mapping`）配合 `include/exclude` 规则匹配目标方法；若采用注解标记（`rules.annotations`），仅需在 R8 混淆期保留对应注解类与注解元数据（如 `-keepattributes RuntimeVisibleAnnotations`）。
 2. **主机端全 Rust + 设备端 C/C++17 混合选型**：
    - 主机端（`crates/`）采用纯 Rust 实现，交付单一原生可执行文件，不依赖 JVM 与外部 `apksigner`，同时获得安全的二进制解析性能与便于服务化的代码底座。
    - 设备端（`runtime-native/`）采用纯 C/C++17（关闭 RTTI 与 C++ 异常），可直接接入 Android NDK Clang 或 OLLVM / Hikari / Polaris 混淆编译器，保持极小 `.so` 体积，并支持 Clang Computed Goto 间接跳转分发与内联汇编系统调用。
-3. **无 ART 私有结构依赖**：VMP 解释器与运行时交互完全基于标准 JNI，保障 Android 7.0 至高版本及厂商定制 ROM 的兼容性。
+3. **分层兼容性承诺（默认基线零 ART/Bionic 私有结构依赖）**：
+   - **默认高稳定基线（`Core + Dex-VMP`）**：解释器与运行时交互完全基于标准 JNI 与标准 DEX，严格零 `libart.so` / Bionic Linker 私有结构依赖，保障 Android 7.0 至高版本及厂商定制 ROM 的稳定性。
+   - **可选高对抗扩展引擎（DEX 方法抽取 / SO 自定义装载）**：默认关闭，按需启用；启用时单独声明支持的 Android API 版本矩阵、架构边界与回退策略。
 4. **高版本签名与合规基线**：面向 `minSdk >= 24`，采用纯 Rust 实现 APK Signature Scheme v2 与 v3 签名，放弃旧式 v1 JAR 签名；原生满足 Android 15 及以上设备的 16 KB `.so` 页对齐要求，运行时不采集隐私敏感设备标识。
 
 ## 2. 总体数据流与组件关系
@@ -63,19 +65,20 @@ flowchart TD
 
 为防止 Rust 主机端与 C/C++ 设备端之间出现二进制格式漂移，所有协议常量、Section 类型、加密算法 ID 与规范 Opcode 编号统一维护在 `protocol/shld_spec.toml`，通过代码生成脚本同步产出 Rust 模块与 C/C++ 头文件，并由跨语言 Golden 测试向量持续校验。
 
-`SHLD` 载荷文件统一使用 Little-Endian 字节序，结构如下：
+`SHLD` 载荷文件统一使用 Little-Endian 字节序，采用 **ChaCha20-Poly1305（AEAD）** 对各 Section 独立加密与认证，同时将 `File Header` 与对应 `Section Directory` 元数据纳入 Poly1305 的 **AAD（附加认证数据）**，防止载荷内容或目录偏移被恶意篡改：
 
 ```text
 +------------------------------------------------------------------+
-| File Header (32 bytes, 明文)                                      |
+| File Header (32 bytes, 明文, 纳入各 Section AEAD AAD)             |
 |  magic[4]="SHLD" | ver(u16)=1 | flags(u16) | section_count(u16)  |
-|  reserved(u16)   | nonce[12]  | salt[4]    | header_crc32(u32)   |
+|  reserved(u16)   | base_nonce[12] | salt[4] | header_flags(u32)  |
 +------------------------------------------------------------------+
-| Section Directory (section_count * 20 bytes)                     |
+| Section Directory (section_count * 32 bytes, 元数据纳入 AAD)      |
 |  section_type(u16) | crypto_id(u8) | flags(u8)                   |
-|  offset(u32)       | raw_size(u32) | enc_size(u32) | crc32(u32)  |
+|  offset(u32)       | raw_size(u32) | enc_size(u32)               |
+|  auth_tag[16]      (Poly1305 128-bit 认证标签)                    |
 +------------------------------------------------------------------+
-| Section Payloads (各自独立加密与 CRC32 校验)                      |
+| Section Payloads (AEAD 加密，按独立派生 Nonce 加密)               |
 |  0x0001 SEC_VMP_ISA     : 256 字节随机 Opcode 置换表              |
 |  0x0002 SEC_VMP_POOLS   : 全局 String / Type / Field / Method 池 |
 |  0x0003 SEC_VMP_METHODS : 方法元信息 + 规范 VMP 指令流 + 异常表   |
@@ -83,11 +86,18 @@ flowchart TD
 +------------------------------------------------------------------+
 ```
 
+Nonce 与密钥派生约定：
+
+- **防 Nonce 复用**：各 Section 严禁共用 `(Key, Nonce)`，统一按 `section_nonce = base_nonce XOR le_u96(section_index)` 为第 `section_index` 个 Section 派生唯一 96-bit Nonce。
+- **双模式密钥来源与威胁模型**：
+  - **快速模式（`mode: fast`）**：定位为本地联调与快速出包。由预编译通用 `libshield.so` 内置根密钥结合容器 `salt`（及可选 APK 签名证书摘要）派生每次打包的会话密钥，实现抗 `jadx` 静态反编译与 AEAD 防篡改；明确**不抗针对通用 `.so` 的离线通用脱壳**。
+  - **强加固模式（`mode: hardened`）**：定位为一包一壳的商用高对抗模式。每次打包生成独立主密钥并拆分为密钥碎片，直接混编嵌入现场编译的专属 `libshield.so` 控制流与常量逻辑中，与 OLLVM 混淆及定制 Opcode 分发深度耦合。
+
 ### 3.3 双模式后端（快速模式与强加固模式）
 
 抽取层生成的 VMP 中间表示（IR）与最终 Stub / 运行时后端解耦，支持两种打包模式：
 
-- **快速模式（`mode: fast`）**：使用预编译的通用双 ABI `libshield.so`（通过 `include_bytes!` 内嵌在 `shield-cli` 中）与 Java Stub 转发。每次打包生成随机 Opcode 置换表与 ChaCha20 密钥流，打包机无需 NDK，耗时在秒级。
+- **快速模式（`mode: fast`）**：使用预编译的通用双 ABI `libshield.so`（通过 `include_bytes!` 内嵌在 `shield-cli` 中）与 Java Stub 转发。每次打包生成随机 Opcode 置换表与 ChaCha20-Poly1305 会话密钥，打包机无需 NDK，耗时在秒级。
 - **强加固模式（`mode: hardened`，扩展模式）**：复用同一份 VMP IR，由 Rust 代码生成器输出本次打包专属的 C++ Opcode 分发逻辑（随机化 Computed Goto 表、复合指令与内嵌密文），调用本地 OLLVM Clang 现场编译专属 `libshield.so`，实现「一包一壳、一包一指令集」。
 
 ### 3.4 零 `Application` 侵入加载与 MultiDex / ABI 兼容
@@ -113,11 +123,12 @@ flowchart TD
 ## 5. CLI 接口与配置约定
 
 ```bash
-# 执行加固
+# 执行加固（未混淆包可省略 --r8-mapping）
 shield-cli protect \
   --input app.apk \
   --output app-protected.apk \
   --config shield-config.yaml \
+  --r8-mapping r8-mapping.txt \
   --keystore release.p12 --ks-pass <pass> --ks-key-alias <alias> --key-pass <pass> \
   --mapping-out vmp-mapping.txt \
   --report report.json

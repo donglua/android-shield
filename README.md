@@ -27,7 +27,7 @@ android-shield/
 ├── docs/                  # 架构与模块技术规格文档
 ├── protocol/              # Rust 与 C/C++ 共享的单源二进制协议契约与测试向量
 ├── crates/
-│   ├── shield-core/       # SHLD 容器、ChaCha20/CRC32、Opcode 置换与 VMP IR 模型
+│   ├── shield-core/       # SHLD 容器、ChaCha20-Poly1305 (AEAD)、Opcode 置换与 VMP IR 模型
 │   ├── shield-dex/        # 纯 Rust DEX 解析、指令解码、Stub 生成与重映射写回
 │   ├── shield-apk/        # 纯 Rust ZIP 16 KB 对齐打包与 APK v2/v3 签名校验
 │   └── shield-cli/        # 单二进制 CLI、Pass 调度、YAML 配置与映射报告输出

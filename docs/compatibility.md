@@ -7,7 +7,7 @@
 | 项目 | 支持范围与行为 | 说明 |
 | :--- | :--- | :--- |
 | **最低系统版本** | Android 7.0（API 24）及以上 | 采用纯 Rust APK Signature Scheme v2/v3 签名，不生成旧式 v1（JAR）签名 |
-| **高版本系统** | Android 7.0 至 Android 16+（API 24–37+） | 仅依赖标准 DEX、标准 JNI 与标准 APK 签名规范，不访问 ART 私有结构体与 `@hide` API |
+| **高版本系统** | Android 7.0 至 Android 16+（API 24–37+） | 默认基线（`Core + Dex-VMP`）仅依赖标准 DEX、标准 JNI 与标准 APK 签名规范，严格零 ART/Bionic 私有结构与 `@hide` API 依赖；若启用可选 DEX 方法抽取或 SO 自定义装载扩展引擎，按各自支持矩阵单独声明兼容范围 |
 | **厂商定制 ROM** | HyperOS、EMUI / HarmonyOS 兼容层、ColorOS、OriginOS、OneUI | 不替换 `Application`，不使用 `RWX` 可执行内存，受 ROM 魔改影响极低 |
 | **16 KB 页大小设备** | 壳体原生支持（Android 15 及以上） | `libshield.so` 编译强制启用 `-Wl,-z,max-page-size=16384`，所有未压缩 `.so` 按 16 KB 文件偏移对齐；原包自带的非 16 KB 第三方 `.so` 保留原内容不破坏，详见第 2.1 节 |
 
@@ -37,7 +37,7 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 | 类别 | 兼容状态 | 边界说明与处理建议 |
 | :--- | :--- | :--- |
 | **Kotlin 特性（协程、inline、data class）** | 完全支持 | 作用于最终 DEX 层，兼容协程状态机及各类合成方法 |
-| **R8 / ProGuard 混淆产物** | 完全支持 | 可直接对混淆后 APK 生效；注意为目标受保护方法保留防内联规则，避免被 R8 直接内联进调用方导致方法消失 |
+| **R8 / ProGuard 混淆产物** | 完全支持 | 传入 `--r8-mapping` 可将 `include/exclude` 中的原始类/方法名解析为混淆后符号；若使用 `rules.annotations`，R8 需保留注解类与 `-keepattributes RuntimeVisibleAnnotations`；同时注意为目标受保护方法保留防内联规则，避免被 R8 直接内联进调用方导致方法消失 |
 | **反射与注解框架（Retrofit、Room、Dagger、Gson）** | 完全支持 | 原类名、方法签名、修饰符与运行时注解均保留在 DEX 中，外部反射与注解读取无感知 |
 | **多进程与后台线程** | 完全支持 | 初始化阶段已缓存应用 `ClassLoader`，子线程与 Native 附着线程均可正常解析业务类 |
 | **同步方法（`synchronized`）** | 完全支持 | 方法级 `ACC_SYNCHRONIZED` 标志保留在原方法定义上，由 ART 进出 Stub 自动管理锁 |
