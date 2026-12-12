@@ -18,9 +18,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use shield_core::shld::container::{
-    encode_container, ContainerError, SectionInput, ShldHeader,
-};
+use shield_core::shld::container::{encode_container, ContainerError, SectionInput, ShldHeader};
 use shield_core::shld::isa;
 use shield_core::shld::perm::OpcodePermutation;
 use shield_core::shld::vmp::{encode_vmp_methods, TryEntry, VmpBuildError, VmpMethodInput};
@@ -31,9 +29,14 @@ use crate::mutf8::encode_mutf8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmitError {
     /// Symbol lookup failed for a referenced index.
-    MissingSymbol { what: &'static str, index: u32 },
+    MissingSymbol {
+        what: &'static str,
+        index: u32,
+    },
     /// Branch/try target is not an instruction boundary.
-    BadTarget { orig_pc: usize },
+    BadTarget {
+        orig_pc: usize,
+    },
     RegisterOutOfRange(u16),
     TooManyArgs(usize),
     SizeOverflow,
@@ -129,10 +132,12 @@ impl Pools {
         if let Some(&idx) = self.dex_type_map.get(&type_idx) {
             return Ok(idx);
         }
-        let desc = symbols.type_descriptor(type_idx).ok_or(EmitError::MissingSymbol {
-            what: "type",
-            index: type_idx,
-        })?;
+        let desc = symbols
+            .type_descriptor(type_idx)
+            .ok_or(EmitError::MissingSymbol {
+                what: "type",
+                index: type_idx,
+            })?;
         let idx = self.type_desc(&desc);
         self.dex_type_map.insert(type_idx, idx);
         Ok(idx)
@@ -141,10 +146,12 @@ impl Pools {
         if let Some(&idx) = self.dex_string_map.get(&string_idx) {
             return Ok(idx);
         }
-        let value = symbols.string_value(string_idx).ok_or(EmitError::MissingSymbol {
-            what: "string",
-            index: string_idx,
-        })?;
+        let value = symbols
+            .string_value(string_idx)
+            .ok_or(EmitError::MissingSymbol {
+                what: "string",
+                index: string_idx,
+            })?;
         let idx = self.string(&value);
         self.dex_string_map.insert(string_idx, idx);
         Ok(idx)
@@ -328,7 +335,9 @@ fn encode_op(
         IrOp::ConstNull { dst } => out.push(reg(*dst)?),
         IrOp::ConstString { dst, string_idx } => {
             out.push(reg(*dst)?);
-            out.extend_from_slice(&pool(&pools.dex_string_map, *string_idx, "string")?.to_le_bytes());
+            out.extend_from_slice(
+                &pool(&pools.dex_string_map, *string_idx, "string")?.to_le_bytes(),
+            );
         }
         IrOp::ConstClass { dst, type_idx } => {
             out.push(reg(*dst)?);
@@ -396,7 +405,11 @@ fn encode_op(
                 return Err(EmitError::BadTarget { orig_pc: 0 });
             }
         },
-        IrOp::Unary { op: unary, dst, src } => {
+        IrOp::Unary {
+            op: unary,
+            dst,
+            src,
+        } => {
             out.extend([reg(*dst)?, reg(*src)?, unary.sub_code().0]);
         }
         IrOp::NewInstance { dst, type_idx } => {
@@ -527,12 +540,7 @@ pub fn emit_sections(
                     pools.dex_type(symbols, *type_idx)?;
                     pools.method(symbols, *method_idx, InvokeKind::Direct)?;
                 }
-                IrOp::FieldGet {
-                    field_idx, obj, ..
-                }
-                | IrOp::FieldPut {
-                    field_idx, obj, ..
-                } => {
+                IrOp::FieldGet { field_idx, obj, .. } | IrOp::FieldPut { field_idx, obj, .. } => {
                     pools.field(symbols, *field_idx, obj.is_none())?;
                 }
                 IrOp::Invoke {
@@ -707,10 +715,21 @@ mod tests {
             return_descriptor: "I".into(),
             has_string_uninit: false,
             instrs: vec![
-                IrInstr { orig_pc: 0, op: IrOp::ConstString { dst: 0, string_idx: 7 } },
+                IrInstr {
+                    orig_pc: 0,
+                    op: IrOp::ConstString {
+                        dst: 0,
+                        string_idx: 7,
+                    },
+                },
                 IrInstr {
                     orig_pc: 2,
-                    op: IrOp::FieldGet { kind: ValueKind::Bool, field_idx: 0, obj: None, dst: 1 },
+                    op: IrOp::FieldGet {
+                        kind: ValueKind::Bool,
+                        field_idx: 0,
+                        obj: None,
+                        dst: 1,
+                    },
                 },
                 IrInstr {
                     orig_pc: 4,
@@ -724,13 +743,44 @@ mod tests {
                 },
                 IrInstr {
                     orig_pc: 6,
-                    op: IrOp::If { obj: false, zero: true, cond: 3, lhs: 2, rhs: None, target_pc: 4 },
+                    op: IrOp::If {
+                        obj: false,
+                        zero: true,
+                        cond: 3,
+                        lhs: 2,
+                        rhs: None,
+                        target_pc: 4,
+                    },
                 },
-                IrInstr { orig_pc: 9, op: IrOp::Invoke { kind: InvokeKind::Static, method_idx: 3, args: vec![2] } },
-                IrInstr { orig_pc: 12, op: IrOp::MoveResult { kind: crate::extractor::RegType::Scalar32, dst: 0 } },
-                IrInstr { orig_pc: 13, op: IrOp::Return { kind: crate::extractor::RegType::Scalar32, src: 0 } },
+                IrInstr {
+                    orig_pc: 9,
+                    op: IrOp::Invoke {
+                        kind: InvokeKind::Static,
+                        method_idx: 3,
+                        args: vec![2],
+                    },
+                },
+                IrInstr {
+                    orig_pc: 12,
+                    op: IrOp::MoveResult {
+                        kind: crate::extractor::RegType::Scalar32,
+                        dst: 0,
+                    },
+                },
+                IrInstr {
+                    orig_pc: 13,
+                    op: IrOp::Return {
+                        kind: crate::extractor::RegType::Scalar32,
+                        src: 0,
+                    },
+                },
             ],
-            tries: vec![IrTry { start_pc: 9, end_pc: 12, handler_pc: 13, catch_type_idx: None }],
+            tries: vec![IrTry {
+                start_pc: 9,
+                end_pc: 12,
+                handler_pc: 13,
+                catch_type_idx: None,
+            }],
         }
     }
 
@@ -783,17 +833,32 @@ mod tests {
         .unwrap();
         let dec = decode_and_decrypt_container(&bytes, &key).unwrap();
         assert_eq!(dec.sections.len(), 3);
-        assert_eq!(dec.find_section(isa::section::VMP_ISA).unwrap().plaintext.len(), 256);
+        assert_eq!(
+            dec.find_section(isa::section::VMP_ISA)
+                .unwrap()
+                .plaintext
+                .len(),
+            256
+        );
         // permuted wire op decodes back to CONST_STR
-        let methods = &dec.find_section(isa::section::VMP_METHODS).unwrap().plaintext;
+        let methods = &dec
+            .find_section(isa::section::VMP_METHODS)
+            .unwrap()
+            .plaintext;
         let code_off = u32_at(methods, 16) as usize;
         assert_eq!(perm.decode(methods[code_off]), 0x07);
         // missing string symbol is an explicit error
         let mut m = method();
-        m.instrs[0].op = IrOp::ConstString { dst: 0, string_idx: 99 };
+        m.instrs[0].op = IrOp::ConstString {
+            dst: 0,
+            string_idx: 99,
+        };
         assert!(matches!(
             emit_sections(&[m], &Syms, &perm),
-            Err(EmitError::MissingSymbol { what: "string", index: 99 })
+            Err(EmitError::MissingSymbol {
+                what: "string",
+                index: 99
+            })
         ));
     }
 }

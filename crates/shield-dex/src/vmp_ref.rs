@@ -158,25 +158,31 @@ pub fn execute(
             0x01..=0x03 => {
                 let (dst, src) = (rd_u8(&mut pc)?, rd_u8(&mut pc)?);
                 let v = get(&regs, src)?;
-                *regs.get_mut(dst as usize).ok_or(RefError::BadRegister(dst))? = v;
+                *regs
+                    .get_mut(dst as usize)
+                    .ok_or(RefError::BadRegister(dst))? = v;
             }
             0x04 => {
                 let dst = rd_u8(&mut pc)?;
                 let v = rd_i32(code, &mut pc)?;
-                *regs.get_mut(dst as usize).ok_or(RefError::BadRegister(dst))? =
-                    v as i64 as u64;
+                *regs
+                    .get_mut(dst as usize)
+                    .ok_or(RefError::BadRegister(dst))? = v as i64 as u64;
             }
             0x05 => {
                 let dst = rd_u8(&mut pc)?;
                 let lo = u32_at(code, pc)? as u64;
                 let hi = u32_at(code, pc + 4)? as u64;
                 pc += 8;
-                *regs.get_mut(dst as usize).ok_or(RefError::BadRegister(dst))? =
-                    lo | (hi << 32);
+                *regs
+                    .get_mut(dst as usize)
+                    .ok_or(RefError::BadRegister(dst))? = lo | (hi << 32);
             }
             0x06 => {
                 let dst = rd_u8(&mut pc)?;
-                *regs.get_mut(dst as usize).ok_or(RefError::BadRegister(dst))? = 0;
+                *regs
+                    .get_mut(dst as usize)
+                    .ok_or(RefError::BadRegister(dst))? = 0;
             }
             0x10 => return Ok(RefValue::Void),
             0x11 => return Ok(RefValue::I32(get(&regs, rd_u8(&mut pc)?)? as i32)),
@@ -226,14 +232,18 @@ pub fn execute(
             }
             0x1b => {
                 let dst = rd_u8(&mut pc)?;
-                *regs.get_mut(dst as usize).ok_or(RefError::BadRegister(dst))? = 0;
+                *regs
+                    .get_mut(dst as usize)
+                    .ok_or(RefError::BadRegister(dst))? = 0;
             }
             0x20..=0x3f => {
                 let (dst, lhs, rhs) = (rd_u8(&mut pc)?, rd_u8(&mut pc)?, rd_u8(&mut pc)?);
                 let (a, b) = (get(&regs, lhs)?, get(&regs, rhs)?);
                 match bin(op, a, b) {
                     Some(v) => {
-                        *regs.get_mut(dst as usize).ok_or(RefError::BadRegister(dst))? = v;
+                        *regs
+                            .get_mut(dst as usize)
+                            .ok_or(RefError::BadRegister(dst))? = v;
                     }
                     None => fault!(),
                 }
@@ -247,13 +257,16 @@ pub fn execute(
                 );
                 let (a, b) = (get(&regs, lhs)?, get(&regs, rhs)?);
                 let v = cmp_wide(kind, a, b);
-                *regs.get_mut(dst as usize).ok_or(RefError::BadRegister(dst))? =
-                    v as i64 as u64;
+                *regs
+                    .get_mut(dst as usize)
+                    .ok_or(RefError::BadRegister(dst))? = v as i64 as u64;
             }
             0x41 | 0x42 => {
                 let (dst, src, sub) = (rd_u8(&mut pc)?, rd_u8(&mut pc)?, rd_u8(&mut pc)?);
                 let v = unary(op == 0x42, sub, get(&regs, src)?);
-                *regs.get_mut(dst as usize).ok_or(RefError::BadRegister(dst))? = v;
+                *regs
+                    .get_mut(dst as usize)
+                    .ok_or(RefError::BadRegister(dst))? = v;
             }
             0x43 => {
                 let (dst, reg) = (rd_u8(&mut pc)?, rd_u8(&mut pc)?);
@@ -263,8 +276,9 @@ pub fn execute(
                 let (l, r) = if side == 1 { (imm, a) } else { (a, imm) };
                 match bin_i32(sub, l, r) {
                     Some(v) => {
-                        *regs.get_mut(dst as usize).ok_or(RefError::BadRegister(dst))? =
-                            v as i64 as u64;
+                        *regs
+                            .get_mut(dst as usize)
+                            .ok_or(RefError::BadRegister(dst))? = v as i64 as u64;
                     }
                     None => fault!(),
                 }
@@ -375,7 +389,11 @@ fn cmp_wide(kind: u8, a: u64, b: u64) -> i32 {
         0 | 1 => {
             let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
             if x.is_nan() || y.is_nan() {
-                if kind == 0 { -1 } else { 1 }
+                if kind == 0 {
+                    -1
+                } else {
+                    1
+                }
             } else if x < y {
                 -1
             } else if x > y {
@@ -387,7 +405,11 @@ fn cmp_wide(kind: u8, a: u64, b: u64) -> i32 {
         2 | 3 => {
             let (x, y) = (f64::from_bits(a), f64::from_bits(b));
             if x.is_nan() || y.is_nan() {
-                if kind == 2 { -1 } else { 1 }
+                if kind == 2 {
+                    -1
+                } else {
+                    1
+                }
             } else if x < y {
                 -1
             } else if x > y {
@@ -496,7 +518,10 @@ mod tests {
             3,
             1,
         );
-        assert_eq!(run(c.clone(), &["I"], "I", &[RefValue::I32(10)]), RefValue::I32(55));
+        assert_eq!(
+            run(c.clone(), &["I"], "I", &[RefValue::I32(10)]),
+            RefValue::I32(55)
+        );
         assert_eq!(run(c, &["I"], "I", &[RefValue::I32(0)]), RefValue::I32(0));
     }
 
@@ -507,24 +532,24 @@ mod tests {
         // payload pc11: ident,size2,first1, targets +5,+8
         let c = code(
             vec![
-                0x022b, 11, 0,
-                0xf012, 0x000f,
-                0x0013, 10, 0x000f,
-                0x0013, 20, 0x000f,
-                0x0100, 2, 1, 0, 5, 0, 8, 0,
+                0x022b, 11, 0, 0xf012, 0x000f, 0x0013, 10, 0x000f, 0x0013, 20, 0x000f, 0x0100, 2,
+                1, 0, 5, 0, 8, 0,
             ],
             3,
             1,
         );
-        assert_eq!(run(c.clone(), &["I"], "I", &[RefValue::I32(1)]), RefValue::I32(10));
-        assert_eq!(run(c.clone(), &["I"], "I", &[RefValue::I32(2)]), RefValue::I32(20));
+        assert_eq!(
+            run(c.clone(), &["I"], "I", &[RefValue::I32(1)]),
+            RefValue::I32(10)
+        );
+        assert_eq!(
+            run(c.clone(), &["I"], "I", &[RefValue::I32(2)]),
+            RefValue::I32(20)
+        );
         assert_eq!(run(c, &["I"], "I", &[RefValue::I32(9)]), RefValue::I32(-1));
         // add-long v0, v2, v2 ; return-wide v0 (param J at v2)
         let c = code(vec![0x009b, 0x0202, 0x0010], 4, 2);
-        assert_eq!(
-            run(c, &["J"], "J", &[RefValue::I64(21)]),
-            RefValue::I64(42)
-        );
+        assert_eq!(run(c, &["J"], "J", &[RefValue::I64(21)]), RefValue::I64(42));
         // add-float v0, v1, v1 ; return v0 (param F at v1)
         let c = code(vec![0x00a6, 0x0101, 0x000f], 2, 1);
         assert_eq!(
@@ -538,12 +563,22 @@ mod tests {
         // const/4 v0, 1; const/4 v1, 0; div-int v0, v0, v1; return v0
         // handler: move-exception v0; const/4 v0, -1; return v0
         let mut c = code(
-            vec![0x1012, 0x0112, 0x0093, 0x0100, 0x000f, 0x000d, 0xf012, 0x000f],
+            vec![
+                0x1012, 0x0112, 0x0093, 0x0100, 0x000f, 0x000d, 0xf012, 0x000f,
+            ],
             2,
             0,
         );
-        c.tries = vec![TryItem { start_addr: 2, insn_count: 2, handler_off: 0 }];
-        c.handlers = vec![CatchHandler { offset: 0, pairs: vec![], catch_all_addr: Some(5) }];
+        c.tries = vec![TryItem {
+            start_addr: 2,
+            insn_count: 2,
+            handler_off: 0,
+        }];
+        c.handlers = vec![CatchHandler {
+            offset: 0,
+            pairs: vec![],
+            catch_all_addr: Some(5),
+        }];
         assert_eq!(run(c, &[], "I", &[]), RefValue::I32(-1));
     }
 }
