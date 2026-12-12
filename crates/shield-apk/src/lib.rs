@@ -4,8 +4,9 @@
 //! with APK Signing Block detection ([`ZipArchive::parse`]), entry
 //! alignment policy and padding math, 16 KB ELF64 audit, SHA-256/512
 //! chunked content digests, v2/v3 signing-block parsing and encoding,
-//! v2/v3 signature verification ([`verify_apk`]), PEM keystore
-//! loading ([`keystore::load_pem`]), and private-key signing
+//! v2/v3 signature verification ([`verify_apk`]), PEM and JKS
+//! keystore loading ([`keystore::load_pem`],
+//! [`keystore::load_jks`]), and private-key signing
 //! ([`signer::sign_apk`]). Workspace injection and aligned
 //! repacking land in later work packages.
 

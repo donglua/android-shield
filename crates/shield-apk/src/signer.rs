@@ -215,6 +215,7 @@ fn strip_signing_block(bytes: &[u8]) -> Result<Vec<u8>, ApkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keystore::load_jks;
     use crate::keystore::load_pem;
     use crate::keystore::test_support::*;
     use crate::verify::verify_apk;
@@ -241,6 +242,28 @@ mod tests {
         // Re-signing strips the old block and still verifies.
         let resigned = sign_apk(&signed, &key, &SignOptions::default()).unwrap();
         verify_apk(&resigned, None).unwrap();
+        // Tampering is detected.
+        let mut tampered = signed.clone();
+        let at = tampered
+            .windows(9)
+            .position(|window| window == b"dex-bytes")
+            .unwrap();
+        tampered[at] ^= 1;
+        assert!(verify_apk(&tampered, None).is_err());
+    }
+
+    #[test]
+    fn sign_with_jks_key_end_to_end() {
+        let key = load_jks(
+            &test_jks_bytes(),
+            b"shield-store-pass",
+            Some(b"shield-key-pass"),
+            Some("shield-test"),
+        )
+        .unwrap();
+        let signed = sign_apk(&unsigned_apk(), &key, &SignOptions::default()).unwrap();
+        let report = verify_apk(&signed, None).unwrap();
+        assert_eq!((report.v2_signers, report.v3_signers), (1, 1));
         // Tampering is detected.
         let mut tampered = signed.clone();
         let at = tampered
