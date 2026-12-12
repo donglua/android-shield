@@ -347,6 +347,251 @@ impl RuleSet {
     }
 }
 
+/// Convert a Java source type name as written in R8 `mapping.txt`
+/// (`int`, `byte[]`, `java.lang.String`, `com.example.Outer.Inner`)
+/// to its Dalvik descriptor (`I`, `[B`, `Ljava/lang/String;`,
+/// `Lcom/example/Outer$Inner;` is *not* guessed: inner-class `$`
+/// cannot be recovered from the dotted form, so dots become `/`
+/// verbatim — mapping files produced by R8 already use `$` for
+/// inner classes in the class-name position).
+pub fn java_type_to_descriptor(name: &str) -> String {
+    let mut rest = name.trim();
+    let mut dims = 0usize;
+    while let Some(stripped) = rest.strip_suffix("[]") {
+        dims += 1;
+        rest = stripped;
+    }
+    let base = match rest {
+        "void" => "V".to_string(),
+        "boolean" => "Z".to_string(),
+        "byte" => "B".to_string(),
+        "char" => "C".to_string(),
+        "short" => "S".to_string(),
+        "int" => "I".to_string(),
+        "long" => "J".to_string(),
+        "float" => "F".to_string(),
+        "double" => "D".to_string(),
+        other => format!("L{};", other.replace('.', "/")),
+    };
+    format!("{}{}", "[".repeat(dims), base)
+}
+
+/// One method entry from R8 `mapping.txt`, keyed by original names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct R8Method {
+    pub original_class: String,
+    pub original_name: String,
+    /// Dalvik parameter descriptor list with parentheses, converted
+    /// from the Java parameter list in the mapping file.
+    pub original_params: String,
+    pub original_return: String,
+    pub obfuscated_name: String,
+}
+
+/// Parsed R8 / ProGuard `mapping.txt` (§4.1): original names on the
+/// left of `->`, obfuscated names on the right. Rules written with
+/// original names are matched against candidates translated back
+/// through this table; rules written with obfuscated names match
+/// the DEX names directly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct R8Mapping {
+    /// Original dotted class name -> obfuscated dotted class name.
+    class_to_obfuscated: std::collections::HashMap<String, String>,
+    /// Obfuscated dotted class name -> original dotted class name.
+    class_to_original: std::collections::HashMap<String, String>,
+    methods: Vec<R8Method>,
+    /// (obfuscated class, obfuscated method name) -> indices into
+    /// `methods`. Several originals can share one obfuscated name
+    /// (overloads renamed alike), hence a list.
+    method_reverse: std::collections::HashMap<(String, String), Vec<usize>>,
+}
+
+/// Why a `mapping.txt` line could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingError {
+    /// 1-based line number.
+    pub line: usize,
+    pub text: String,
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for MappingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid mapping line {}: {:?}: {}",
+            self.line, self.text, self.reason
+        )
+    }
+}
+
+impl std::error::Error for MappingError {}
+
+impl R8Mapping {
+    /// Parse `mapping.txt` contents. Blank lines and `#` comments
+    /// are skipped. Class lines are `orig -> obf:`; member lines
+    /// are indented `return name(params) -> obf` for methods and
+    /// `type name -> obf` for fields (fields are validated but not
+    /// retained — rule matching only needs classes and methods).
+    /// Optional line-number ranges (`1:2:void foo():3 -> a`) are
+    /// accepted and discarded.
+    pub fn parse(text: &str) -> Result<Self, MappingError> {
+        let mut mapping = Self::default();
+        let mut current: Option<(String, String)> = None;
+        for (i, raw) in text.lines().enumerate() {
+            let line_no = i + 1;
+            let err = |reason| MappingError {
+                line: line_no,
+                text: raw.to_string(),
+                reason,
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indented = raw.starts_with([' ', '\t']);
+            if !indented {
+                // Class line: `orig -> obf:`
+                let body = trimmed
+                    .strip_suffix(':')
+                    .ok_or_else(|| err("class line must end with ':'"))?;
+                let (orig, obf) = body
+                    .split_once(" -> ")
+                    .ok_or_else(|| err("class line must contain ' -> '"))?;
+                if orig.trim().is_empty() || obf.trim().is_empty() {
+                    return Err(err("empty class name"));
+                }
+                let orig = orig.trim().to_string();
+                let obf = obf.trim().to_string();
+                mapping
+                    .class_to_obfuscated
+                    .insert(orig.clone(), obf.clone());
+                mapping.class_to_original.insert(obf.clone(), orig.clone());
+                current = Some((orig, obf));
+                continue;
+            }
+            // Member line inside a class block.
+            let (orig_class, obf_class) = current
+                .clone()
+                .ok_or_else(|| err("member line before any class line"))?;
+            let (lhs, obf_name) = trimmed
+                .split_once(" -> ")
+                .ok_or_else(|| err("member line must contain ' -> '"))?;
+            let obf_name = obf_name.trim();
+            if obf_name.is_empty() || obf_name.contains(char::is_whitespace) {
+                return Err(err("invalid obfuscated member name"));
+            }
+            // Strip leading line range `1:2:` / `1:` when present.
+            let lhs = strip_line_range(lhs.trim());
+            if let Some(open) = lhs.find('(') {
+                // Method: `return name(params)` possibly with a
+                // trailing `:line` or `:start:end` after `)`.
+                let close = lhs[open..]
+                    .find(')')
+                    .map(|j| open + j)
+                    .ok_or_else(|| err("unclosed '(' in method signature"))?;
+                let head = lhs[..open].trim();
+                let (return_type, name) = head
+                    .rsplit_once(char::is_whitespace)
+                    .ok_or_else(|| err("method line must be 'return name(params)'"))?;
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err(err("empty method name"));
+                }
+                let params_java = &lhs[open + 1..close];
+                let mut params = String::from("(");
+                if !params_java.trim().is_empty() {
+                    for param in params_java.split(',') {
+                        let param = param.trim();
+                        if param.is_empty() {
+                            return Err(err("empty parameter type"));
+                        }
+                        params.push_str(&java_type_to_descriptor(param));
+                    }
+                }
+                params.push(')');
+                let idx = mapping.methods.len();
+                mapping.methods.push(R8Method {
+                    original_class: orig_class,
+                    original_name: name.to_string(),
+                    original_params: params,
+                    original_return: java_type_to_descriptor(return_type.trim()),
+                    obfuscated_name: obf_name.to_string(),
+                });
+                mapping
+                    .method_reverse
+                    .entry((obf_class, obf_name.to_string()))
+                    .or_default()
+                    .push(idx);
+            } else {
+                // Field: `type name`; validate shape only.
+                let mut parts = lhs.rsplitn(2, char::is_whitespace);
+                let name = parts.next().unwrap_or("");
+                let ty = parts.next().unwrap_or("");
+                if name.is_empty() || ty.trim().is_empty() {
+                    return Err(err("field line must be 'type name'"));
+                }
+            }
+        }
+        Ok(mapping)
+    }
+
+    pub fn obfuscated_class(&self, original: &str) -> Option<&str> {
+        self.class_to_obfuscated
+            .get(&normalize_class_name(original))
+            .map(String::as_str)
+    }
+
+    pub fn original_class(&self, obfuscated: &str) -> Option<&str> {
+        self.class_to_original
+            .get(&normalize_class_name(obfuscated))
+            .map(String::as_str)
+    }
+
+    /// Original method entries that were renamed to
+    /// `obfuscated_name` inside `obfuscated_class`. Empty when the
+    /// class or name is unknown (unrenamed or not in the mapping).
+    pub fn original_methods(
+        &self,
+        obfuscated_class: &str,
+        obfuscated_name: &str,
+    ) -> Vec<&R8Method> {
+        self.method_reverse
+            .get(&(
+                normalize_class_name(obfuscated_class),
+                obfuscated_name.to_string(),
+            ))
+            .map(|idxs| idxs.iter().map(|&i| &self.methods[i]).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn class_count(&self) -> usize {
+        self.class_to_obfuscated.len()
+    }
+
+    pub fn method_count(&self) -> usize {
+        self.methods.len()
+    }
+}
+
+/// Strip a leading R8 line-number range (`1:2:` or `1:`) from a
+/// member signature. A colon only counts as a line range when what
+/// precedes it is all digits and colons.
+fn strip_line_range(lhs: &str) -> &str {
+    let mut rest = lhs;
+    loop {
+        let Some(colon) = rest.find(':') else {
+            return rest;
+        };
+        let head = &rest[..colon];
+        if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
+            rest = &rest[colon + 1..];
+        } else {
+            return rest;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,5 +802,92 @@ mod tests {
         assert!(!rules.is_selected("com.other.Foo", "bar", "()", "V", false));
         assert!(rules.annotation_matches("Lcom/example/VmpProtect;"));
         assert!(!rules.annotation_matches("com.example.Other"));
+    }
+    const MAPPING: &str = "\
+# compiler: R8
+com.example.security.Signer -> a.b.c:
+    byte[] sign(byte[],int) -> a
+    void verify() -> b
+    int count -> d
+com.example.risk.Engine -> a.b.d:
+    1:2:boolean eval(int,int):3 -> e
+    java.lang.String name() -> f
+com.example.Unrenamed -> com.example.Unrenamed:
+";
+
+    #[test]
+    fn r8_mapping_parse_and_reverse_lookup() {
+        let m = R8Mapping::parse(MAPPING).unwrap();
+        assert_eq!(m.class_count(), 3);
+        assert_eq!(m.method_count(), 4);
+        assert_eq!(
+            m.obfuscated_class("com.example.security.Signer"),
+            Some("a.b.c")
+        );
+        assert_eq!(
+            m.obfuscated_class("Lcom/example/security/Signer;"),
+            Some("a.b.c")
+        );
+        assert_eq!(m.original_class("a.b.d"), Some("com.example.risk.Engine"));
+        assert_eq!(m.original_class("com.unknown.Foo"), None);
+
+        let sign = m.original_methods("a.b.c", "a");
+        assert_eq!(sign.len(), 1);
+        assert_eq!(sign[0].original_name, "sign");
+        assert_eq!(sign[0].original_params, "([BI)");
+        assert_eq!(sign[0].original_return, "[B");
+
+        // Line ranges stripped, params converted.
+        let eval = m.original_methods("a.b.d", "e");
+        assert_eq!(eval[0].original_params, "(II)");
+        assert_eq!(eval[0].original_return, "Z");
+        let name = m.original_methods("a.b.d", "f");
+        assert_eq!(name[0].original_return, "Ljava/lang/String;");
+
+        assert!(m.original_methods("a.b.c", "zzz").is_empty());
+        assert!(m.original_methods("x.y.Z", "a").is_empty());
+    }
+
+    #[test]
+    fn r8_mapping_overloads_share_obfuscated_name() {
+        let m = R8Mapping::parse(
+            "com.example.Foo -> a:\n    void bar(int) -> b\n    void bar(java.lang.String) -> b\n",
+        )
+        .unwrap();
+        let bars = m.original_methods("a", "b");
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].original_params, "(I)");
+        assert_eq!(bars[1].original_params, "(Ljava/lang/String;)");
+    }
+
+    #[test]
+    fn r8_mapping_rejects_malformed() {
+        for text in [
+            "com.example.Foo -> a\n",                      // missing ':'
+            "com.example.Foo a:\n",                        // missing arrow
+            "    void bar() -> b\n",                       // member first
+            "com.example.Foo -> a:\n    void bar( -> b\n", // unclosed
+            "com.example.Foo -> a:\n    bar() -> b\n",     // no return type
+            "com.example.Foo -> a:\n    void bar() b\n",   // missing arrow
+            "com.example.Foo -> a:\n    void bar(int,,int) -> b\n",
+            "com.example.Foo -> a:\n    lonelyfield -> b\n",
+        ] {
+            assert!(R8Mapping::parse(text).is_err(), "{text:?}");
+        }
+        // Error carries the 1-based line number.
+        let e =
+            R8Mapping::parse("com.example.Foo -> a:\n    void bar() -> b\nbad line\n").unwrap_err();
+        assert_eq!(e.line, 3);
+    }
+
+    #[test]
+    fn java_type_descriptors() {
+        assert_eq!(java_type_to_descriptor("void"), "V");
+        assert_eq!(java_type_to_descriptor("int[][]"), "[[I");
+        assert_eq!(
+            java_type_to_descriptor("java.lang.String[]"),
+            "[Ljava/lang/String;"
+        );
+        assert_eq!(java_type_to_descriptor("boolean"), "Z");
     }
 }
