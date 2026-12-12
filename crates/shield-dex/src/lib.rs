@@ -24,6 +24,7 @@ pub mod opcode;
 pub mod parser;
 pub mod rules;
 pub mod shld_emit;
+pub mod vmp_ref;
 
 pub use model::DexFile;
 pub use parser::DexError;
