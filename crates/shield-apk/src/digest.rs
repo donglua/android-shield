@@ -30,7 +30,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0.iter() {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -184,7 +184,7 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in message.chunks_exact(128) {
+    for block in message.as_chunks::<128>().0.iter() {
         let mut w = [0u64; 80];
         for i in 0..16 {
             let mut buf = [0u8; 8];
