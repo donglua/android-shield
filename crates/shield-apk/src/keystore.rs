@@ -2,8 +2,9 @@
 //! section 5.
 //!
 //! Implemented: PEM certificate chain + unencrypted PKCS#8 / PKCS#1
-//! RSA private key, JKS v2 container parsing with SHA-1 integrity
-//! verification, and `env:` / `file:` / `pass:` password sources.
+//! RSA private key, JKS v2 loading (SHA-1 integrity check and
+//! SunKeyProtector private-key decryption), and `env:` / `file:` /
+//! `pass:` password sources.
 //! Encrypted PKCS#8 and PKCS#12 containers are recognized and
 //! rejected with [`ApkError::UnsupportedKey`] until their work
 //! packages land; nothing here pretends to have loaded them.
@@ -309,6 +310,15 @@ pub fn load_pem(certificate_pem: &str, key_pem: &str) -> Result<SigningKey, ApkE
         reason: "no PRIVATE KEY block in key PEM",
     })?;
 
+    signing_key_from_parts(private_key, certificates)
+}
+
+/// Assemble a [`SigningKey`], checking the private key against the
+/// leaf certificate (modulus and public exponent must match).
+fn signing_key_from_parts(
+    private_key: RsaPrivateKey,
+    certificates: Vec<Vec<u8>>,
+) -> Result<SigningKey, ApkError> {
     let public_key_spki = certificate_spki(&certificates[0])
         .map_err(|_| ApkError::BadKeystore {
             reason: "malformed leaf certificate",
@@ -570,6 +580,101 @@ pub fn parse_jks(bytes: &[u8], store_password: &[u8]) -> Result<Vec<JksEntry>, A
     Ok(entries)
 }
 
+/// Decrypt a SunKeyProtector-protected private key: the protected
+/// bytes are `salt(20) || XOR(plain, keystream) || checksum(20)`,
+/// where the keystream blocks are `SHA-1(password || salt)` then
+/// `SHA-1(password || previous block)`, and the checksum is
+/// `SHA-1(password || plain)`; the password uses Java `char[]`
+/// (UTF-16BE) encoding. Returns the plain PKCS#8 bytes; the caller
+/// zeroizes them after parsing.
+fn decrypt_protected_key(protected: &[u8], key_password: &[u8]) -> Result<Vec<u8>, ApkError> {
+    if protected.len() < 40 {
+        return Err(ApkError::BadKeystore {
+            reason: "protected JKS private key too short",
+        });
+    }
+    let (salt, rest) = protected.split_at(20);
+    let (encrypted, stored_checksum) = rest.split_at(rest.len() - 20);
+    let mut password = password_utf16be(key_password)?;
+
+    let mut plain = Vec::with_capacity(encrypted.len());
+    let mut block_input = password.clone();
+    block_input.extend_from_slice(salt);
+    let mut keystream_block = sha1(&block_input);
+    for (index, &byte) in encrypted.iter().enumerate() {
+        if index > 0 && index % 20 == 0 {
+            block_input.truncate(password.len());
+            block_input.extend_from_slice(&keystream_block);
+            keystream_block = sha1(&block_input);
+        }
+        plain.push(byte ^ keystream_block[index % 20]);
+    }
+
+    let mut checksum_input = password.clone();
+    checksum_input.extend_from_slice(&plain);
+    let checksum = sha1(&checksum_input);
+    zeroize(&mut password);
+    zeroize(&mut block_input);
+    zeroize(&mut checksum_input);
+    if checksum != stored_checksum {
+        zeroize(&mut plain);
+        return Err(ApkError::BadKeystore {
+            reason: "JKS private key decryption failed (wrong key password or corrupted entry)",
+        });
+    }
+    Ok(plain)
+}
+
+/// Load a signing identity from a JKS v2 container (spec section 5):
+/// verify store integrity with `store_password`, select a private
+/// key entry by `alias` (case-insensitive, as in Java; `None`
+/// requires exactly one private key entry), decrypt it with
+/// `key_password` (defaults to the store password, the `keytool`
+/// default), and check the key against its leaf certificate.
+pub fn load_jks(
+    bytes: &[u8],
+    store_password: &[u8],
+    key_password: Option<&[u8]>,
+    alias: Option<&str>,
+) -> Result<SigningKey, ApkError> {
+    let entries = parse_jks(bytes, store_password)?;
+    let private_entries: Vec<&JksPrivateKeyEntry> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            JksEntry::PrivateKey(private) => Some(private),
+            JksEntry::TrustedCert(_) => None,
+        })
+        .collect();
+    let entry = match alias {
+        Some(wanted) => private_entries
+            .iter()
+            .find(|entry| entry.alias.eq_ignore_ascii_case(wanted))
+            .copied()
+            .ok_or(ApkError::BadKeystore {
+                reason: "no JKS private key entry with the requested alias",
+            })?,
+        None => match private_entries.as_slice() {
+            [only] => only,
+            [] => {
+                return Err(ApkError::BadKeystore {
+                    reason: "JKS contains no private key entry",
+                })
+            }
+            _ => {
+                return Err(ApkError::BadKeystore {
+                    reason: "JKS contains multiple private key entries; an alias is required",
+                })
+            }
+        },
+    };
+
+    let mut plain =
+        decrypt_protected_key(&entry.protected_key, key_password.unwrap_or(store_password))?;
+    let private_key = parse_pkcs8_rsa(&plain);
+    zeroize(&mut plain);
+    signing_key_from_parts(private_key?, entry.certificates.clone())
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     // Test-only RSA-2048 key and self-signed certificate generated for
@@ -658,6 +763,59 @@ mod tests {
         // Truncation and bad magic are rejected.
         assert!(parse_jks(&bytes[..40], b"shield-store-pass").is_err());
         assert!(parse_jks(b"not a keystore at all........", b"x").is_err());
+    }
+
+    #[test]
+    fn loads_jks_signing_key() {
+        let bytes = test_jks_bytes();
+        // Explicit alias (case-insensitive) and separate key password.
+        let key = load_jks(
+            &bytes,
+            b"shield-store-pass",
+            Some(b"shield-key-pass"),
+            Some("SHIELD-TEST"),
+        )
+        .unwrap();
+        assert_eq!(key.private_key.modulus.len(), 256);
+        assert_eq!(key.certificates.len(), 1);
+        // Same key material as the PEM fixture.
+        let pem_key = load_pem(TEST_CERT_PEM, TEST_KEY_PKCS8_PEM).unwrap();
+        assert_eq!(key.private_key.modulus, pem_key.private_key.modulus);
+        assert_eq!(key.certificates, pem_key.certificates);
+
+        // No alias: exactly one private key entry, so it is selected.
+        let key = load_jks(&bytes, b"shield-store-pass", Some(b"shield-key-pass"), None).unwrap();
+        assert_eq!(key.private_key.modulus.len(), 256);
+    }
+
+    #[test]
+    fn rejects_jks_wrong_passwords_and_alias() {
+        let bytes = test_jks_bytes();
+        // Wrong store password: integrity check fails.
+        assert!(load_jks(&bytes, b"wrong", Some(b"shield-key-pass"), None).is_err());
+        // Wrong key password: SunKeyProtector checksum fails.
+        assert!(matches!(
+            load_jks(&bytes, b"shield-store-pass", Some(b"wrong"), None),
+            Err(ApkError::BadKeystore { .. })
+        ));
+        // Key password omitted defaults to the store password, which
+        // differs in this fixture, so decryption fails.
+        assert!(load_jks(&bytes, b"shield-store-pass", None, None).is_err());
+        // Unknown alias, and a trusted-cert alias is not a key entry.
+        assert!(load_jks(
+            &bytes,
+            b"shield-store-pass",
+            Some(b"shield-key-pass"),
+            Some("missing"),
+        )
+        .is_err());
+        assert!(load_jks(
+            &bytes,
+            b"shield-store-pass",
+            Some(b"shield-key-pass"),
+            Some("shield-ca"),
+        )
+        .is_err());
     }
 
     #[test]
