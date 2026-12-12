@@ -909,6 +909,9 @@ pub fn remap_dex(dex: &DexFile, additions: &SymbolAdditions) -> Result<RemapOutc
 }
 
 #[cfg(test)]
+pub(crate) use tests::fixture as tests_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::header::{DexHeader, ENDIAN_TAG, HEADER_SIZE};
@@ -957,7 +960,7 @@ mod tests {
     /// One class with a field, a method whose code references a string,
     /// type, field, and method, plus annotation/static/call-site/handle
     /// index carriers.
-    fn fixture() -> DexFile {
+    pub(crate) fn fixture() -> DexFile {
         // Sorted strings.
         let strings: Vec<StringId> = [
             "I",

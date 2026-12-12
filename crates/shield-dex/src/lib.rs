@@ -11,8 +11,8 @@
 //! lightweight type inference, and canonical VMP IR lowering
 //! ([`extractor`]), and SHLD VMP section/container emission
 //! ([`shld_emit`]), and extracted-method stub generation
-//! ([`stub`]), and unified index remapping ([`remap`]). The writer
-//! lands in a later work package.
+//! ([`stub`]), unified index remapping ([`remap`]), and deterministic
+//! DEX serialization ([`writer`]).
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +28,7 @@ pub mod rules;
 pub mod shld_emit;
 pub mod stub;
 pub mod vmp_ref;
+pub mod writer;
 
 pub use model::DexFile;
 pub use parser::DexError;
