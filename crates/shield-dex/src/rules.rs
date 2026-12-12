@@ -814,6 +814,308 @@ pub fn select_methods(
     selected
 }
 
+/// Index-table capacity limit (§2): `type_ids`, `proto_ids`,
+/// `field_ids`, and `method_ids` must each stay at or below 65535
+/// entries so every index fits the 16-bit instruction operands.
+pub const MAX_INDEX_TABLE: usize = 65_535;
+
+/// How many new entries Pass 2 stub injection would add to each ID
+/// table of one DEX.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexAdditions {
+    pub strings: usize,
+    pub types: usize,
+    pub protos: usize,
+    pub fields: usize,
+    pub methods: usize,
+}
+
+/// Current ID-table sizes plus projected additions, for
+/// `report.json` slot-delta reporting (§8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexCapacity {
+    pub strings: usize,
+    pub types: usize,
+    pub protos: usize,
+    pub fields: usize,
+    pub methods: usize,
+    pub additions: IndexAdditions,
+}
+
+impl IndexCapacity {
+    pub fn of(dex: &DexFile, additions: IndexAdditions) -> Self {
+        Self {
+            strings: dex.strings.len(),
+            types: dex.types.len(),
+            protos: dex.protos.len(),
+            fields: dex.fields.len(),
+            methods: dex.methods.len(),
+            additions,
+        }
+    }
+
+    /// §4.3 `DEX_INDEX_OVERFLOW`: any of type/proto/field/method
+    /// tables exceeding [`MAX_INDEX_TABLE`] after additions.
+    /// `string_ids` has no table limit; its constraint is the
+    /// `21c` `const-string` operand, checked separately by
+    /// [`check_const_string_remap`].
+    pub fn check(&self) -> Result<(), SkipReason> {
+        let over = |current: usize, added: usize| current + added > MAX_INDEX_TABLE;
+        if over(self.types, self.additions.types)
+            || over(self.protos, self.additions.protos)
+            || over(self.fields, self.additions.fields)
+            || over(self.methods, self.additions.methods)
+        {
+            Err(SkipReason::DexIndexOverflow)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Estimate the ID-table additions stub injection needs in this DEX
+/// (§3, §6): the `VmpRuntime` bridge class and its ten `exec*`
+/// entry points, `Object`/`Object[]`, and the eight boxing
+/// `valueOf` methods. References the DEX already carries are not
+/// counted, so the estimate is exact for the fixed bridge contract
+/// (randomized bridge class names in hardened mode change the
+/// strings, not the counts).
+pub fn estimate_stub_additions(dex: &DexFile) -> IndexAdditions {
+    const BRIDGE: &str = "Lcom/shield/rt/VmpRuntime;";
+    let exec_returns = [
+        "V",
+        "Z",
+        "B",
+        "C",
+        "S",
+        "I",
+        "J",
+        "F",
+        "D",
+        "Ljava/lang/Object;",
+    ];
+    let exec_names = [
+        "execVoid",
+        "execBoolean",
+        "execByte",
+        "execChar",
+        "execShort",
+        "execInt",
+        "execLong",
+        "execFloat",
+        "execDouble",
+        "execObject",
+    ];
+    let boxing: [(&str, &str); 8] = [
+        ("Ljava/lang/Boolean;", "Z"),
+        ("Ljava/lang/Byte;", "B"),
+        ("Ljava/lang/Character;", "C"),
+        ("Ljava/lang/Short;", "S"),
+        ("Ljava/lang/Integer;", "I"),
+        ("Ljava/lang/Long;", "J"),
+        ("Ljava/lang/Float;", "F"),
+        ("Ljava/lang/Double;", "D"),
+    ];
+
+    let existing_strings: std::collections::HashSet<&str> =
+        dex.strings.iter().map(|s| s.value.as_str()).collect();
+    let existing_types: std::collections::HashSet<&str> = dex
+        .types
+        .iter()
+        .filter_map(|t| dex.string(t.descriptor_idx))
+        .collect();
+    // Existing protos as (return descriptor, parameter descriptors).
+    let existing_protos: std::collections::HashSet<(String, Vec<String>)> = dex
+        .protos
+        .iter()
+        .filter_map(|proto| {
+            let ret = dex.type_descriptor(proto.return_type_idx)?.to_string();
+            let mut params = Vec::new();
+            for &idx in &proto.parameters {
+                params.push(dex.type_descriptor(idx as u32)?.to_string());
+            }
+            Some((ret, params))
+        })
+        .collect();
+    // Existing methods as (class descriptor, name, return, params).
+    let existing_methods: std::collections::HashSet<(String, String, String, Vec<String>)> = dex
+        .methods
+        .iter()
+        .filter_map(|method| {
+            let class = dex.type_descriptor(method.class_idx as u32)?.to_string();
+            let name = dex.string(method.name_idx)?.to_string();
+            let proto = dex.protos.get(method.proto_idx as usize)?;
+            let ret = dex.type_descriptor(proto.return_type_idx)?.to_string();
+            let mut params = Vec::new();
+            for &idx in &proto.parameters {
+                params.push(dex.type_descriptor(idx as u32)?.to_string());
+            }
+            Some((class, name, ret, params))
+        })
+        .collect();
+
+    let mut needed_strings: std::collections::HashSet<String> = Default::default();
+    let mut needed_types: std::collections::HashSet<String> = Default::default();
+    let mut needed_protos: std::collections::HashSet<(String, Vec<String>)> = Default::default();
+    let mut needed_methods: std::collections::HashSet<(String, String, String, Vec<String>)> =
+        Default::default();
+
+    let require_type = |descriptor: &str,
+                        strings: &mut std::collections::HashSet<String>,
+                        types: &mut std::collections::HashSet<String>| {
+        types.insert(descriptor.to_string());
+        strings.insert(descriptor.to_string());
+    };
+    let exec_params = vec![
+        "I".to_string(),
+        "Ljava/lang/Object;".to_string(),
+        "[Ljava/lang/Object;".to_string(),
+    ];
+    for (name, ret) in exec_names.iter().zip(exec_returns) {
+        require_type(BRIDGE, &mut needed_strings, &mut needed_types);
+        require_type(ret, &mut needed_strings, &mut needed_types);
+        for param in &exec_params {
+            require_type(param, &mut needed_strings, &mut needed_types);
+        }
+        needed_strings.insert(name.to_string());
+        needed_protos.insert((ret.to_string(), exec_params.clone()));
+        needed_methods.insert((
+            BRIDGE.to_string(),
+            name.to_string(),
+            ret.to_string(),
+            exec_params.clone(),
+        ));
+    }
+    for (class, prim) in boxing {
+        require_type(class, &mut needed_strings, &mut needed_types);
+        require_type(prim, &mut needed_strings, &mut needed_types);
+        needed_strings.insert("valueOf".to_string());
+        needed_protos.insert((class.to_string(), vec![prim.to_string()]));
+        needed_methods.insert((
+            class.to_string(),
+            "valueOf".to_string(),
+            class.to_string(),
+            vec![prim.to_string()],
+        ));
+    }
+    // Shorty strings for the new protos: first char of return and
+    // parameter descriptors (`L` for references, `[` becomes `L`).
+    let shorty = |descriptor: &str| match descriptor.chars().next() {
+        Some('L') | Some('[') => 'L',
+        Some(c) => c,
+        None => 'V',
+    };
+    for (ret, params) in &needed_protos {
+        let mut s = String::new();
+        s.push(shorty(ret));
+        for param in params {
+            s.push(shorty(param));
+        }
+        needed_strings.insert(s);
+    }
+
+    IndexAdditions {
+        strings: needed_strings
+            .iter()
+            .filter(|s| !existing_strings.contains(s.as_str()))
+            .count(),
+        types: needed_types
+            .iter()
+            .filter(|t| !existing_types.contains(t.as_str()))
+            .count(),
+        protos: needed_protos
+            .iter()
+            .filter(|p| !existing_protos.contains(*p))
+            .count(),
+        fields: 0,
+        methods: needed_methods
+            .iter()
+            .filter(|m| !existing_methods.contains(*m))
+            .count(),
+    }
+}
+
+/// §2/§4.3 `21c` constraint: after `string_ids` reordering, no
+/// existing `const-string` (format `21c`, opcode `0x1a`) operand in
+/// any method may reach 65536, because the operand field is 16 bits.
+/// `string_remap[old_idx] = new_idx` must cover every string index
+/// the DEX references; a short remap table is treated as overflow
+/// rather than guessed.
+pub fn check_const_string_remap(dex: &DexFile, string_remap: &[u32]) -> Result<(), SkipReason> {
+    for data in dex.class_data.iter().flatten() {
+        for method in data.direct_methods.iter().chain(&data.virtual_methods) {
+            let Some(code) = &method.code else {
+                continue;
+            };
+            let insns = opcode::scan(&code.insns).map_err(|_| SkipReason::UnsupportedOpcode)?;
+            for insn in insns {
+                if insn.opcode != 0x1a || insn.payload.is_some() {
+                    continue;
+                }
+                let operands = opcode::index_operands(&code.insns, insn.pc)
+                    .map_err(|_| SkipReason::UnsupportedOpcode)?;
+                for (kind, idx) in operands {
+                    if kind == opcode::IndexKind::String {
+                        match string_remap.get(idx as usize) {
+                            Some(&new_idx) if new_idx < 65_536 => {}
+                            _ => return Err(SkipReason::DexIndexOverflow),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// §4.3 `INVOKE_SUPER_INTERFACE_DEFAULT`: the method contains an
+/// `invoke-super` / `invoke-super/range` whose target declaring
+/// class is defined in this DEX as an interface. Targets defined
+/// outside this DEX cannot be classified here and pass; the
+/// extractor re-checks with the full class hierarchy.
+pub fn check_invoke_super_interface(dex: &DexFile, code: &CodeItem) -> Result<(), SkipReason> {
+    let insns = opcode::scan(&code.insns).map_err(|_| SkipReason::UnsupportedOpcode)?;
+    for insn in insns {
+        if insn.payload.is_some() || !matches!(insn.opcode, 0x6f | 0x7c) {
+            continue;
+        }
+        let operands = opcode::index_operands(&code.insns, insn.pc)
+            .map_err(|_| SkipReason::UnsupportedOpcode)?;
+        for (kind, idx) in operands {
+            if kind != opcode::IndexKind::Method {
+                continue;
+            }
+            let Some(method_id) = dex.methods.get(idx as usize) else {
+                continue;
+            };
+            let is_interface = dex.class_defs.iter().any(|def| {
+                def.class_idx == method_id.class_idx as u32 && def.access_flags & ACC_INTERFACE != 0
+            });
+            if is_interface {
+                return Err(SkipReason::InvokeSuperInterfaceDefault);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// §4.3 `UNSUPPORTED_DEX_FEATURE` for container features visible in
+/// the map list: a `hiddenapi_class_data_item` (`0xF000`) section
+/// whose flags are bound to `class_data_item` member order is not
+/// reordered in phase 1, so the DEX is skipped whole. (v41
+/// multi-container files are already rejected by the parser.)
+pub fn check_dex_features(dex: &DexFile) -> Result<(), SkipReason> {
+    if dex
+        .map_list
+        .iter()
+        .any(|item| item.type_code == crate::header::map_type::HIDDENAPI_CLASS_DATA_ITEM)
+    {
+        Err(SkipReason::UnsupportedDexFeature)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1343,5 +1645,122 @@ com.example.Unrenamed -> com.example.Unrenamed:
         assert!(select_methods(&dex, &rules, Some(&mapping)).is_empty());
         let rules = RuleSet::parse(&[], &["com.example.security.Signer#sign([BI)[B"], &[]).unwrap();
         assert_eq!(select_methods(&dex, &rules, Some(&mapping)).len(), 1);
+    }
+    #[test]
+    fn index_capacity_boundary() {
+        let at_limit = IndexCapacity {
+            strings: 200_000, // string table itself has no 64K limit
+            types: MAX_INDEX_TABLE - 1,
+            protos: 0,
+            fields: 0,
+            methods: MAX_INDEX_TABLE,
+            additions: IndexAdditions {
+                types: 1,
+                ..Default::default()
+            },
+        };
+        assert_eq!(at_limit.check(), Ok(()));
+        let over = IndexCapacity {
+            additions: IndexAdditions {
+                types: 2,
+                ..Default::default()
+            },
+            ..at_limit
+        };
+        assert_eq!(over.check(), Err(SkipReason::DexIndexOverflow));
+        for field in ["protos", "fields", "methods"] {
+            let mut cap = IndexCapacity {
+                strings: 0,
+                types: 0,
+                protos: 0,
+                fields: 0,
+                methods: 0,
+                additions: IndexAdditions {
+                    strings: 1_000_000,
+                    ..Default::default()
+                },
+            };
+            match field {
+                "protos" => cap.protos = MAX_INDEX_TABLE + 1,
+                "fields" => cap.fields = MAX_INDEX_TABLE + 1,
+                _ => cap.methods = MAX_INDEX_TABLE + 1,
+            }
+            assert_eq!(cap.check(), Err(SkipReason::DexIndexOverflow), "{field}");
+        }
+    }
+
+    #[test]
+    fn stub_additions_estimate_counts_only_missing() {
+        let dex = fixture_dex();
+        let additions = estimate_stub_additions(&dex);
+        // 10 exec + 8 valueOf methods, none present in the fixture.
+        assert_eq!(additions.methods, 18);
+        assert_eq!(additions.fields, 0);
+        // Types: bridge, Object, Object[], 8 boxing classes, and the
+        // primitives V Z B C S I J F D (20 distinct). The fixture
+        // already carries V and I.
+        assert_eq!(additions.types, 20 - 2);
+        // Protos: 10 exec shapes + 8 valueOf shapes, all distinct.
+        assert_eq!(additions.protos, 18);
+        assert!(additions.strings > additions.types);
+    }
+
+    #[test]
+    fn const_string_remap_boundary() {
+        let mut dex = fixture_dex();
+        // Give method 0 a code_item: const-string v0, string@9; return-void.
+        let code_item = CodeItem {
+            registers_size: 1,
+            ins_size: 0,
+            outs_size: 0,
+            debug_info_off: 0,
+            debug_info: None,
+            insns: vec![0x001a, 9, 0x000e],
+            tries: vec![],
+            handlers: vec![],
+        };
+        dex.class_data[0].as_mut().unwrap().virtual_methods[0].code = Some(code_item);
+        let identity: Vec<u32> = (0..10).collect();
+        assert_eq!(check_const_string_remap(&dex, &identity), Ok(()));
+        let mut shifted = identity.clone();
+        shifted[9] = 65_535;
+        assert_eq!(check_const_string_remap(&dex, &shifted), Ok(()));
+        shifted[9] = 65_536;
+        assert_eq!(
+            check_const_string_remap(&dex, &shifted),
+            Err(SkipReason::DexIndexOverflow)
+        );
+        // Short remap table: overflow, not a guess.
+        assert_eq!(
+            check_const_string_remap(&dex, &identity[..5]),
+            Err(SkipReason::DexIndexOverflow)
+        );
+    }
+
+    #[test]
+    fn invoke_super_interface_default_and_hiddenapi() {
+        let mut dex = fixture_dex();
+        // invoke-super {v0}, method@0 ; return-void
+        let super_code = code(1, vec![0x106f, 0, 0, 0x000e]);
+        assert_eq!(check_invoke_super_interface(&dex, &super_code), Ok(()));
+        dex.class_defs[0].access_flags |= ACC_INTERFACE;
+        assert_eq!(
+            check_invoke_super_interface(&dex, &super_code),
+            Err(SkipReason::InvokeSuperInterfaceDefault)
+        );
+        // invoke-virtual to the same interface is fine.
+        let virtual_code = code(1, vec![0x106e, 0, 0, 0x000e]);
+        assert_eq!(check_invoke_super_interface(&dex, &virtual_code), Ok(()));
+
+        assert_eq!(check_dex_features(&dex), Ok(()));
+        dex.map_list.push(crate::header::MapItem {
+            type_code: crate::header::map_type::HIDDENAPI_CLASS_DATA_ITEM,
+            size: 1,
+            offset: 0,
+        });
+        assert_eq!(
+            check_dex_features(&dex),
+            Err(SkipReason::UnsupportedDexFeature)
+        );
     }
 }

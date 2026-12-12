@@ -5,9 +5,10 @@
 //! tables, `class_defs`, `class_data_item`, `code_item` (try table and
 //! catch handlers), annotations, and `debug_info_item`
 //! ([`DexFile::parse`]), the Dalvik opcode format table with
-//! pseudo-instruction payload skipping ([`opcode`]), and single-method
-//! Pass 1 eligibility checks ([`rules`]). Rule matching, VMP
-//! extraction, remapping, and the writer land in later work packages.
+//! pseudo-instruction payload skipping ([`opcode`]), and Pass 1
+//! rule matching with eligibility checks and the 64K index-capacity
+//! precheck ([`rules`]). VMP extraction, remapping, and the writer
+//! land in later work packages.
 
 #![forbid(unsafe_code)]
 
