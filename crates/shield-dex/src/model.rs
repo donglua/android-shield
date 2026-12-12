@@ -66,6 +66,32 @@ pub struct ClassDef {
     pub static_values_off: u32,
 }
 
+/// One `encoded_field` with the differential index already resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedField {
+    pub field_idx: u32,
+    pub access_flags: u32,
+}
+
+/// One `encoded_method` with the differential index already resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedMethod {
+    pub method_idx: u32,
+    pub access_flags: u32,
+    /// Offset of the `code_item`, or 0 for abstract/native methods.
+    pub code_off: u32,
+}
+
+/// One parsed `class_data_item`. Each member list is in strictly
+/// ascending index order, as required by the format.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClassData {
+    pub static_fields: Vec<EncodedField>,
+    pub instance_fields: Vec<EncodedField>,
+    pub direct_methods: Vec<EncodedMethod>,
+    pub virtual_methods: Vec<EncodedMethod>,
+}
+
 /// A parsed DEX file: header, map list, and ID tables.
 ///
 /// The original bytes are retained so later passes can resolve data
@@ -81,6 +107,9 @@ pub struct DexFile {
     pub fields: Vec<FieldId>,
     pub methods: Vec<MethodId>,
     pub class_defs: Vec<ClassDef>,
+    /// Parsed `class_data_item` per `class_defs` entry, parallel to
+    /// `class_defs`; `None` where `class_data_off` is 0.
+    pub class_data: Vec<Option<ClassData>>,
     bytes: Vec<u8>,
 }
 
@@ -94,6 +123,7 @@ impl DexFile {
         fields: Vec<FieldId>,
         methods: Vec<MethodId>,
         class_defs: Vec<ClassDef>,
+        class_data: Vec<Option<ClassData>>,
         bytes: Vec<u8>,
     ) -> Self {
         Self {
@@ -105,6 +135,7 @@ impl DexFile {
             fields,
             methods,
             class_defs,
+            class_data,
             bytes,
         }
     }

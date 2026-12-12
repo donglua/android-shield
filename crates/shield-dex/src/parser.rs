@@ -11,7 +11,10 @@ use std::fmt;
 
 use crate::header::{parse_header, parse_map_list, read_u16, read_u32, NO_INDEX};
 use crate::leb128::{read_uleb128, Leb128Error};
-use crate::model::{ClassDef, DexFile, FieldId, MethodId, ProtoId, StringId, TypeId};
+use crate::model::{
+    ClassData, ClassDef, DexFile, EncodedField, EncodedMethod, FieldId, MethodId, ProtoId,
+    StringId, TypeId,
+};
 use crate::mutf8::{cmp_mutf8_utf16, decode_mutf8, utf16_len, Mutf8Error};
 
 /// Errors returned by [`DexFile::parse`].
@@ -43,6 +46,9 @@ pub enum DexError {
     BadStringData { offset: usize },
     /// `type_list` is malformed.
     BadTypeList { offset: usize },
+    /// `class_data_item` is malformed (truncated, differential index
+    /// overflow, or a member list that is not strictly ascending).
+    BadClassData { offset: usize },
     /// LEB128 decoding failed at the given offset.
     Leb128 { offset: usize, source: Leb128Error },
     /// MUTF-8 decoding failed.
@@ -76,6 +82,9 @@ impl fmt::Display for DexError {
             }
             DexError::BadTypeList { offset } => {
                 write!(f, "malformed type_list at offset {offset}")
+            }
+            DexError::BadClassData { offset } => {
+                write!(f, "malformed class_data_item at offset {offset}")
             }
             DexError::Leb128 { offset, source } => {
                 write!(f, "LEB128 error at offset {offset}: {source}")
@@ -332,6 +341,118 @@ fn parse_class_defs(
     Ok(class_defs)
 }
 
+/// Cursor over a byte slice for LEB128-based data items. Reads past the
+/// end surface as the caller's malformed-item error via `bad`.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    item_offset: usize,
+}
+
+impl Cursor<'_> {
+    fn uleb(&mut self) -> Result<u32, DexError> {
+        let offset = self.pos;
+        let (value, next) = read_uleb128(self.bytes, offset)
+            .map_err(|source| DexError::Leb128 { offset, source })?;
+        self.pos = next;
+        Ok(value)
+    }
+}
+
+fn parse_encoded_fields(
+    cursor: &mut Cursor<'_>,
+    count: u32,
+    field_count: usize,
+) -> Result<Vec<EncodedField>, DexError> {
+    // Each entry needs at least two bytes; reject counts that cannot fit
+    // before allocating.
+    if count as usize > cursor.bytes.len().saturating_sub(cursor.pos) / 2 + 1 {
+        return Err(DexError::BadClassData {
+            offset: cursor.item_offset,
+        });
+    }
+    let mut fields = Vec::with_capacity(count as usize);
+    let mut idx: u32 = 0;
+    for i in 0..count {
+        let diff = cursor.uleb()?;
+        if i > 0 && diff == 0 {
+            return Err(DexError::BadClassData {
+                offset: cursor.item_offset,
+            });
+        }
+        idx = idx.checked_add(diff).ok_or(DexError::BadClassData {
+            offset: cursor.item_offset,
+        })?;
+        check_index("field_ids", idx, field_count)?;
+        let access_flags = cursor.uleb()?;
+        fields.push(EncodedField {
+            field_idx: idx,
+            access_flags,
+        });
+    }
+    Ok(fields)
+}
+
+fn parse_encoded_methods(
+    cursor: &mut Cursor<'_>,
+    count: u32,
+    method_count: usize,
+) -> Result<Vec<EncodedMethod>, DexError> {
+    // Each entry needs at least three bytes.
+    if count as usize > cursor.bytes.len().saturating_sub(cursor.pos) / 3 + 1 {
+        return Err(DexError::BadClassData {
+            offset: cursor.item_offset,
+        });
+    }
+    let mut methods = Vec::with_capacity(count as usize);
+    let mut idx: u32 = 0;
+    for i in 0..count {
+        let diff = cursor.uleb()?;
+        if i > 0 && diff == 0 {
+            return Err(DexError::BadClassData {
+                offset: cursor.item_offset,
+            });
+        }
+        idx = idx.checked_add(diff).ok_or(DexError::BadClassData {
+            offset: cursor.item_offset,
+        })?;
+        check_index("method_ids", idx, method_count)?;
+        let access_flags = cursor.uleb()?;
+        let code_off = cursor.uleb()?;
+        methods.push(EncodedMethod {
+            method_idx: idx,
+            access_flags,
+            code_off,
+        });
+    }
+    Ok(methods)
+}
+
+/// Parse one `class_data_item` at `offset`, resolving differential
+/// indices and validating member index bounds and strict ascending order.
+fn parse_class_data(
+    bytes: &[u8],
+    offset: u32,
+    field_count: usize,
+    method_count: usize,
+) -> Result<ClassData, DexError> {
+    let mut cursor = Cursor {
+        bytes,
+        pos: offset as usize,
+        item_offset: offset as usize,
+    };
+    let static_fields_size = cursor.uleb()?;
+    let instance_fields_size = cursor.uleb()?;
+    let direct_methods_size = cursor.uleb()?;
+    let virtual_methods_size = cursor.uleb()?;
+    Ok(ClassData {
+        static_fields: parse_encoded_fields(&mut cursor, static_fields_size, field_count)?,
+        instance_fields: parse_encoded_fields(&mut cursor, instance_fields_size, field_count)?,
+        direct_methods: parse_encoded_methods(&mut cursor, direct_methods_size, method_count)?,
+        virtual_methods: parse_encoded_methods(&mut cursor, virtual_methods_size, method_count)?,
+    })
+}
+
 impl DexFile {
     /// Parse a DEX file from its raw bytes.
     pub fn parse(bytes: &[u8]) -> Result<DexFile, DexError> {
@@ -373,6 +494,17 @@ impl DexFile {
             strings.len(),
             types.len(),
         )?;
+        let class_data = class_defs
+            .iter()
+            .map(|def| {
+                if def.class_data_off == 0 {
+                    Ok(None)
+                } else {
+                    parse_class_data(bytes, def.class_data_off, fields.len(), methods.len())
+                        .map(Some)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(DexFile::new(
             header,
             map_list,
@@ -382,6 +514,7 @@ impl DexFile {
             fields,
             methods,
             class_defs,
+            class_data,
             bytes.to_vec(),
         ))
     }
@@ -523,5 +656,83 @@ mod tests {
         let mut bytes = minimal_dex(35);
         bytes[8] ^= 0xff;
         assert_eq!(DexFile::parse(&bytes), Err(DexError::ChecksumMismatch));
+    }
+
+    fn class_data_bytes() -> Vec<u8> {
+        // 1 static field (idx 2), 2 instance fields (idx 0, 3),
+        // 1 direct method (idx 1, code_off 0x100), 0 virtual methods.
+        let mut bytes = Vec::new();
+        for value in [1u32, 2, 1, 0] {
+            write_uleb128(&mut bytes, value);
+        }
+        for value in [2u32, 0x19] {
+            write_uleb128(&mut bytes, value);
+        }
+        for value in [0u32, 0x1, 3, 0x2] {
+            write_uleb128(&mut bytes, value);
+        }
+        for value in [1u32, 0x9, 0x100] {
+            write_uleb128(&mut bytes, value);
+        }
+        bytes
+    }
+
+    #[test]
+    fn parses_class_data_differential_indices() {
+        let data = parse_class_data(&class_data_bytes(), 0, 4, 2).unwrap();
+        assert_eq!(data.static_fields[0].field_idx, 2);
+        assert_eq!(data.static_fields[0].access_flags, 0x19);
+        assert_eq!(data.instance_fields[0].field_idx, 0);
+        assert_eq!(data.instance_fields[1].field_idx, 3);
+        assert_eq!(data.direct_methods[0].method_idx, 1);
+        assert_eq!(data.direct_methods[0].code_off, 0x100);
+        assert!(data.virtual_methods.is_empty());
+    }
+
+    #[test]
+    fn rejects_class_data_non_ascending_and_overflow() {
+        // Second instance field repeats the first index (diff 0).
+        let mut bytes = Vec::new();
+        for value in [0u32, 2, 0, 0, 1, 0x1, 0, 0x2] {
+            write_uleb128(&mut bytes, value);
+        }
+        assert_eq!(
+            parse_class_data(&bytes, 0, 4, 2),
+            Err(DexError::BadClassData { offset: 0 })
+        );
+        // Differential index overflows u32.
+        let mut bytes = Vec::new();
+        for value in [0u32, 2, 0, 0, u32::MAX, 0x1, 1, 0x2] {
+            write_uleb128(&mut bytes, value);
+        }
+        assert_eq!(
+            parse_class_data(&bytes, 0, usize::MAX, 2),
+            Err(DexError::BadClassData { offset: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_class_data_index_out_of_bounds_and_truncation() {
+        let bytes = class_data_bytes();
+        assert_eq!(
+            parse_class_data(&bytes, 0, 2, 2),
+            Err(DexError::IndexOutOfBounds {
+                table: "field_ids",
+                index: 2
+            })
+        );
+        assert!(matches!(
+            parse_class_data(&bytes[..bytes.len() - 1], 0, 4, 2),
+            Err(DexError::Leb128 { .. })
+        ));
+        // Absurd member count is rejected before allocation.
+        let mut bytes = Vec::new();
+        for value in [u32::MAX, 0, 0, 0] {
+            write_uleb128(&mut bytes, value);
+        }
+        assert_eq!(
+            parse_class_data(&bytes, 0, 4, 2),
+            Err(DexError::BadClassData { offset: 0 })
+        );
     }
 }
