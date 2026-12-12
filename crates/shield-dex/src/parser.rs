@@ -10,10 +10,11 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::header::{parse_header, parse_map_list, read_u16, read_u32, NO_INDEX};
-use crate::leb128::{read_sleb128, read_uleb128, Leb128Error};
+use crate::leb128::{read_sleb128, read_uleb128, read_uleb128p1, Leb128Error};
 use crate::model::{
-    CatchHandler, ClassData, ClassDef, CodeItem, DexFile, EncodedField, EncodedMethod, FieldId,
-    MethodId, ProtoId, StringId, TryItem, TypeId,
+    AnnotationItem, AnnotationSet, AnnotationsDirectory, CatchHandler, ClassData, ClassDef,
+    CodeItem, DebugInfo, DebugOpcode, DexFile, EncodedAnnotation, EncodedField, EncodedMethod,
+    EncodedValue, FieldId, MethodId, ProtoId, StringId, TryItem, TypeId,
 };
 use crate::mutf8::{cmp_mutf8_utf16, decode_mutf8, utf16_len, Mutf8Error};
 
@@ -52,6 +53,12 @@ pub enum DexError {
     /// `code_item` is malformed (misaligned, truncated, or a try/handler
     /// range outside the instruction stream).
     BadCodeItem { offset: usize },
+    /// Annotation structures (`annotations_directory_item`,
+    /// `annotation_set_item`, `annotation_item`, `encoded_value`) are
+    /// malformed.
+    BadAnnotation { offset: usize },
+    /// `debug_info_item` is malformed.
+    BadDebugInfo { offset: usize },
     /// LEB128 decoding failed at the given offset.
     Leb128 { offset: usize, source: Leb128Error },
     /// MUTF-8 decoding failed.
@@ -91,6 +98,12 @@ impl fmt::Display for DexError {
             }
             DexError::BadCodeItem { offset } => {
                 write!(f, "malformed code_item at offset {offset}")
+            }
+            DexError::BadAnnotation { offset } => {
+                write!(f, "malformed annotation at offset {offset}")
+            }
+            DexError::BadDebugInfo { offset } => {
+                write!(f, "malformed debug_info_item at offset {offset}")
             }
             DexError::Leb128 { offset, source } => {
                 write!(f, "LEB128 error at offset {offset}: {source}")
@@ -136,6 +149,16 @@ fn check_index(table: &'static str, index: u32, size: usize) -> Result<(), DexEr
         return Err(DexError::IndexOutOfBounds { table, index });
     }
     Ok(())
+}
+
+/// Table sizes used for index bounds checks in data-section parsing.
+#[derive(Debug, Clone, Copy)]
+struct IndexCounts {
+    strings: usize,
+    types: usize,
+    fields: usize,
+    methods: usize,
+    protos: usize,
 }
 
 fn parse_strings(bytes: &[u8], size: u32, offset: u32) -> Result<Vec<StringId>, DexError> {
@@ -364,6 +387,23 @@ impl Cursor<'_> {
         Ok(value)
     }
 
+    fn ulebp1(&mut self) -> Result<Option<u32>, DexError> {
+        let offset = self.pos;
+        let (value, next) = read_uleb128p1(self.bytes, offset)
+            .map_err(|source| DexError::Leb128 { offset, source })?;
+        self.pos = next;
+        Ok(value)
+    }
+
+    fn byte(&mut self) -> Result<u8, DexError> {
+        let value = *self
+            .bytes
+            .get(self.pos)
+            .ok_or(DexError::Truncated { offset: self.pos })?;
+        self.pos += 1;
+        Ok(value)
+    }
+
     fn sleb(&mut self) -> Result<i32, DexError> {
         let offset = self.pos;
         let (value, next) = read_sleb128(self.bytes, offset)
@@ -407,12 +447,367 @@ fn parse_encoded_fields(
     Ok(fields)
 }
 
+const MAX_ENCODED_DEPTH: usize = 64;
+
+fn parse_encoded_value(
+    cursor: &mut Cursor<'_>,
+    counts: IndexCounts,
+    depth: usize,
+) -> Result<EncodedValue, DexError> {
+    let item_offset = cursor.item_offset;
+    let bad = move || DexError::BadAnnotation {
+        offset: item_offset,
+    };
+    if depth > MAX_ENCODED_DEPTH {
+        return Err(bad());
+    }
+    let header = cursor.byte().map_err(|_| bad())?;
+    let value_arg = (header >> 5) as usize;
+    let value_type = header & 0x1f;
+    // Raw little-endian payload of value_arg + 1 bytes.
+    let raw = |cursor: &mut Cursor<'_>| -> Result<u64, DexError> {
+        let mut value: u64 = 0;
+        for i in 0..=value_arg {
+            value |= u64::from(cursor.byte().map_err(|_| bad())?) << (8 * i);
+        }
+        Ok(value)
+    };
+    let signed = |raw: u64| -> i64 {
+        let shift: u32 = 64 - 8 * (value_arg as u32 + 1);
+        ((raw << shift) as i64) >> shift
+    };
+    let index =
+        |cursor: &mut Cursor<'_>, table: &'static str, size: usize| -> Result<u32, DexError> {
+            let value = raw(cursor)?;
+            let idx = u32::try_from(value).map_err(|_| bad())?;
+            check_index(table, idx, size)?;
+            Ok(idx)
+        };
+    Ok(match value_type {
+        0x00 => EncodedValue::Byte(signed(raw(cursor)?) as i8),
+        0x02 => EncodedValue::Short(signed(raw(cursor)?) as i16),
+        0x03 => EncodedValue::Char(raw(cursor)? as u16),
+        0x04 => EncodedValue::Int(signed(raw(cursor)?) as i32),
+        0x06 => EncodedValue::Long(signed(raw(cursor)?)),
+        // Float/double payloads hold the most significant bytes.
+        0x10 => EncodedValue::Float((raw(cursor)? << (32 - 8 * (value_arg + 1))) as u32),
+        0x11 => EncodedValue::Double(raw(cursor)? << (64 - 8 * (value_arg + 1))),
+        0x15 => EncodedValue::MethodType(index(cursor, "proto_ids", counts.protos)?),
+        0x16 => EncodedValue::MethodHandle(u32::try_from(raw(cursor)?).map_err(|_| bad())?),
+        0x17 => EncodedValue::String(index(cursor, "string_ids", counts.strings)?),
+        0x18 => EncodedValue::Type(index(cursor, "type_ids", counts.types)?),
+        0x19 => EncodedValue::Field(index(cursor, "field_ids", counts.fields)?),
+        0x1a => EncodedValue::Method(index(cursor, "method_ids", counts.methods)?),
+        0x1b => EncodedValue::Enum(index(cursor, "field_ids", counts.fields)?),
+        0x1c => {
+            if value_arg != 0 {
+                return Err(bad());
+            }
+            let size = cursor.uleb()?;
+            if size as usize > cursor.bytes.len().saturating_sub(cursor.pos) + 1 {
+                return Err(bad());
+            }
+            let mut values = Vec::with_capacity(size as usize);
+            for _ in 0..size {
+                values.push(parse_encoded_value(cursor, counts, depth + 1)?);
+            }
+            EncodedValue::Array(values)
+        }
+        0x1d => {
+            if value_arg != 0 {
+                return Err(bad());
+            }
+            EncodedValue::Annotation(Box::new(parse_encoded_annotation(
+                cursor,
+                counts,
+                depth + 1,
+            )?))
+        }
+        0x1e => {
+            if value_arg != 0 {
+                return Err(bad());
+            }
+            EncodedValue::Null
+        }
+        0x1f => match value_arg {
+            0 => EncodedValue::Boolean(false),
+            1 => EncodedValue::Boolean(true),
+            _ => return Err(bad()),
+        },
+        _ => return Err(bad()),
+    })
+}
+
+fn parse_encoded_annotation(
+    cursor: &mut Cursor<'_>,
+    counts: IndexCounts,
+    depth: usize,
+) -> Result<EncodedAnnotation, DexError> {
+    let item_offset = cursor.item_offset;
+    let bad = move || DexError::BadAnnotation {
+        offset: item_offset,
+    };
+    if depth > MAX_ENCODED_DEPTH {
+        return Err(bad());
+    }
+    let type_idx = cursor.uleb()?;
+    check_index("type_ids", type_idx, counts.types)?;
+    let size = cursor.uleb()?;
+    if size as usize > cursor.bytes.len().saturating_sub(cursor.pos) / 2 + 1 {
+        return Err(bad());
+    }
+    let mut elements = Vec::with_capacity(size as usize);
+    let mut prev_name: Option<u32> = None;
+    for _ in 0..size {
+        let name_idx = cursor.uleb()?;
+        check_index("string_ids", name_idx, counts.strings)?;
+        if prev_name.is_some_and(|prev| name_idx <= prev) {
+            return Err(bad());
+        }
+        prev_name = Some(name_idx);
+        let value = parse_encoded_value(cursor, counts, depth)?;
+        elements.push((name_idx, value));
+    }
+    Ok(EncodedAnnotation { type_idx, elements })
+}
+
+fn parse_annotation_item(
+    bytes: &[u8],
+    offset: u32,
+    counts: IndexCounts,
+) -> Result<AnnotationItem, DexError> {
+    let mut cursor = Cursor {
+        bytes,
+        pos: offset as usize,
+        item_offset: offset as usize,
+    };
+    let visibility = cursor.byte().map_err(|_| DexError::BadAnnotation {
+        offset: offset as usize,
+    })?;
+    if visibility > 2 {
+        return Err(DexError::BadAnnotation {
+            offset: offset as usize,
+        });
+    }
+    let annotation = parse_encoded_annotation(&mut cursor, counts, 0)?;
+    Ok(AnnotationItem {
+        visibility,
+        annotation,
+    })
+}
+
+fn parse_annotation_set(
+    bytes: &[u8],
+    offset: u32,
+    counts: IndexCounts,
+) -> Result<AnnotationSet, DexError> {
+    let bad = || DexError::BadAnnotation {
+        offset: offset as usize,
+    };
+    if !offset.is_multiple_of(4) {
+        return Err(bad());
+    }
+    let base = offset as usize;
+    let size = read_u32(bytes, base).map_err(|_| bad())?;
+    if size as usize > bytes.len().saturating_sub(base + 4) / 4 {
+        return Err(bad());
+    }
+    let mut entries = Vec::with_capacity(size as usize);
+    let mut prev_type: Option<u32> = None;
+    for i in 0..size as usize {
+        let item_off = read_u32(bytes, base + 4 + i * 4).map_err(|_| bad())?;
+        let item = parse_annotation_item(bytes, item_off, counts)?;
+        if prev_type.is_some_and(|prev| item.annotation.type_idx <= prev) {
+            return Err(bad());
+        }
+        prev_type = Some(item.annotation.type_idx);
+        entries.push(item);
+    }
+    Ok(AnnotationSet { entries })
+}
+
+fn parse_annotations_directory(
+    bytes: &[u8],
+    offset: u32,
+    counts: IndexCounts,
+) -> Result<AnnotationsDirectory, DexError> {
+    let bad = || DexError::BadAnnotation {
+        offset: offset as usize,
+    };
+    if !offset.is_multiple_of(4) {
+        return Err(bad());
+    }
+    let base = offset as usize;
+    let read = |at: usize| read_u32(bytes, at).map_err(|_| bad());
+    let class_annotations_off = read(base)?;
+    let fields_size = read(base + 4)? as usize;
+    let methods_size = read(base + 8)? as usize;
+    let parameters_size = read(base + 12)? as usize;
+    let total = fields_size
+        .checked_add(methods_size)
+        .and_then(|n| n.checked_add(parameters_size))
+        .ok_or_else(bad)?;
+    if total > bytes.len().saturating_sub(base + 16) / 8 {
+        return Err(bad());
+    }
+    let class_annotations = if class_annotations_off == 0 {
+        None
+    } else {
+        Some(parse_annotation_set(bytes, class_annotations_off, counts)?)
+    };
+    let mut pos = base + 16;
+    let mut field_annotations = Vec::with_capacity(fields_size);
+    let mut prev: Option<u32> = None;
+    for _ in 0..fields_size {
+        let field_idx = read(pos)?;
+        let set_off = read(pos + 4)?;
+        pos += 8;
+        check_index("field_ids", field_idx, counts.fields)?;
+        if prev.is_some_and(|p| field_idx <= p) {
+            return Err(bad());
+        }
+        prev = Some(field_idx);
+        field_annotations.push((field_idx, parse_annotation_set(bytes, set_off, counts)?));
+    }
+    let mut method_annotations = Vec::with_capacity(methods_size);
+    prev = None;
+    for _ in 0..methods_size {
+        let method_idx = read(pos)?;
+        let set_off = read(pos + 4)?;
+        pos += 8;
+        check_index("method_ids", method_idx, counts.methods)?;
+        if prev.is_some_and(|p| method_idx <= p) {
+            return Err(bad());
+        }
+        prev = Some(method_idx);
+        method_annotations.push((method_idx, parse_annotation_set(bytes, set_off, counts)?));
+    }
+    let mut parameter_annotations = Vec::with_capacity(parameters_size);
+    prev = None;
+    for _ in 0..parameters_size {
+        let method_idx = read(pos)?;
+        let ref_list_off = read(pos + 4)?;
+        pos += 8;
+        check_index("method_ids", method_idx, counts.methods)?;
+        if prev.is_some_and(|p| method_idx <= p) {
+            return Err(bad());
+        }
+        prev = Some(method_idx);
+        if !ref_list_off.is_multiple_of(4) {
+            return Err(bad());
+        }
+        let list_base = ref_list_off as usize;
+        let size = read(list_base)? as usize;
+        if size > bytes.len().saturating_sub(list_base + 4) / 4 {
+            return Err(bad());
+        }
+        let mut sets = Vec::with_capacity(size);
+        for i in 0..size {
+            let set_off = read(list_base + 4 + i * 4)?;
+            sets.push(if set_off == 0 {
+                None
+            } else {
+                Some(parse_annotation_set(bytes, set_off, counts)?)
+            });
+        }
+        parameter_annotations.push((method_idx, sets));
+    }
+    Ok(AnnotationsDirectory {
+        class_annotations,
+        field_annotations,
+        method_annotations,
+        parameter_annotations,
+    })
+}
+
+/// Parse one `debug_info_item`, walking the state-machine bytecode
+/// without evaluating line/address state beyond special-opcode deltas.
+fn parse_debug_info(bytes: &[u8], offset: u32, counts: IndexCounts) -> Result<DebugInfo, DexError> {
+    let bad = || DexError::BadDebugInfo {
+        offset: offset as usize,
+    };
+    let mut cursor = Cursor {
+        bytes,
+        pos: offset as usize,
+        item_offset: offset as usize,
+    };
+    let line_start = cursor.uleb()?;
+    let parameters_size = cursor.uleb()?;
+    if parameters_size as usize > bytes.len().saturating_sub(cursor.pos) + 1 {
+        return Err(bad());
+    }
+    let mut parameter_names = Vec::with_capacity(parameters_size as usize);
+    for _ in 0..parameters_size {
+        let name = cursor.ulebp1()?;
+        if let Some(idx) = name {
+            check_index("string_ids", idx, counts.strings)?;
+        }
+        parameter_names.push(name);
+    }
+    let check_name = |idx: Option<u32>| -> Result<Option<u32>, DexError> {
+        if let Some(i) = idx {
+            check_index("string_ids", i, counts.strings)?;
+        }
+        Ok(idx)
+    };
+    let check_type = |idx: Option<u32>| -> Result<Option<u32>, DexError> {
+        if let Some(i) = idx {
+            check_index("type_ids", i, counts.types)?;
+        }
+        Ok(idx)
+    };
+    let mut opcodes = Vec::new();
+    loop {
+        let opcode = cursor.byte().map_err(|_| bad())?;
+        match opcode {
+            0x00 => {
+                opcodes.push(DebugOpcode::EndSequence);
+                break;
+            }
+            0x01 => opcodes.push(DebugOpcode::AdvancePc(cursor.uleb()?)),
+            0x02 => opcodes.push(DebugOpcode::AdvanceLine(cursor.sleb()?)),
+            0x03 => opcodes.push(DebugOpcode::StartLocal {
+                register: cursor.uleb()?,
+                name_idx: check_name(cursor.ulebp1()?)?,
+                type_idx: check_type(cursor.ulebp1()?)?,
+            }),
+            0x04 => opcodes.push(DebugOpcode::StartLocalExtended {
+                register: cursor.uleb()?,
+                name_idx: check_name(cursor.ulebp1()?)?,
+                type_idx: check_type(cursor.ulebp1()?)?,
+                sig_idx: check_name(cursor.ulebp1()?)?,
+            }),
+            0x05 => opcodes.push(DebugOpcode::EndLocal(cursor.uleb()?)),
+            0x06 => opcodes.push(DebugOpcode::RestartLocal(cursor.uleb()?)),
+            0x07 => opcodes.push(DebugOpcode::SetPrologueEnd),
+            0x08 => opcodes.push(DebugOpcode::SetEpilogueBegin),
+            0x09 => opcodes.push(DebugOpcode::SetFile(check_name(cursor.ulebp1()?)?)),
+            0x0a..=0xff => {
+                let adjusted = i32::from(opcode) - 0x0a;
+                opcodes.push(DebugOpcode::Special {
+                    opcode,
+                    line_delta: -4 + adjusted % 15,
+                    addr_delta: (adjusted / 15) as u32,
+                });
+            }
+        }
+        if opcodes.len() > bytes.len() {
+            return Err(bad());
+        }
+    }
+    Ok(DebugInfo {
+        line_start,
+        parameter_names,
+        opcodes,
+    })
+}
+
 /// Parse one `code_item` at `offset` (4-byte aligned per the format),
 /// including the try table and `encoded_catch_handler_list` when present.
-fn parse_code_item(bytes: &[u8], offset: u32, type_count: usize) -> Result<CodeItem, DexError> {
+fn parse_code_item(bytes: &[u8], offset: u32, counts: IndexCounts) -> Result<CodeItem, DexError> {
     let base = offset as usize;
     let bad = || DexError::BadCodeItem { offset: base };
-    if offset % 4 != 0 {
+    if !offset.is_multiple_of(4) {
         return Err(bad());
     }
     let registers_size = read_u16(bytes, base).map_err(|_| bad())?;
@@ -481,7 +876,7 @@ fn parse_code_item(bytes: &[u8], offset: u32, type_count: usize) -> Result<CodeI
             let mut pairs = Vec::with_capacity(pair_count as usize);
             for _ in 0..pair_count {
                 let type_idx = cursor.uleb()?;
-                check_index("type_ids", type_idx, type_count)?;
+                check_index("type_ids", type_idx, counts.types)?;
                 let addr = cursor.uleb()?;
                 if addr >= insns_size {
                     return Err(bad());
@@ -512,11 +907,17 @@ fn parse_code_item(bytes: &[u8], offset: u32, type_count: usize) -> Result<CodeI
             }
         }
     }
+    let debug_info = if debug_info_off == 0 {
+        None
+    } else {
+        Some(parse_debug_info(bytes, debug_info_off, counts)?)
+    };
     Ok(CodeItem {
         registers_size,
         ins_size,
         outs_size,
         debug_info_off,
+        debug_info,
         insns,
         tries,
         handlers,
@@ -526,8 +927,7 @@ fn parse_code_item(bytes: &[u8], offset: u32, type_count: usize) -> Result<CodeI
 fn parse_encoded_methods(
     cursor: &mut Cursor<'_>,
     count: u32,
-    method_count: usize,
-    type_count: usize,
+    counts: IndexCounts,
 ) -> Result<Vec<EncodedMethod>, DexError> {
     // Each entry needs at least three bytes.
     if count as usize > cursor.bytes.len().saturating_sub(cursor.pos) / 3 + 1 {
@@ -547,13 +947,13 @@ fn parse_encoded_methods(
         idx = idx.checked_add(diff).ok_or(DexError::BadClassData {
             offset: cursor.item_offset,
         })?;
-        check_index("method_ids", idx, method_count)?;
+        check_index("method_ids", idx, counts.methods)?;
         let access_flags = cursor.uleb()?;
         let code_off = cursor.uleb()?;
         let code = if code_off == 0 {
             None
         } else {
-            Some(parse_code_item(cursor.bytes, code_off, type_count)?)
+            Some(parse_code_item(cursor.bytes, code_off, counts)?)
         };
         methods.push(EncodedMethod {
             method_idx: idx,
@@ -567,13 +967,7 @@ fn parse_encoded_methods(
 
 /// Parse one `class_data_item` at `offset`, resolving differential
 /// indices and validating member index bounds and strict ascending order.
-fn parse_class_data(
-    bytes: &[u8],
-    offset: u32,
-    field_count: usize,
-    method_count: usize,
-    type_count: usize,
-) -> Result<ClassData, DexError> {
+fn parse_class_data(bytes: &[u8], offset: u32, counts: IndexCounts) -> Result<ClassData, DexError> {
     let mut cursor = Cursor {
         bytes,
         pos: offset as usize,
@@ -584,20 +978,10 @@ fn parse_class_data(
     let direct_methods_size = cursor.uleb()?;
     let virtual_methods_size = cursor.uleb()?;
     Ok(ClassData {
-        static_fields: parse_encoded_fields(&mut cursor, static_fields_size, field_count)?,
-        instance_fields: parse_encoded_fields(&mut cursor, instance_fields_size, field_count)?,
-        direct_methods: parse_encoded_methods(
-            &mut cursor,
-            direct_methods_size,
-            method_count,
-            type_count,
-        )?,
-        virtual_methods: parse_encoded_methods(
-            &mut cursor,
-            virtual_methods_size,
-            method_count,
-            type_count,
-        )?,
+        static_fields: parse_encoded_fields(&mut cursor, static_fields_size, counts.fields)?,
+        instance_fields: parse_encoded_fields(&mut cursor, instance_fields_size, counts.fields)?,
+        direct_methods: parse_encoded_methods(&mut cursor, direct_methods_size, counts)?,
+        virtual_methods: parse_encoded_methods(&mut cursor, virtual_methods_size, counts)?,
     })
 }
 
@@ -642,20 +1026,30 @@ impl DexFile {
             strings.len(),
             types.len(),
         )?;
+        let counts = IndexCounts {
+            strings: strings.len(),
+            types: types.len(),
+            fields: fields.len(),
+            methods: methods.len(),
+            protos: protos.len(),
+        };
         let class_data = class_defs
             .iter()
             .map(|def| {
                 if def.class_data_off == 0 {
                     Ok(None)
                 } else {
-                    parse_class_data(
-                        bytes,
-                        def.class_data_off,
-                        fields.len(),
-                        methods.len(),
-                        types.len(),
-                    )
-                    .map(Some)
+                    parse_class_data(bytes, def.class_data_off, counts).map(Some)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let annotations = class_defs
+            .iter()
+            .map(|def| {
+                if def.annotations_off == 0 {
+                    Ok(None)
+                } else {
+                    parse_annotations_directory(bytes, def.annotations_off, counts).map(Some)
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -669,6 +1063,7 @@ impl DexFile {
             methods,
             class_defs,
             class_data,
+            annotations,
             bytes.to_vec(),
         ))
     }
@@ -812,6 +1207,16 @@ mod tests {
         assert_eq!(DexFile::parse(&bytes), Err(DexError::ChecksumMismatch));
     }
 
+    fn test_counts() -> IndexCounts {
+        IndexCounts {
+            strings: 4,
+            types: 2,
+            fields: 4,
+            methods: 2,
+            protos: 1,
+        }
+    }
+
     fn class_data_bytes() -> Vec<u8> {
         // 1 static field (idx 2), 2 instance fields (idx 0, 3),
         // 1 direct method (idx 1, code_off 0x100), 0 virtual methods.
@@ -833,7 +1238,7 @@ mod tests {
 
     #[test]
     fn parses_class_data_differential_indices() {
-        let data = parse_class_data(&class_data_bytes(), 0, 4, 2, 2).unwrap();
+        let data = parse_class_data(&class_data_bytes(), 0, test_counts()).unwrap();
         assert_eq!(data.static_fields[0].field_idx, 2);
         assert_eq!(data.static_fields[0].access_flags, 0x19);
         assert_eq!(data.instance_fields[0].field_idx, 0);
@@ -852,7 +1257,7 @@ mod tests {
             write_uleb128(&mut bytes, value);
         }
         assert_eq!(
-            parse_class_data(&bytes, 0, 4, 2, 2),
+            parse_class_data(&bytes, 0, test_counts()),
             Err(DexError::BadClassData { offset: 0 })
         );
         // Differential index overflows u32.
@@ -861,7 +1266,14 @@ mod tests {
             write_uleb128(&mut bytes, value);
         }
         assert_eq!(
-            parse_class_data(&bytes, 0, usize::MAX, 2, 2),
+            parse_class_data(
+                &bytes,
+                0,
+                IndexCounts {
+                    fields: usize::MAX,
+                    ..test_counts()
+                }
+            ),
             Err(DexError::BadClassData { offset: 0 })
         );
     }
@@ -870,14 +1282,21 @@ mod tests {
     fn rejects_class_data_index_out_of_bounds_and_truncation() {
         let bytes = class_data_bytes();
         assert_eq!(
-            parse_class_data(&bytes, 0, 2, 2, 2),
+            parse_class_data(
+                &bytes,
+                0,
+                IndexCounts {
+                    fields: 2,
+                    ..test_counts()
+                }
+            ),
             Err(DexError::IndexOutOfBounds {
                 table: "field_ids",
                 index: 2
             })
         );
         assert!(matches!(
-            parse_class_data(&bytes[..bytes.len() - 1], 0, 4, 2, 2),
+            parse_class_data(&bytes[..bytes.len() - 1], 0, test_counts()),
             Err(DexError::Leb128 { .. })
         ));
         // Absurd member count is rejected before allocation.
@@ -886,7 +1305,7 @@ mod tests {
             write_uleb128(&mut bytes, value);
         }
         assert_eq!(
-            parse_class_data(&bytes, 0, 4, 2, 2),
+            parse_class_data(&bytes, 0, test_counts()),
             Err(DexError::BadClassData { offset: 0 })
         );
     }
@@ -914,7 +1333,7 @@ mod tests {
 
     #[test]
     fn parses_code_item_with_try_and_handlers() {
-        let code = parse_code_item(&code_item_bytes(), 0, 2).unwrap();
+        let code = parse_code_item(&code_item_bytes(), 0, test_counts()).unwrap();
         assert_eq!(code.registers_size, 3);
         assert_eq!(code.insns, vec![0x0012, 0x000e, 0x0000]);
         assert_eq!(code.tries.len(), 1);
@@ -927,34 +1346,167 @@ mod tests {
     fn rejects_code_item_misaligned_truncated_and_bad_ranges() {
         let bytes = code_item_bytes();
         assert_eq!(
-            parse_code_item(&bytes, 2, 2),
+            parse_code_item(&bytes, 2, test_counts()),
             Err(DexError::BadCodeItem { offset: 2 })
         );
         assert_eq!(
-            parse_code_item(&bytes[..20], 0, 2),
+            parse_code_item(&bytes[..20], 0, test_counts()),
             Err(DexError::BadCodeItem { offset: 0 })
         );
         // try range past the instruction stream
         let mut bad = bytes.clone();
         bad[16 + 6 + 2 + 4] = 9; // insn_count low byte
         assert_eq!(
-            parse_code_item(&bad, 0, 2),
+            parse_code_item(&bad, 0, test_counts()),
             Err(DexError::BadCodeItem { offset: 0 })
         );
         // handler_off pointing nowhere
         let mut bad = bytes.clone();
         bad[16 + 6 + 2 + 6] = 7;
         assert_eq!(
-            parse_code_item(&bad, 0, 2),
+            parse_code_item(&bad, 0, test_counts()),
             Err(DexError::BadCodeItem { offset: 0 })
         );
         // catch type index out of bounds
         assert_eq!(
-            parse_code_item(&bytes, 0, 1),
+            parse_code_item(
+                &bytes,
+                0,
+                IndexCounts {
+                    types: 1,
+                    ..test_counts()
+                }
+            ),
             Err(DexError::IndexOutOfBounds {
                 table: "type_ids",
                 index: 1
             })
         );
+    }
+    #[test]
+    fn parses_annotations_directory_and_encoded_values() {
+        let mut bytes = vec![0u8; 128];
+        // annotation_item at 64: runtime visibility, type 1, two elements.
+        let mut item = vec![1u8];
+        write_uleb128(&mut item, 1); // type_idx
+        write_uleb128(&mut item, 2); // element count
+        write_uleb128(&mut item, 0); // name_idx
+        item.extend_from_slice(&[0x04, 0xfb]); // int -5
+        write_uleb128(&mut item, 3); // name_idx
+        item.extend_from_slice(&[0x17, 0x02]); // string idx 2
+        bytes[64..64 + item.len()].copy_from_slice(&item);
+        // annotation_set at 80, directory at 96.
+        bytes[80..84].copy_from_slice(&1u32.to_le_bytes());
+        bytes[84..88].copy_from_slice(&64u32.to_le_bytes());
+        bytes[96..100].copy_from_slice(&80u32.to_le_bytes());
+        bytes[100..104].copy_from_slice(&1u32.to_le_bytes());
+        bytes[112..116].copy_from_slice(&0u32.to_le_bytes()); // field_idx
+        bytes[116..120].copy_from_slice(&80u32.to_le_bytes());
+        let dir = parse_annotations_directory(&bytes, 96, test_counts()).unwrap();
+        let class_set = dir.class_annotations.unwrap();
+        assert_eq!(class_set.entries[0].visibility, 1);
+        assert_eq!(
+            class_set.entries[0].annotation.elements,
+            vec![(0, EncodedValue::Int(-5)), (3, EncodedValue::String(2)),]
+        );
+        assert_eq!(dir.field_annotations.len(), 1);
+        assert_eq!(dir.field_annotations[0].0, 0);
+    }
+
+    #[test]
+    fn rejects_bad_annotation_visibility_and_unsorted_elements() {
+        let mut bytes = vec![0u8; 64];
+        bytes[0] = 9; // visibility
+        assert_eq!(
+            parse_annotation_item(&bytes, 0, test_counts()),
+            Err(DexError::BadAnnotation { offset: 0 })
+        );
+        // Elements out of name_idx order.
+        let mut item = vec![1u8];
+        write_uleb128(&mut item, 1);
+        write_uleb128(&mut item, 2);
+        write_uleb128(&mut item, 3);
+        item.extend_from_slice(&[0x1e]); // null
+        write_uleb128(&mut item, 0);
+        item.extend_from_slice(&[0x1e]);
+        bytes[..item.len()].copy_from_slice(&item);
+        assert_eq!(
+            parse_annotation_item(&bytes, 0, test_counts()),
+            Err(DexError::BadAnnotation { offset: 0 })
+        );
+    }
+
+    #[test]
+    fn parses_encoded_value_variants() {
+        // array [true, null, float 1.0 (only top byte stored), long -1]
+        let bytes = [0x1cu8, 4, 0x3f, 0x1e, 0x10, 0x3f, 0x06, 0xff];
+        let mut cursor = Cursor {
+            bytes: &bytes,
+            pos: 0,
+            item_offset: 0,
+        };
+        assert_eq!(
+            parse_encoded_value(&mut cursor, test_counts(), 0).unwrap(),
+            EncodedValue::Array(vec![
+                EncodedValue::Boolean(true),
+                EncodedValue::Null,
+                EncodedValue::Float(0x3f00_0000),
+                EncodedValue::Long(-1),
+            ])
+        );
+        // Unknown value type.
+        let bytes = [0x05u8, 0];
+        let mut cursor = Cursor {
+            bytes: &bytes,
+            pos: 0,
+            item_offset: 0,
+        };
+        assert_eq!(
+            parse_encoded_value(&mut cursor, test_counts(), 0),
+            Err(DexError::BadAnnotation { offset: 0 })
+        );
+    }
+
+    #[test]
+    fn parses_debug_info_state_machine() {
+        let mut bytes = Vec::new();
+        write_uleb128(&mut bytes, 10); // line_start
+        write_uleb128(&mut bytes, 2); // parameters_size
+        write_uleb128(&mut bytes, 4); // name string idx 3
+        write_uleb128(&mut bytes, 0); // no name
+        bytes.push(0x03); // START_LOCAL
+        write_uleb128(&mut bytes, 1); // register
+        write_uleb128(&mut bytes, 3); // name idx 2
+        write_uleb128(&mut bytes, 2); // type idx 1
+        bytes.push(0x0a); // special: line -4, addr +0
+        bytes.push(0x02); // ADVANCE_LINE
+        write_sleb128(&mut bytes, -2);
+        bytes.push(0x05); // END_LOCAL
+        write_uleb128(&mut bytes, 1);
+        bytes.push(0x09); // SET_FILE
+        write_uleb128(&mut bytes, 1); // string idx 0
+        bytes.push(0x00); // END_SEQUENCE
+        let debug = parse_debug_info(&bytes, 0, test_counts()).unwrap();
+        assert_eq!(debug.line_start, 10);
+        assert_eq!(debug.parameter_names, vec![Some(3), None]);
+        assert_eq!(
+            debug.opcodes[0],
+            DebugOpcode::StartLocal {
+                register: 1,
+                name_idx: Some(2),
+                type_idx: Some(1),
+            }
+        );
+        assert_eq!(
+            debug.opcodes[1],
+            DebugOpcode::Special {
+                opcode: 0x0a,
+                line_delta: -4,
+                addr_delta: 0,
+            }
+        );
+        assert_eq!(debug.opcodes.last(), Some(&DebugOpcode::EndSequence));
+        // Missing END_SEQUENCE is truncated.
+        assert!(parse_debug_info(&bytes[..bytes.len() - 1], 0, test_counts()).is_err());
     }
 }

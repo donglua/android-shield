@@ -2,8 +2,10 @@
 //!
 //! Implemented so far, per `docs/shield-dex.md`: LEB128 and MUTF-8
 //! codecs, header/map-list validation, and read-only parsing of the ID
-//! tables and `class_defs` ([`DexFile::parse`]). Rule matching, VMP
-//! extraction, remapping, and the writer land in later work packages.
+//! tables, `class_defs`, `class_data_item`, `code_item` (try table and
+//! catch handlers), annotations, and `debug_info_item`
+//! ([`DexFile::parse`]). Rule matching, VMP extraction, remapping, and
+//! the writer land in later work packages.
 
 #![forbid(unsafe_code)]
 

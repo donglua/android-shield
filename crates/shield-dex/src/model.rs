@@ -111,6 +111,8 @@ pub struct CodeItem {
     pub ins_size: u16,
     pub outs_size: u16,
     pub debug_info_off: u32,
+    /// Parsed `debug_info_item`; `None` when `debug_info_off` is 0.
+    pub debug_info: Option<DebugInfo>,
     /// Raw Dalvik instruction stream in 16-bit code units.
     pub insns: Vec<u16>,
     pub tries: Vec<TryItem>,
@@ -125,6 +127,103 @@ pub struct ClassData {
     pub instance_fields: Vec<EncodedField>,
     pub direct_methods: Vec<EncodedMethod>,
     pub virtual_methods: Vec<EncodedMethod>,
+}
+
+/// One `encoded_value`. Index variants carry the resolved table index;
+/// float/double carry raw IEEE bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodedValue {
+    Byte(i8),
+    Short(i16),
+    Char(u16),
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    MethodType(u32),
+    String(u32),
+    Type(u32),
+    Field(u32),
+    Method(u32),
+    Enum(u32),
+    /// `method_handle` index; the handle table is not parsed yet, so the
+    /// index is stored without a bounds check.
+    MethodHandle(u32),
+    Array(Vec<EncodedValue>),
+    Annotation(Box<EncodedAnnotation>),
+    Null,
+    Boolean(bool),
+}
+
+/// One `encoded_annotation`: type plus `(name_idx, value)` elements in
+/// strictly ascending `name_idx` order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedAnnotation {
+    pub type_idx: u32,
+    pub elements: Vec<(u32, EncodedValue)>,
+}
+
+/// One `annotation_item` (visibility 0=build, 1=runtime, 2=system).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationItem {
+    pub visibility: u8,
+    pub annotation: EncodedAnnotation,
+}
+
+/// One `annotation_set_item`, entries in strictly ascending `type_idx`
+/// order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationSet {
+    pub entries: Vec<AnnotationItem>,
+}
+
+/// One `annotations_directory_item` with all sets resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AnnotationsDirectory {
+    pub class_annotations: Option<AnnotationSet>,
+    pub field_annotations: Vec<(u32, AnnotationSet)>,
+    pub method_annotations: Vec<(u32, AnnotationSet)>,
+    /// `(method_idx, per-parameter sets)`; `None` entries are parameters
+    /// without annotations.
+    pub parameter_annotations: Vec<(u32, Vec<Option<AnnotationSet>>)>,
+}
+
+/// One `debug_info_item` bytecode instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugOpcode {
+    EndSequence,
+    AdvancePc(u32),
+    AdvanceLine(i32),
+    StartLocal {
+        register: u32,
+        name_idx: Option<u32>,
+        type_idx: Option<u32>,
+    },
+    StartLocalExtended {
+        register: u32,
+        name_idx: Option<u32>,
+        type_idx: Option<u32>,
+        sig_idx: Option<u32>,
+    },
+    EndLocal(u32),
+    RestartLocal(u32),
+    SetPrologueEnd,
+    SetEpilogueBegin,
+    SetFile(Option<u32>),
+    /// Special opcode 0x0a..=0xff with decoded line/address deltas.
+    Special {
+        opcode: u8,
+        line_delta: i32,
+        addr_delta: u32,
+    },
+}
+
+/// One parsed `debug_info_item`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugInfo {
+    pub line_start: u32,
+    pub parameter_names: Vec<Option<u32>>,
+    pub opcodes: Vec<DebugOpcode>,
 }
 
 /// A parsed DEX file: header, map list, and ID tables.
@@ -145,6 +244,9 @@ pub struct DexFile {
     /// Parsed `class_data_item` per `class_defs` entry, parallel to
     /// `class_defs`; `None` where `class_data_off` is 0.
     pub class_data: Vec<Option<ClassData>>,
+    /// Parsed `annotations_directory_item` per `class_defs` entry,
+    /// parallel to `class_defs`; `None` where `annotations_off` is 0.
+    pub annotations: Vec<Option<AnnotationsDirectory>>,
     bytes: Vec<u8>,
 }
 
@@ -159,6 +261,7 @@ impl DexFile {
         methods: Vec<MethodId>,
         class_defs: Vec<ClassDef>,
         class_data: Vec<Option<ClassData>>,
+        annotations: Vec<Option<AnnotationsDirectory>>,
         bytes: Vec<u8>,
     ) -> Self {
         Self {
@@ -171,6 +274,7 @@ impl DexFile {
             methods,
             class_defs,
             class_data,
+            annotations,
             bytes,
         }
     }
