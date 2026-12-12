@@ -1,10 +1,17 @@
 //! Pure Rust DEX parsing and rewriting for android-shield.
 //!
 //! Implemented so far, per `docs/shield-dex.md`: LEB128 and MUTF-8
-//! codecs. Header validation, ID-table parsing, rule matching, VMP
+//! codecs, header/map-list validation, and read-only parsing of the ID
+//! tables and `class_defs` ([`DexFile::parse`]). Rule matching, VMP
 //! extraction, remapping, and the writer land in later work packages.
 
 #![forbid(unsafe_code)]
 
+pub mod header;
 pub mod leb128;
+pub mod model;
 pub mod mutf8;
+pub mod parser;
+
+pub use model::DexFile;
+pub use parser::DexError;
