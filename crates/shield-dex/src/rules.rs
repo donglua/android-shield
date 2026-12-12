@@ -13,7 +13,7 @@
 //! patterns, runtime-annotation selection, R8 mapping reverse lookup,
 //! and the 64K index-capacity precheck.
 
-use crate::model::CodeItem;
+use crate::model::{AnnotationSet, CodeItem, DexFile};
 use crate::opcode;
 
 /// `ACC_NATIVE` method access flag.
@@ -592,6 +592,228 @@ fn strip_line_range(lhs: &str) -> &str {
     }
 }
 
+/// `VISIBILITY_RUNTIME` annotation visibility; only runtime-visible
+/// annotations participate in rule matching (§4.1).
+pub const VISIBILITY_RUNTIME: u8 = 1;
+
+fn set_has_matching_annotation(dex: &DexFile, set: &AnnotationSet, rules: &RuleSet) -> bool {
+    set.entries.iter().any(|item| {
+        item.visibility == VISIBILITY_RUNTIME
+            && dex
+                .type_descriptor(item.annotation.type_idx)
+                .is_some_and(|desc| rules.annotation_matches(desc))
+    })
+}
+
+/// Method indices claimed by annotation rules in one DEX (§4.1):
+/// a matching class-level `RuntimeVisibleAnnotations` entry covers
+/// every non-synthetic method of the class; a matching method-level
+/// entry covers that method. Build/system visibility is ignored.
+pub fn annotation_method_hits(dex: &DexFile, rules: &RuleSet) -> std::collections::BTreeSet<u32> {
+    let mut hits = std::collections::BTreeSet::new();
+    if rules.annotations.is_empty() {
+        return hits;
+    }
+    for (i, directory) in dex.annotations.iter().enumerate() {
+        let Some(directory) = directory else {
+            continue;
+        };
+        if let Some(class_set) = &directory.class_annotations {
+            if set_has_matching_annotation(dex, class_set, rules) {
+                if let Some(Some(data)) = dex.class_data.get(i) {
+                    for method in data.direct_methods.iter().chain(&data.virtual_methods) {
+                        if method.access_flags & ACC_SYNTHETIC == 0 {
+                            hits.insert(method.method_idx);
+                        }
+                    }
+                }
+            }
+        }
+        for (method_idx, set) in &directory.method_annotations {
+            if set_has_matching_annotation(dex, set, rules) {
+                hits.insert(*method_idx);
+            }
+        }
+    }
+    hits
+}
+
+/// One method selected by Pass 1 rule matching, before eligibility
+/// checks. Names are the DEX (possibly obfuscated) names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedMethod {
+    /// Index into `DexFile::class_defs` / `class_data`.
+    pub class_def_index: usize,
+    pub method_idx: u32,
+    pub access_flags: u32,
+    /// `true` for `direct_methods`, `false` for `virtual_methods`.
+    pub is_direct: bool,
+    pub class_name: String,
+    pub method_name: String,
+    /// Dalvik parameter descriptor list with parentheses.
+    pub params: String,
+    pub return_type: String,
+    /// Selected through an annotation rule (possibly in addition to
+    /// an include rule).
+    pub via_annotation: bool,
+}
+
+/// Translate class descriptors inside a parameter descriptor list
+/// through a name mapping, e.g. `(La/b/c;)` -> `(Lcom/example/Foo;)`
+/// when `a.b.c` maps back to `com.example.Foo`. Unmapped classes
+/// pass through unchanged.
+fn translate_params(params: &str, map: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(params.len());
+    let mut rest = params;
+    while let Some(start) = rest.find('L') {
+        let Some(end) = rest[start..].find(';') else {
+            break;
+        };
+        let descriptor = &rest[start..=start + end];
+        out.push_str(&rest[..start]);
+        match map(&normalize_class_name(descriptor)) {
+            Some(mapped) => {
+                out.push('L');
+                out.push_str(&mapped.replace('.', "/"));
+                out.push(';');
+            }
+            None => out.push_str(descriptor),
+        }
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Pass 1 rule matching over one DEX (§4.1): evaluate
+/// `(annotations ∪ include) \ exclude` for every defined method.
+///
+/// When `r8` is given, include/exclude patterns are tried against
+/// both the DEX names and the original names recovered through the
+/// mapping, so rules may be written with either (§4.1: original
+/// names take priority, obfuscated names remain accepted). An
+/// original-name candidate only counts when its parameter list,
+/// translated back, equals the DEX method's parameters, so overloads
+/// renamed to the same obfuscated name do not cross-match.
+///
+/// Methods whose `method_id` or proto references cannot be resolved
+/// are skipped: the parser already bounds-checks indices, so this
+/// only guards hand-built models.
+pub fn select_methods(
+    dex: &DexFile,
+    rules: &RuleSet,
+    r8: Option<&R8Mapping>,
+) -> Vec<SelectedMethod> {
+    let annotation_hits = annotation_method_hits(dex, rules);
+    let mut selected = Vec::new();
+    for (class_def_index, class_def) in dex.class_defs.iter().enumerate() {
+        let Some(Some(data)) = dex.class_data.get(class_def_index) else {
+            continue;
+        };
+        let Some(class_descriptor) = dex.type_descriptor(class_def.class_idx) else {
+            continue;
+        };
+        let class_name = normalize_class_name(class_descriptor);
+        let original_class = r8
+            .and_then(|m| m.original_class(&class_name))
+            .map(str::to_string);
+        for (is_direct, method) in data
+            .direct_methods
+            .iter()
+            .map(|m| (true, m))
+            .chain(data.virtual_methods.iter().map(|m| (false, m)))
+        {
+            let Some(method_id) = dex.methods.get(method.method_idx as usize) else {
+                continue;
+            };
+            let Some(method_name) = dex.string(method_id.name_idx) else {
+                continue;
+            };
+            let Some(proto) = dex.protos.get(method_id.proto_idx as usize) else {
+                continue;
+            };
+            let Some(return_type) = dex.type_descriptor(proto.return_type_idx) else {
+                continue;
+            };
+            let mut params = String::from("(");
+            let mut params_ok = true;
+            for &param_idx in &proto.parameters {
+                match dex.type_descriptor(param_idx as u32) {
+                    Some(desc) => params.push_str(desc),
+                    None => {
+                        params_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !params_ok {
+                continue;
+            }
+            params.push(')');
+
+            // Candidate name tuples: DEX names first, then original
+            // names recovered through the R8 mapping.
+            let mut candidates: Vec<(String, String, String, String)> = vec![(
+                class_name.clone(),
+                method_name.to_string(),
+                params.clone(),
+                return_type.to_string(),
+            )];
+            if let (Some(mapping), Some(orig_class)) = (r8, &original_class) {
+                let dex_params_as_original = translate_params(&params, &|obf| {
+                    mapping.original_class(obf).map(str::to_string)
+                });
+                let dex_return_as_original = translate_params(return_type, &|obf| {
+                    mapping.original_class(obf).map(str::to_string)
+                });
+                for orig in mapping.original_methods(&class_name, method_name) {
+                    if orig.original_params == dex_params_as_original {
+                        candidates.push((
+                            orig_class.clone(),
+                            orig.original_name.clone(),
+                            orig.original_params.clone(),
+                            orig.original_return.clone(),
+                        ));
+                    }
+                }
+                // Class renamed but method not (or not in mapping):
+                // still allow original class name with DEX method name.
+                if candidates.len() == 1 {
+                    candidates.push((
+                        orig_class.clone(),
+                        method_name.to_string(),
+                        dex_params_as_original,
+                        dex_return_as_original,
+                    ));
+                }
+            }
+
+            let via_annotation = annotation_hits.contains(&method.method_idx);
+            let included = via_annotation
+                || candidates
+                    .iter()
+                    .any(|(c, m, p, r)| rules.include_matches(c, m, p, r));
+            let excluded = candidates
+                .iter()
+                .any(|(c, m, p, r)| rules.exclude_matches(c, m, p, r));
+            if included && !excluded {
+                selected.push(SelectedMethod {
+                    class_def_index,
+                    method_idx: method.method_idx,
+                    access_flags: method.access_flags,
+                    is_direct,
+                    class_name: class_name.clone(),
+                    method_name: method_name.to_string(),
+                    params,
+                    return_type: return_type.to_string(),
+                    via_annotation,
+                });
+            }
+        }
+    }
+    selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -889,5 +1111,237 @@ com.example.Unrenamed -> com.example.Unrenamed:
             "[Ljava/lang/String;"
         );
         assert_eq!(java_type_to_descriptor("boolean"), "Z");
+    }
+    use crate::header::DexHeader;
+    use crate::model::{
+        AnnotationItem, AnnotationsDirectory, ClassData, ClassDef, EncodedAnnotation,
+        EncodedMethod, MethodId, ProtoId, StringId, TypeId,
+    };
+
+    fn header() -> DexHeader {
+        DexHeader {
+            version: 39,
+            checksum: 0,
+            signature: [0; 20],
+            file_size: 0,
+            header_size: 0x70,
+            endian_tag: 0x1234_5678,
+            link_size: 0,
+            link_off: 0,
+            map_off: 0,
+            string_ids_size: 0,
+            string_ids_off: 0,
+            type_ids_size: 0,
+            type_ids_off: 0,
+            proto_ids_size: 0,
+            proto_ids_off: 0,
+            field_ids_size: 0,
+            field_ids_off: 0,
+            method_ids_size: 0,
+            method_ids_off: 0,
+            class_defs_size: 0,
+            class_defs_off: 0,
+            data_size: 0,
+            data_off: 0,
+        }
+    }
+
+    /// Two classes: `a.b.c` (obfuscated Signer) with methods
+    /// `a([BI)[B`, `b()V`, synthetic `c()V`; `com.example.Plain`
+    /// with `run()V`. Class `a.b.c` carries a runtime-visible
+    /// `@Lcom/example/VmpProtect;`; `run` carries a build-visibility
+    /// one (must be ignored).
+    fn fixture_dex() -> DexFile {
+        let strings: Vec<StringId> = [
+            "La/b/c;",                  // 0
+            "Lcom/example/VmpProtect;", // 1
+            "Lcom/example/Plain;",      // 2
+            "[B",                       // 3
+            "V",                        // 4
+            "I",                        // 5
+            "a",                        // 6
+            "b",                        // 7
+            "c",                        // 8
+            "run",                      // 9
+        ]
+        .iter()
+        .map(|value| StringId {
+            data_offset: 0,
+            utf16_size: value.len() as u32,
+            mutf8: value.as_bytes().to_vec(),
+            value: value.to_string(),
+        })
+        .collect();
+        let types = vec![
+            TypeId { descriptor_idx: 0 },
+            TypeId { descriptor_idx: 1 },
+            TypeId { descriptor_idx: 2 },
+            TypeId { descriptor_idx: 3 },
+            TypeId { descriptor_idx: 4 },
+            TypeId { descriptor_idx: 5 },
+        ];
+        let protos = vec![
+            ProtoId {
+                shorty_idx: 0,
+                return_type_idx: 3,
+                parameters_off: 0,
+                parameters: vec![3, 5],
+            },
+            ProtoId {
+                shorty_idx: 0,
+                return_type_idx: 4,
+                parameters_off: 0,
+                parameters: vec![],
+            },
+        ];
+        let methods = vec![
+            MethodId {
+                class_idx: 0,
+                proto_idx: 0,
+                name_idx: 6,
+            },
+            MethodId {
+                class_idx: 0,
+                proto_idx: 1,
+                name_idx: 7,
+            },
+            MethodId {
+                class_idx: 0,
+                proto_idx: 1,
+                name_idx: 8,
+            },
+            MethodId {
+                class_idx: 2,
+                proto_idx: 1,
+                name_idx: 9,
+            },
+        ];
+        let class_def = |class_idx| ClassDef {
+            class_idx,
+            access_flags: 0x1,
+            superclass_idx: crate::header::NO_INDEX,
+            interfaces_off: 0,
+            source_file_idx: crate::header::NO_INDEX,
+            annotations_off: 0,
+            class_data_off: 0,
+            static_values_off: 0,
+        };
+        let encoded = |method_idx, access_flags| EncodedMethod {
+            method_idx,
+            access_flags,
+            code_off: 0,
+            code: None,
+        };
+        let class_data = vec![
+            Some(ClassData {
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![],
+                virtual_methods: vec![
+                    encoded(0, 0x1),
+                    encoded(1, 0x1),
+                    encoded(2, 0x1 | ACC_SYNTHETIC),
+                ],
+            }),
+            Some(ClassData {
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![],
+                virtual_methods: vec![encoded(3, 0x1)],
+            }),
+        ];
+        let annotation_set = |visibility| AnnotationSet {
+            entries: vec![AnnotationItem {
+                visibility,
+                annotation: EncodedAnnotation {
+                    type_idx: 1,
+                    elements: vec![],
+                },
+            }],
+        };
+        let annotations = vec![
+            Some(AnnotationsDirectory {
+                class_annotations: Some(annotation_set(VISIBILITY_RUNTIME)),
+                field_annotations: vec![],
+                method_annotations: vec![],
+                parameter_annotations: vec![],
+            }),
+            Some(AnnotationsDirectory {
+                class_annotations: None,
+                field_annotations: vec![],
+                // Build visibility: must not select.
+                method_annotations: vec![(3, annotation_set(0))],
+                parameter_annotations: vec![],
+            }),
+        ];
+        DexFile::new(
+            header(),
+            vec![],
+            strings,
+            types,
+            protos,
+            vec![],
+            methods,
+            vec![class_def(0), class_def(2)],
+            class_data,
+            annotations,
+            vec![],
+        )
+    }
+
+    #[test]
+    fn annotation_selection_covers_non_synthetic_only() {
+        let dex = fixture_dex();
+        let rules = RuleSet::parse(&["com.example.VmpProtect"], &[], &[]).unwrap();
+        let hits = annotation_method_hits(&dex, &rules);
+        // Class-level hit covers a/b, not synthetic c; build-visibility
+        // method annotation on run (3) is ignored.
+        assert_eq!(hits, [0, 1].into_iter().collect());
+        let selected = select_methods(&dex, &rules, None);
+        let names: Vec<&str> = selected.iter().map(|m| m.method_name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(selected.iter().all(|m| m.via_annotation));
+    }
+
+    #[test]
+    fn select_by_obfuscated_and_original_names() {
+        let dex = fixture_dex();
+        let mapping = R8Mapping::parse(MAPPING).unwrap();
+
+        // Rule written with original names matches through mapping.
+        let rules = RuleSet::parse(&[], &["com.example.security.Signer#sign(*)"], &[]).unwrap();
+        let selected = select_methods(&dex, &rules, Some(&mapping));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].method_idx, 0);
+        assert_eq!(selected[0].params, "([BI)");
+
+        // Without the mapping the original name does not match.
+        assert!(select_methods(&dex, &rules, None).is_empty());
+
+        // Rule written with obfuscated names matches directly.
+        let rules = RuleSet::parse(&[], &["a.b.c#a(*)"], &[]).unwrap();
+        assert_eq!(select_methods(&dex, &rules, Some(&mapping)).len(), 1);
+
+        // Exclude by original name beats annotation selection.
+        let rules = RuleSet::parse(
+            &["com.example.VmpProtect"],
+            &[],
+            &["com.example.security.Signer#verify(*)"],
+        )
+        .unwrap();
+        let selected = select_methods(&dex, &rules, Some(&mapping));
+        let names: Vec<&str> = selected.iter().map(|m| m.method_name.as_str()).collect();
+        assert_eq!(names, ["a"]);
+    }
+
+    #[test]
+    fn select_exact_params_distinguish_overloads() {
+        let dex = fixture_dex();
+        let mapping = R8Mapping::parse(MAPPING).unwrap();
+        // sign with wrong params must not match the ([BI) method.
+        let rules = RuleSet::parse(&[], &["com.example.security.Signer#sign(I)"], &[]).unwrap();
+        assert!(select_methods(&dex, &rules, Some(&mapping)).is_empty());
+        let rules = RuleSet::parse(&[], &["com.example.security.Signer#sign([BI)[B"], &[]).unwrap();
+        assert_eq!(select_methods(&dex, &rules, Some(&mapping)).len(), 1);
     }
 }
