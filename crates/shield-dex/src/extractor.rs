@@ -4,12 +4,9 @@
 //!
 //! Register numbering is preserved 1:1 with the Dalvik code item
 //! (§5.1); wide values live in the starting slot and the following
-//! slot is left untouched. The IR is a structured enum, not wire
-//! bytes: `protocol/shld_spec.toml` currently assigns canonical
-//! opcodes only for the first ISA slice (through `MUL_I32`), so
-//! [`IrOp::canonical_opcode`] returns `None` for IR ops whose
-//! canonical number is not assigned yet. Byte emission
-//! (`shld_emit.rs`) lands with the rest of the ISA table.
+//! slot is left untouched. The IR is a structured enum carrying
+//! precise value kinds ([`ValueKind`], [`BinKind`]); byte emission
+//! to the three SHLD VMP sections lives in [`crate::shld_emit`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -557,10 +554,27 @@ pub struct MethodSig {
 
 /// Symbol lookup the extractor needs beyond the code item itself.
 /// Implemented for [`DexFile`]; tests provide table-backed symbols.
+/// Resolved field reference for pool emission (§7.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSig {
+    pub class_descriptor: String,
+    pub name: String,
+    pub descriptor: String,
+}
+
 pub trait Symbols {
     fn method(&self, method_idx: u32) -> Option<MethodSig>;
     fn type_descriptor(&self, type_idx: u32) -> Option<String>;
     fn field_descriptor(&self, field_idx: u32) -> Option<String>;
+    /// Full field reference; default derives nothing (emission
+    /// then fails explicitly rather than guessing).
+    fn field(&self, _field_idx: u32) -> Option<FieldSig> {
+        None
+    }
+    /// String constant value by DEX string index.
+    fn string_value(&self, _string_idx: u32) -> Option<String> {
+        None
+    }
 }
 
 impl Symbols for DexFile {
@@ -584,6 +598,17 @@ impl Symbols for DexFile {
     fn field_descriptor(&self, field_idx: u32) -> Option<String> {
         let f = self.fields.get(field_idx as usize)?;
         self.type_descriptor(f.type_idx as u32).map(str::to_string)
+    }
+    fn field(&self, field_idx: u32) -> Option<FieldSig> {
+        let f = self.fields.get(field_idx as usize)?;
+        Some(FieldSig {
+            class_descriptor: self.type_descriptor(f.class_idx as u32)?.to_string(),
+            name: self.string(f.name_idx)?.to_string(),
+            descriptor: self.type_descriptor(f.type_idx as u32)?.to_string(),
+        })
+    }
+    fn string_value(&self, string_idx: u32) -> Option<String> {
+        self.string(string_idx).map(str::to_string)
     }
 }
 
@@ -918,7 +943,7 @@ impl Infer<'_> {
             }
             0x44..=0x51 => {
                 // aget*/aput*: value, array, index
-                let kind = array_kind(op);
+                let kind = array_kind(op).reg_type();
                 if op <= 0x4a {
                     self.use_reg(state, pc, r(1), UseCtx::Ref)?;
                     self.use_reg(state, pc, r(2), UseCtx::Scalar32)?;
@@ -1015,13 +1040,13 @@ impl Infer<'_> {
                 self.set(state, pc, r(0), dst)?;
             }
             0x90..=0xaf => {
-                let kind = binop_kind(op);
+                let kind = binop_kind(op).reg_type();
                 self.use_reg(state, pc, r(1), ctx_of(kind))?;
                 self.use_reg(state, pc, r(2), ctx_of(kind))?;
                 self.set(state, pc, r(0), kind)?;
             }
             0xb0..=0xcf => {
-                let kind = binop_kind(op - 0x20);
+                let kind = binop_kind(op - 0x20).reg_type();
                 self.use_reg(state, pc, r(0), ctx_of(kind))?;
                 self.use_reg(state, pc, r(1), ctx_of(kind))?;
                 self.set(state, pc, r(0), kind)?;
@@ -1055,13 +1080,17 @@ fn ctx_of(t: RegType) -> UseCtx {
     }
 }
 
-fn array_kind(op: u8) -> RegType {
+fn array_kind(op: u8) -> ValueKind {
     // aget, aget-wide, aget-object, aget-boolean/byte/char/short,
     // then the same order for aput.
     match (op - 0x44) % 7 {
-        1 => RegType::Scalar64,
-        2 => RegType::Ref,
-        _ => RegType::Scalar32,
+        1 => ValueKind::Long,
+        2 => ValueKind::Obj,
+        3 => ValueKind::Bool,
+        4 => ValueKind::Byte,
+        5 => ValueKind::Char,
+        6 => ValueKind::Short,
+        _ => ValueKind::Int,
     }
 }
 
@@ -1088,12 +1117,14 @@ fn unary_kinds(op: u8) -> (UseCtx, RegType) {
     }
 }
 
-fn binop_kind(op: u8) -> RegType {
+fn binop_kind(op: u8) -> BinKind {
     // 0x90..=0x9a int, 0x9b..=0xa5 long, 0xa6..=0xaa float,
     // 0xab..=0xaf double.
     match op {
-        0x9b..=0xa5 | 0xab..=0xaf => RegType::Scalar64,
-        _ => RegType::Scalar32,
+        0x9b..=0xa5 => BinKind::I64,
+        0xa6..=0xaa => BinKind::F32,
+        0xab..=0xaf => BinKind::F64,
+        _ => BinKind::I32,
     }
 }
 
@@ -1230,6 +1261,88 @@ pub fn check_cfg_eligibility(
     Ok(())
 }
 
+/// Precise value kind, encoding per `protocol/shld_spec.toml`
+/// `[value_kind]` (§5.4). Array opcodes do not distinguish
+/// int/float or long/double element types; those lower to
+/// `Int`/`Long` (same width and bit pattern, sign extension only
+/// matters for the narrow kinds, which are exact).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKind {
+    Obj,
+    Bool,
+    Byte,
+    Char,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+    Void,
+}
+
+impl ValueKind {
+    pub fn code(self) -> u8 {
+        use ValueKind::*;
+        match self {
+            Obj => 0,
+            Bool => 1,
+            Byte => 2,
+            Char => 3,
+            Short => 4,
+            Int => 5,
+            Long => 6,
+            Float => 7,
+            Double => 8,
+            Void => 9,
+        }
+    }
+    pub fn of_descriptor(desc: &str) -> ValueKind {
+        match desc.as_bytes().first() {
+            Some(b'Z') => ValueKind::Bool,
+            Some(b'B') => ValueKind::Byte,
+            Some(b'C') => ValueKind::Char,
+            Some(b'S') => ValueKind::Short,
+            Some(b'I') => ValueKind::Int,
+            Some(b'J') => ValueKind::Long,
+            Some(b'F') => ValueKind::Float,
+            Some(b'D') => ValueKind::Double,
+            Some(b'V') => ValueKind::Void,
+            _ => ValueKind::Obj,
+        }
+    }
+    pub fn is_wide(self) -> bool {
+        matches!(self, ValueKind::Long | ValueKind::Double)
+    }
+    fn reg_type(self) -> RegType {
+        match self {
+            ValueKind::Obj => RegType::Ref,
+            ValueKind::Long | ValueKind::Double => RegType::Scalar64,
+            ValueKind::Void => RegType::Unknown,
+            _ => RegType::Scalar32,
+        }
+    }
+}
+
+/// Precise binary-operation operand kind (§5.4 arithmetic
+/// segments): distinguishes float/double from int/long, which
+/// the coarse register lattice does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinKind {
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+impl BinKind {
+    fn reg_type(self) -> RegType {
+        match self {
+            BinKind::I64 | BinKind::F64 => RegType::Scalar64,
+            BinKind::I32 | BinKind::F32 => RegType::Scalar32,
+        }
+    }
+}
+
 /// Operand of a normalized binary operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operand {
@@ -1287,6 +1400,70 @@ pub enum CmpKind {
     DoubleLt,
     DoubleGt,
     Long,
+}
+
+impl BinOp {
+    /// `bin_op` sub-code from `protocol/shld_spec.toml`.
+    pub fn sub_code(self) -> u8 {
+        use BinOp::*;
+        match self {
+            Add => 0,
+            Sub => 1,
+            Mul => 2,
+            Div => 3,
+            Rem => 4,
+            And => 5,
+            Or => 6,
+            Xor => 7,
+            Shl => 8,
+            Shr => 9,
+            Ushr => 10,
+        }
+    }
+}
+
+impl UnaryOp {
+    /// (`unary_op`/`cast_op` sub-code, is_cast) per spec tables.
+    pub fn sub_code(self) -> (u8, bool) {
+        use UnaryOp::*;
+        match self {
+            NegInt => (0, false),
+            NotInt => (1, false),
+            NegLong => (2, false),
+            NotLong => (3, false),
+            NegFloat => (4, false),
+            NegDouble => (5, false),
+            IntToLong => (0, true),
+            IntToFloat => (1, true),
+            IntToDouble => (2, true),
+            LongToInt => (3, true),
+            LongToFloat => (4, true),
+            LongToDouble => (5, true),
+            FloatToInt => (6, true),
+            FloatToLong => (7, true),
+            FloatToDouble => (8, true),
+            DoubleToInt => (9, true),
+            DoubleToLong => (10, true),
+            DoubleToFloat => (11, true),
+            IntToByte => (12, true),
+            IntToChar => (13, true),
+            IntToShort => (14, true),
+        }
+    }
+}
+
+impl CmpKind {
+    /// `cmp_kind` sub-code from `protocol/shld_spec.toml`.
+    pub fn sub_code(self) -> u8 {
+        use CmpKind::*;
+        match self {
+            FloatLt => 0,
+            FloatGt => 1,
+            DoubleLt => 2,
+            DoubleGt => 3,
+            Long => 4,
+        }
+    }
 }
 
 /// Invoke dispatch kind.
@@ -1369,7 +1546,7 @@ pub enum IrOp {
         rhs: u16,
     },
     BinOp {
-        kind: RegType,
+        kind: BinKind,
         op: BinOp,
         dst: u16,
         lhs: Operand,
@@ -1411,13 +1588,13 @@ pub enum IrOp {
         src: u16,
     },
     ArrayGet {
-        kind: RegType,
+        kind: ValueKind,
         dst: u16,
         array: u16,
         index: u16,
     },
     ArrayPut {
-        kind: RegType,
+        kind: ValueKind,
         value: u16,
         array: u16,
         index: u16,
@@ -1432,13 +1609,13 @@ pub enum IrOp {
         args: Vec<u16>,
     },
     FieldGet {
-        kind: RegType,
+        kind: ValueKind,
         field_idx: u32,
         obj: Option<u16>,
         dst: u16,
     },
     FieldPut {
-        kind: RegType,
+        kind: ValueKind,
         field_idx: u32,
         obj: Option<u16>,
         value: u16,
@@ -1455,72 +1632,74 @@ pub enum IrOp {
 }
 
 impl IrOp {
-    /// Canonical opcode from `protocol/shld_spec.toml`, when one is
-    /// assigned. The toml currently defines only the first ISA
-    /// slice (through `MUL_I32`); IR ops beyond it return `None`
-    /// until their canonical numbers are assigned there.
+    /// Canonical opcode from `protocol/shld_spec.toml` (Canonical
+    /// ISA v1, §5.4). Every IR op has an assigned number; the
+    /// `Option` is retained for forward compatibility.
     pub fn canonical_opcode(&self) -> Option<u8> {
         use RegType::*;
         Some(match self {
             IrOp::Nop => 0x00,
-            IrOp::Move { kind: Scalar32, .. } => 0x01,
             IrOp::Move { kind: Scalar64, .. } => 0x02,
             IrOp::Move { kind: Ref, .. } => 0x03,
+            IrOp::Move { .. } => 0x01,
             IrOp::Const32 { .. } => 0x04,
             IrOp::Const64 { .. } => 0x05,
             IrOp::ConstNull { .. } => 0x06,
             IrOp::ConstString { .. } => 0x07,
             IrOp::ConstClass { .. } => 0x08,
             IrOp::ReturnVoid => 0x10,
-            IrOp::Return { kind: Scalar32, .. } => 0x11,
             IrOp::Return { kind: Scalar64, .. } => 0x12,
             IrOp::Return { kind: Ref, .. } => 0x13,
+            IrOp::Return { .. } => 0x11,
             IrOp::Goto { .. } => 0x14,
-            IrOp::If {
-                obj: false,
-                zero: false,
-                ..
-            } => 0x15,
-            IrOp::If {
-                obj: false,
-                zero: true,
-                ..
-            } => 0x16,
-            IrOp::If {
-                obj: true,
-                zero: false,
-                ..
-            } => 0x17,
-            IrOp::If {
-                obj: true,
-                zero: true,
-                ..
-            } => 0x18,
+            IrOp::If { obj: false, zero: false, .. } => 0x15,
+            IrOp::If { obj: false, zero: true, .. } => 0x16,
+            IrOp::If { obj: true, zero: false, .. } => 0x17,
+            IrOp::If { obj: true, zero: true, .. } => 0x18,
             IrOp::Switch { .. } => 0x19,
             IrOp::Throw { .. } => 0x1a,
             IrOp::MoveException { .. } => 0x1b,
-            IrOp::BinOp {
-                kind: Scalar32,
-                op: BinOp::Add,
-                lhs: Operand::Reg(_),
-                rhs: Operand::Reg(_),
-                ..
-            } => 0x20,
-            IrOp::BinOp {
-                kind: Scalar32,
-                op: BinOp::Sub,
-                lhs: Operand::Reg(_),
-                rhs: Operand::Reg(_),
-                ..
-            } => 0x21,
-            IrOp::BinOp {
-                kind: Scalar32,
-                op: BinOp::Mul,
-                lhs: Operand::Reg(_),
-                rhs: Operand::Reg(_),
-                ..
-            } => 0x22,
-            _ => return None,
+            IrOp::BinOp { kind, op, lhs, rhs, .. } => {
+                if matches!(lhs, Operand::Imm(_)) || matches!(rhs, Operand::Imm(_)) {
+                    0x43 // BIN_I32_IMM
+                } else {
+                    let base = match kind {
+                        BinKind::I32 => 0x20,
+                        BinKind::I64 => 0x2b,
+                        BinKind::F32 => 0x36,
+                        BinKind::F64 => 0x3b,
+                    };
+                    base + op.sub_code()
+                }
+            }
+            IrOp::Cmp { .. } => 0x40,
+            IrOp::Unary { op, .. } => {
+                if op.sub_code().1 { 0x42 } else { 0x41 }
+            }
+            IrOp::NewInstance { .. } => 0x50,
+            IrOp::NewObject { .. } => 0x51,
+            IrOp::CheckCast { .. } => 0x52,
+            IrOp::InstanceOf { .. } => 0x53,
+            IrOp::NewArray { .. } => 0x54,
+            IrOp::ArrayLength { .. } => 0x55,
+            IrOp::ArrayGet { .. } => 0x56,
+            IrOp::ArrayPut { .. } => 0x57,
+            IrOp::FillArray { .. } => 0x58,
+            IrOp::FilledNewArray { .. } => 0x59,
+            IrOp::FieldGet { obj: Some(_), .. } => 0x60,
+            IrOp::FieldPut { obj: Some(_), .. } => 0x61,
+            IrOp::FieldGet { obj: None, .. } => 0x62,
+            IrOp::FieldPut { obj: None, .. } => 0x63,
+            IrOp::Invoke { kind, .. } => match kind {
+                InvokeKind::Virtual => 0x64,
+                InvokeKind::Direct => 0x65,
+                InvokeKind::Static => 0x66,
+                InvokeKind::Interface => 0x67,
+                InvokeKind::Super => 0x68,
+            },
+            IrOp::MoveResult { kind: Scalar64, .. } => 0x6a,
+            IrOp::MoveResult { kind: Ref, .. } => 0x6b,
+            IrOp::MoveResult { .. } => 0x69,
         })
     }
 }
@@ -1547,6 +1726,11 @@ pub struct IrTry {
 pub struct ExtractedMethod {
     pub registers_size: u16,
     pub ins_size: u16,
+    /// Method signature facts for `MethodMeta` emission (§7.3).
+    pub is_static: bool,
+    pub declaring_class_descriptor: Option<String>,
+    pub param_descriptors: Vec<String>,
+    pub return_descriptor: String,
     pub instrs: Vec<IrInstr>,
     pub tries: Vec<IrTry>,
     /// A non-fused uninitialized-String flow remains
@@ -1721,6 +1905,10 @@ pub fn lower_method(
     Ok(ExtractedMethod {
         registers_size: code.registers_size,
         ins_size: code.ins_size,
+        is_static: sig.is_static,
+        declaring_class_descriptor: sig.this_descriptor.clone(),
+        param_descriptors: sig.params.clone(),
+        return_descriptor: sig.return_descriptor.clone(),
         instrs: out,
         tries,
         has_string_uninit,
@@ -1935,7 +2123,7 @@ fn lower_one(
             let desc = symbols
                 .field_descriptor(field_idx)
                 .ok_or_else(|| malformed(pc, "field index out of range"))?;
-            let kind = RegType::of_descriptor(&desc);
+            let kind = ValueKind::of_descriptor(&desc);
             let is_get = matches!(op, 0x52..=0x58 | 0x60..=0x66);
             let obj = if op <= 0x5f { Some(r(1)) } else { None };
             if is_get {
@@ -2001,7 +2189,7 @@ fn lower_one(
                 _ => (BinOp::Ushr, Operand::Reg(r(1)), Operand::Imm(imm)),
             };
             IrOp::BinOp {
-                kind: Scalar32,
+                kind: BinKind::I32,
                 op: binop,
                 dst: r(0),
                 lhs,
@@ -2269,10 +2457,13 @@ mod tests {
         let mut types = BTreeMap::new();
         types.insert(0, "Ljava/lang/String;".to_string());
         types.insert(1, "Lx/A;".to_string());
+        let mut fields = BTreeMap::new();
+        fields.insert(0, "Z".to_string());
+        fields.insert(1, "C".to_string());
         TestSymbols {
             methods,
             types,
-            fields: BTreeMap::new(),
+            fields,
         }
     }
     fn static_sig(params: &[&str]) -> Signature {
@@ -2428,14 +2619,14 @@ mod tests {
                     value: 0x1234_0000
                 },
                 IrOp::BinOp {
-                    kind: RegType::Scalar32,
+                    kind: BinKind::I32,
                     op: BinOp::Add,
                     dst: 0,
                     lhs: Operand::Reg(0),
                     rhs: Operand::Reg(1),
                 },
                 IrOp::BinOp {
-                    kind: RegType::Scalar32,
+                    kind: BinKind::I32,
                     op: BinOp::Sub,
                     dst: 2,
                     lhs: Operand::Imm(10),
@@ -2449,7 +2640,7 @@ mod tests {
             ]
         );
         assert_eq!(m.instrs[2].op.canonical_opcode(), Some(0x20));
-        assert_eq!(m.instrs[3].op.canonical_opcode(), None); // imm rhs
+        assert_eq!(m.instrs[3].op.canonical_opcode(), Some(0x43)); // BIN_I32_IMM
     }
 
     #[test]
@@ -2590,5 +2781,45 @@ mod tests {
             lower_method(&c, &static_sig(&[]), &symbols()),
             Err(ExtractError::Skip(SkipReason::AmbiguousZeroType))
         );
+    }
+
+    #[test]
+    fn lower_precise_value_kinds() {
+        // add-float v0,v1,v2 ; add-double v3,v4,v5 ;
+        // aget-byte v0,v1,v2 ; iget-boolean v0,v1,field0 ;
+        // sget-char v0,field1 ; return-void
+        let c = code(
+            vec![
+                0x00a6, 0x0201, // add-float
+                0x03ab, 0x0504, // add-double
+                0x0048, 0x0201, // aget-byte
+                0x1055, 0,      // iget-boolean v0, v1, field 0
+                0x0065, 1,      // sget-char v0, field 1
+                0x000e,
+            ],
+            6,
+        );
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        let o = ops(&m);
+        assert!(matches!(o[0], IrOp::BinOp { kind: BinKind::F32, .. }));
+        assert_eq!(o[0].canonical_opcode(), Some(0x36));
+        assert!(matches!(o[1], IrOp::BinOp { kind: BinKind::F64, .. }));
+        assert_eq!(o[1].canonical_opcode(), Some(0x3b));
+        assert!(matches!(
+            o[2],
+            IrOp::ArrayGet { kind: ValueKind::Byte, .. }
+        ));
+        assert!(matches!(
+            o[3],
+            IrOp::FieldGet { kind: ValueKind::Bool, obj: Some(1), .. }
+        ));
+        assert_eq!(o[3].canonical_opcode(), Some(0x60));
+        assert!(matches!(
+            o[4],
+            IrOp::FieldGet { kind: ValueKind::Char, obj: None, .. }
+        ));
+        assert_eq!(o[4].canonical_opcode(), Some(0x62));
+        assert_eq!(ValueKind::Bool.code(), 1);
+        assert_eq!(ValueKind::of_descriptor("S"), ValueKind::Short);
     }
 }
