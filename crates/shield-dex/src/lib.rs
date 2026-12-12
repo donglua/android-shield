@@ -4,8 +4,10 @@
 //! codecs, header/map-list validation, and read-only parsing of the ID
 //! tables, `class_defs`, `class_data_item`, `code_item` (try table and
 //! catch handlers), annotations, and `debug_info_item`
-//! ([`DexFile::parse`]). Rule matching, VMP extraction, remapping, and
-//! the writer land in later work packages.
+//! ([`DexFile::parse`]), plus the Dalvik opcode format table with
+//! pseudo-instruction payload skipping ([`opcode`]). Rule matching,
+//! VMP extraction, remapping, and the writer land in later work
+//! packages.
 
 #![forbid(unsafe_code)]
 
@@ -13,6 +15,7 @@ pub mod header;
 pub mod leb128;
 pub mod model;
 pub mod mutf8;
+pub mod opcode;
 pub mod parser;
 
 pub use model::DexFile;
