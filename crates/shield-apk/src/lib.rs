@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod align;
+pub mod digest;
 pub mod elf_audit;
 pub mod error;
 pub mod zip_reader;
