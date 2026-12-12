@@ -2,8 +2,9 @@
 //! section 5.
 //!
 //! Implemented: PEM certificate chain + unencrypted PKCS#8 / PKCS#1
-//! RSA private key, and `env:` / `file:` / `pass:` password sources.
-//! Encrypted PKCS#8, PKCS#12, and JKS containers are recognized and
+//! RSA private key, JKS v2 container parsing with SHA-1 integrity
+//! verification, and `env:` / `file:` / `pass:` password sources.
+//! Encrypted PKCS#8 and PKCS#12 containers are recognized and
 //! rejected with [`ApkError::UnsupportedKey`] until their work
 //! packages land; nothing here pretends to have loaded them.
 //!
@@ -11,6 +12,7 @@
 //! material is overwritten on drop.
 
 use crate::der::{der_children, der_integer_bytes, read_der};
+use crate::digest::sha1;
 use crate::error::ApkError;
 use crate::verify::{certificate_spki, rsa_public_key};
 
@@ -329,6 +331,245 @@ pub fn load_pem(certificate_pem: &str, key_pem: &str) -> Result<SigningKey, ApkE
     })
 }
 
+// ---- JKS v2 container ----
+
+const JKS_MAGIC: u32 = 0xfeed_feed;
+const JKS_VERSION: u32 = 2;
+const JKS_TAG_PRIVATE_KEY: u32 = 1;
+const JKS_TAG_TRUSTED_CERT: u32 = 2;
+/// Phrase mixed into the JKS integrity digest (spec section 5).
+const JKS_INTEGRITY_PHRASE: &str = "Mighty Aphrodite";
+
+/// One private-key entry: SunKeyProtector-protected PKCS#8 bytes
+/// (still encrypted) plus its certificate chain, leaf first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JksPrivateKeyEntry {
+    pub alias: String,
+    pub timestamp_ms: i64,
+    pub protected_key: Vec<u8>,
+    pub certificates: Vec<Vec<u8>>,
+}
+
+/// One trusted-certificate entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JksTrustedCertEntry {
+    pub alias: String,
+    pub timestamp_ms: i64,
+    pub certificate: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JksEntry {
+    PrivateKey(JksPrivateKeyEntry),
+    TrustedCert(JksTrustedCertEntry),
+}
+
+impl JksEntry {
+    pub fn alias(&self) -> &str {
+        match self {
+            JksEntry::PrivateKey(entry) => &entry.alias,
+            JksEntry::TrustedCert(entry) => &entry.alias,
+        }
+    }
+}
+
+/// Java `char[]` password encoding for JKS digests: each UTF-16
+/// code unit as two big-endian bytes. Password bytes from a
+/// [`PasswordSource`] are interpreted as UTF-8.
+fn password_utf16be(password: &[u8]) -> Result<Vec<u8>, ApkError> {
+    let text = std::str::from_utf8(password).map_err(|_| ApkError::PasswordSource {
+        reason: "password is not valid UTF-8",
+    })?;
+    let mut out = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_be_bytes());
+    }
+    Ok(out)
+}
+
+struct JksReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> JksReader<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], ApkError> {
+        let slice =
+            self.bytes
+                .get(self.offset..self.offset + len)
+                .ok_or(ApkError::BadKeystore {
+                    reason: "truncated JKS entry",
+                })?;
+        self.offset += len;
+        Ok(slice)
+    }
+
+    fn u32_be(&mut self) -> Result<u32, ApkError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn i64_be(&mut self) -> Result<i64, ApkError> {
+        let bytes = self.take(8)?;
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(bytes);
+        Ok(i64::from_be_bytes(buf))
+    }
+
+    /// Java `writeUTF`: u16 length + modified UTF-8.
+    fn utf(&mut self) -> Result<String, ApkError> {
+        let len_bytes = self.take(2)?;
+        let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+        decode_modified_utf8(self.take(len)?)
+    }
+
+    fn length_prefixed(&mut self) -> Result<Vec<u8>, ApkError> {
+        let len = self.u32_be()? as usize;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn certificate(&mut self) -> Result<Vec<u8>, ApkError> {
+        let cert_type = self.utf()?;
+        if cert_type != "X.509" {
+            return Err(ApkError::UnsupportedKey {
+                reason: "only X.509 certificates are supported in JKS entries",
+            });
+        }
+        self.length_prefixed()
+    }
+}
+
+/// Decode Java modified UTF-8: NUL is `c0 80`, supplementary
+/// characters are surrogate pairs of three-byte sequences, and
+/// four-byte sequences never appear.
+fn decode_modified_utf8(bytes: &[u8]) -> Result<String, ApkError> {
+    let bad = ApkError::BadKeystore {
+        reason: "invalid modified UTF-8 in JKS string",
+    };
+    let mut units: Vec<u16> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let first = bytes[i];
+        if first == 0 {
+            return Err(bad);
+        } else if first < 0x80 {
+            units.push(first as u16);
+            i += 1;
+        } else if first & 0xe0 == 0xc0 {
+            let second = *bytes.get(i + 1).ok_or_else(|| bad.clone())?;
+            if second & 0xc0 != 0x80 {
+                return Err(bad);
+            }
+            units.push(((first as u16 & 0x1f) << 6) | (second as u16 & 0x3f));
+            i += 2;
+        } else if first & 0xf0 == 0xe0 {
+            let second = *bytes.get(i + 1).ok_or_else(|| bad.clone())?;
+            let third = *bytes.get(i + 2).ok_or_else(|| bad.clone())?;
+            if second & 0xc0 != 0x80 || third & 0xc0 != 0x80 {
+                return Err(bad);
+            }
+            units.push(
+                ((first as u16 & 0x0f) << 12)
+                    | ((second as u16 & 0x3f) << 6)
+                    | (third as u16 & 0x3f),
+            );
+            i += 3;
+        } else {
+            return Err(bad);
+        }
+    }
+    String::from_utf16(&units).map_err(|_| bad)
+}
+
+/// Parse a JKS v2 container and verify the trailing integrity
+/// digest `SHA-1(password || "Mighty Aphrodite" || body)` with
+/// password and phrase in Java `char[]` (UTF-16BE) encoding, per
+/// spec section 5. A wrong store password and a tampered body are
+/// indistinguishable and both fail here. Private keys stay
+/// SunKeyProtector-encrypted in the returned entries.
+pub fn parse_jks(bytes: &[u8], store_password: &[u8]) -> Result<Vec<JksEntry>, ApkError> {
+    if bytes.len() < 12 + 20 {
+        return Err(ApkError::BadKeystore {
+            reason: "JKS file too short",
+        });
+    }
+    let (body, stored_digest) = bytes.split_at(bytes.len() - 20);
+    let mut password = password_utf16be(store_password)?;
+    let mut preimage = password.clone();
+    preimage.extend_from_slice(&password_utf16be(JKS_INTEGRITY_PHRASE.as_bytes())?);
+    preimage.extend_from_slice(body);
+    let computed = sha1(&preimage);
+    zeroize(&mut password);
+    zeroize(&mut preimage);
+    if computed != stored_digest {
+        return Err(ApkError::BadKeystore {
+            reason: "JKS integrity check failed (wrong store password or corrupted file)",
+        });
+    }
+
+    let mut reader = JksReader {
+        bytes: body,
+        offset: 0,
+    };
+    if reader.u32_be()? != JKS_MAGIC {
+        return Err(ApkError::BadKeystore {
+            reason: "bad JKS magic",
+        });
+    }
+    if reader.u32_be()? != JKS_VERSION {
+        return Err(ApkError::UnsupportedKey {
+            reason: "only JKS version 2 is supported",
+        });
+    }
+    let count = reader.u32_be()?;
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        let tag = reader.u32_be()?;
+        let alias = reader.utf()?;
+        let timestamp_ms = reader.i64_be()?;
+        match tag {
+            JKS_TAG_PRIVATE_KEY => {
+                let protected_key = reader.length_prefixed()?;
+                let chain_len = reader.u32_be()?;
+                let mut certificates = Vec::new();
+                for _ in 0..chain_len {
+                    certificates.push(reader.certificate()?);
+                }
+                if certificates.is_empty() {
+                    return Err(ApkError::BadKeystore {
+                        reason: "JKS private key entry has no certificate chain",
+                    });
+                }
+                entries.push(JksEntry::PrivateKey(JksPrivateKeyEntry {
+                    alias,
+                    timestamp_ms,
+                    protected_key,
+                    certificates,
+                }));
+            }
+            JKS_TAG_TRUSTED_CERT => {
+                let certificate = reader.certificate()?;
+                entries.push(JksEntry::TrustedCert(JksTrustedCertEntry {
+                    alias,
+                    timestamp_ms,
+                    certificate,
+                }));
+            }
+            _ => {
+                return Err(ApkError::BadKeystore {
+                    reason: "unknown JKS entry tag",
+                })
+            }
+        }
+    }
+    if reader.offset != body.len() {
+        return Err(ApkError::BadKeystore {
+            reason: "trailing bytes after JKS entries",
+        });
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     // Test-only RSA-2048 key and self-signed certificate generated for
@@ -337,6 +578,17 @@ pub(crate) mod test_support {
     pub const TEST_KEY_PKCS8_PEM: &str = include_str!("test_fixtures/key_pkcs8.pem.txt");
     pub const TEST_KEY_PKCS1_PEM: &str = include_str!("test_fixtures/key_pkcs1.pem.txt");
     pub const TEST_KEY_ENCRYPTED_PEM: &str = include_str!("test_fixtures/key_enc.pem.txt");
+    // Test-only JKS v2 store (base64 text; `*.jks` is gitignored and
+    // snapshot pushes are text-only). Store password
+    // `shield-store-pass`, key password `shield-key-pass`, private
+    // key alias `shield-test`, trusted cert alias `shield-ca`.
+    // Generated with an independent JKS writer around the PEM
+    // fixtures above. Never use for real signing.
+    pub const TEST_JKS_B64: &str = include_str!("test_fixtures/test.jks.b64.txt");
+
+    pub fn test_jks_bytes() -> Vec<u8> {
+        super::base64_decode(TEST_JKS_B64).unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +621,57 @@ mod tests {
         ));
         assert!(load_pem("not pem", TEST_KEY_PKCS8_PEM).is_err());
         assert!(load_pem(TEST_CERT_PEM, "not pem").is_err());
+    }
+
+    #[test]
+    fn parses_jks_container_and_integrity() {
+        let bytes = test_jks_bytes();
+        let entries = parse_jks(&bytes, b"shield-store-pass").unwrap();
+        assert_eq!(entries.len(), 2);
+        match &entries[0] {
+            JksEntry::PrivateKey(entry) => {
+                assert_eq!(entry.alias, "shield-test");
+                assert_eq!(entry.timestamp_ms, 1_765_000_000_000);
+                // Salt + encrypted PKCS#8 + checksum, still encrypted.
+                assert_eq!(entry.protected_key.len(), 20 + 1219 + 20);
+                assert_eq!(entry.certificates.len(), 1);
+            }
+            other => panic!("expected private key entry, got {other:?}"),
+        }
+        match &entries[1] {
+            JksEntry::TrustedCert(entry) => {
+                assert_eq!(entry.alias, "shield-ca");
+                assert!(!entry.certificate.is_empty());
+            }
+            other => panic!("expected trusted cert entry, got {other:?}"),
+        }
+
+        // Wrong store password fails the integrity check.
+        assert!(matches!(
+            parse_jks(&bytes, b"wrong-password"),
+            Err(ApkError::BadKeystore { .. })
+        ));
+        // Tampering with the body fails the integrity check.
+        let mut tampered = bytes.clone();
+        tampered[20] ^= 1;
+        assert!(parse_jks(&tampered, b"shield-store-pass").is_err());
+        // Truncation and bad magic are rejected.
+        assert!(parse_jks(&bytes[..40], b"shield-store-pass").is_err());
+        assert!(parse_jks(b"not a keystore at all........", b"x").is_err());
+    }
+
+    #[test]
+    fn modified_utf8_decoding() {
+        assert_eq!(decode_modified_utf8(b"alias").unwrap(), "alias");
+        assert_eq!(decode_modified_utf8(&[0xc0, 0x80]).unwrap(), "\0");
+        // U+1F600 as a surrogate pair of three-byte sequences.
+        assert_eq!(
+            decode_modified_utf8(&[0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80]).unwrap(),
+            "\u{1f600}"
+        );
+        assert!(decode_modified_utf8(&[0x00]).is_err());
+        assert!(decode_modified_utf8(&[0xf0, 0x9f, 0x98, 0x80]).is_err());
+        assert!(decode_modified_utf8(&[0xc3]).is_err());
     }
 
     #[test]
