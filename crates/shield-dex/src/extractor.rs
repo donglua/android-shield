@@ -613,6 +613,10 @@ pub struct TypeAnalysis {
     /// The method contains a non-fused uninitialized-String flow
     /// (`MethodMeta.flags` bit1 in §7.3).
     pub has_string_uninit: bool,
+    /// `const/4 v, 0` definition pcs consumed only by reference
+    /// contexts; these lower to `CONST_NULL`, all other zero
+    /// constants to `CONST_32(0)` (§5.2).
+    pub null_ref_only: std::collections::BTreeSet<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1193,12 +1197,19 @@ pub fn analyze_types(
     {
         string_unpairable = true;
     }
+    let null_ref_only = recorder
+        .null_uses
+        .iter()
+        .filter(|(_, (scalar, reference))| !scalar && *reference)
+        .map(|(def, _)| *def)
+        .collect();
     Ok(TypeAnalysis {
         block_entry: entries.into_iter().map(|s| s.regs).collect(),
         cfg,
         ambiguous_zero,
         string_unpairable,
         has_string_uninit: recorder.has_string_uninit,
+        null_ref_only,
     })
 }
 
@@ -1217,6 +1228,788 @@ pub fn check_cfg_eligibility(
         return Err(SkipReason::AmbiguousZeroType);
     }
     Ok(())
+}
+
+/// Operand of a normalized binary operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operand {
+    Reg(u16),
+    Imm(i32),
+}
+
+/// Normalized binary operator (kind carried separately).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+}
+
+/// Normalized unary operator / numeric conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    NegInt,
+    NotInt,
+    NegLong,
+    NotLong,
+    NegFloat,
+    NegDouble,
+    IntToLong,
+    IntToFloat,
+    IntToDouble,
+    LongToInt,
+    LongToFloat,
+    LongToDouble,
+    FloatToInt,
+    FloatToLong,
+    FloatToDouble,
+    DoubleToInt,
+    DoubleToLong,
+    DoubleToFloat,
+    IntToByte,
+    IntToChar,
+    IntToShort,
+}
+
+/// Comparison flavor for `cmpl/cmpg/cmp-long`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpKind {
+    FloatLt,
+    FloatGt,
+    DoubleLt,
+    DoubleGt,
+    Long,
+}
+
+/// Invoke dispatch kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvokeKind {
+    Virtual,
+    Super,
+    Direct,
+    Static,
+    Interface,
+}
+
+/// One canonical VMP IR operation (§5.3, §5.4). Branch and switch
+/// targets and try ranges are still in original Dalvik code-unit
+/// pcs; `orig_pc -> vmp_pc` conversion happens at emission time
+/// when instruction byte lengths are known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrOp {
+    Nop,
+    Move {
+        kind: RegType,
+        dst: u16,
+        src: u16,
+    },
+    Const32 {
+        dst: u16,
+        value: i32,
+    },
+    Const64 {
+        dst: u16,
+        value: i64,
+    },
+    ConstNull {
+        dst: u16,
+    },
+    ConstString {
+        dst: u16,
+        string_idx: u32,
+    },
+    ConstClass {
+        dst: u16,
+        type_idx: u32,
+    },
+    ReturnVoid,
+    Return {
+        kind: RegType,
+        src: u16,
+    },
+    Goto {
+        target_pc: usize,
+    },
+    /// `cond` uses the `branch_condition` encoding of
+    /// `protocol/shld_spec.toml` (EQ=0, NE=1, LT=2, GE=3, LE=4,
+    /// GT=5). `obj` selects `IF_OBJ`/`IF_OBJZ` over
+    /// `IF_I32`/`IF_I32Z` (§5.2); `zero` is the one-operand form.
+    If {
+        obj: bool,
+        zero: bool,
+        cond: u8,
+        lhs: u16,
+        rhs: Option<u16>,
+        target_pc: usize,
+    },
+    Switch {
+        src: u16,
+        /// `(key, target_pc)` sorted ascending by key (§5.3).
+        cases: Vec<(i32, usize)>,
+        default_pc: usize,
+    },
+    Throw {
+        src: u16,
+    },
+    MoveException {
+        dst: u16,
+    },
+    Cmp {
+        kind: CmpKind,
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    BinOp {
+        kind: RegType,
+        op: BinOp,
+        dst: u16,
+        lhs: Operand,
+        rhs: Operand,
+    },
+    Unary {
+        op: UnaryOp,
+        dst: u16,
+        src: u16,
+    },
+    NewInstance {
+        dst: u16,
+        type_idx: u32,
+    },
+    /// Peephole-fused `new-instance` + adjacent `invoke-direct
+    /// <init>` (§5.3); `args` includes the receiver first.
+    NewObject {
+        dst: u16,
+        type_idx: u32,
+        method_idx: u32,
+        args: Vec<u16>,
+    },
+    CheckCast {
+        reg: u16,
+        type_idx: u32,
+    },
+    InstanceOf {
+        dst: u16,
+        src: u16,
+        type_idx: u32,
+    },
+    NewArray {
+        dst: u16,
+        size: u16,
+        type_idx: u32,
+    },
+    ArrayLength {
+        dst: u16,
+        src: u16,
+    },
+    ArrayGet {
+        kind: RegType,
+        dst: u16,
+        array: u16,
+        index: u16,
+    },
+    ArrayPut {
+        kind: RegType,
+        value: u16,
+        array: u16,
+        index: u16,
+    },
+    FillArray {
+        array: u16,
+        width: u16,
+        data: Vec<u8>,
+    },
+    FilledNewArray {
+        type_idx: u32,
+        args: Vec<u16>,
+    },
+    FieldGet {
+        kind: RegType,
+        field_idx: u32,
+        obj: Option<u16>,
+        dst: u16,
+    },
+    FieldPut {
+        kind: RegType,
+        field_idx: u32,
+        obj: Option<u16>,
+        value: u16,
+    },
+    Invoke {
+        kind: InvokeKind,
+        method_idx: u32,
+        args: Vec<u16>,
+    },
+    MoveResult {
+        kind: RegType,
+        dst: u16,
+    },
+}
+
+impl IrOp {
+    /// Canonical opcode from `protocol/shld_spec.toml`, when one is
+    /// assigned. The toml currently defines only the first ISA
+    /// slice (through `MUL_I32`); IR ops beyond it return `None`
+    /// until their canonical numbers are assigned there.
+    pub fn canonical_opcode(&self) -> Option<u8> {
+        use RegType::*;
+        Some(match self {
+            IrOp::Nop => 0x00,
+            IrOp::Move { kind: Scalar32, .. } => 0x01,
+            IrOp::Move { kind: Scalar64, .. } => 0x02,
+            IrOp::Move { kind: Ref, .. } => 0x03,
+            IrOp::Const32 { .. } => 0x04,
+            IrOp::Const64 { .. } => 0x05,
+            IrOp::ConstNull { .. } => 0x06,
+            IrOp::ConstString { .. } => 0x07,
+            IrOp::ConstClass { .. } => 0x08,
+            IrOp::ReturnVoid => 0x10,
+            IrOp::Return { kind: Scalar32, .. } => 0x11,
+            IrOp::Return { kind: Scalar64, .. } => 0x12,
+            IrOp::Return { kind: Ref, .. } => 0x13,
+            IrOp::Goto { .. } => 0x14,
+            IrOp::If {
+                obj: false,
+                zero: false,
+                ..
+            } => 0x15,
+            IrOp::If {
+                obj: false,
+                zero: true,
+                ..
+            } => 0x16,
+            IrOp::If {
+                obj: true,
+                zero: false,
+                ..
+            } => 0x17,
+            IrOp::If {
+                obj: true,
+                zero: true,
+                ..
+            } => 0x18,
+            IrOp::Switch { .. } => 0x19,
+            IrOp::Throw { .. } => 0x1a,
+            IrOp::MoveException { .. } => 0x1b,
+            IrOp::BinOp {
+                kind: Scalar32,
+                op: BinOp::Add,
+                lhs: Operand::Reg(_),
+                rhs: Operand::Reg(_),
+                ..
+            } => 0x20,
+            IrOp::BinOp {
+                kind: Scalar32,
+                op: BinOp::Sub,
+                lhs: Operand::Reg(_),
+                rhs: Operand::Reg(_),
+                ..
+            } => 0x21,
+            IrOp::BinOp {
+                kind: Scalar32,
+                op: BinOp::Mul,
+                lhs: Operand::Reg(_),
+                rhs: Operand::Reg(_),
+                ..
+            } => 0x22,
+            _ => return None,
+        })
+    }
+}
+
+/// One IR instruction with its original Dalvik pc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrInstr {
+    pub orig_pc: usize,
+    pub op: IrOp,
+}
+
+/// One try range mapped to handler entry (§5.3), in original pcs.
+/// `catch_type_idx` is `None` for catch-all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrTry {
+    pub start_pc: usize,
+    pub end_pc: usize,
+    pub handler_pc: usize,
+    pub catch_type_idx: Option<u32>,
+}
+
+/// A method lowered to canonical VMP IR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedMethod {
+    pub registers_size: u16,
+    pub ins_size: u16,
+    pub instrs: Vec<IrInstr>,
+    pub tries: Vec<IrTry>,
+    /// A non-fused uninitialized-String flow remains
+    /// (`MethodMeta.flags` bit1, §7.3).
+    pub has_string_uninit: bool,
+}
+
+const COND_MAP: [u8; 6] = [0, 1, 2, 3, 5, 4]; // eq,ne,lt,ge,gt,le
+
+fn binop_of(op: u8) -> BinOp {
+    // Within each kind group: add,sub,mul,div,rem,and,or,xor,shl,
+    // shr,ushr for int/long; add,sub,mul,div,rem for float/double.
+    let idx = match op {
+        0x90..=0x9a => op - 0x90,
+        0x9b..=0xa5 => op - 0x9b,
+        0xa6..=0xaa => op - 0xa6,
+        _ => op - 0xab,
+    };
+    match idx {
+        0 => BinOp::Add,
+        1 => BinOp::Sub,
+        2 => BinOp::Mul,
+        3 => BinOp::Div,
+        4 => BinOp::Rem,
+        5 => BinOp::And,
+        6 => BinOp::Or,
+        7 => BinOp::Xor,
+        8 => BinOp::Shl,
+        9 => BinOp::Shr,
+        _ => BinOp::Ushr,
+    }
+}
+
+fn unary_of(op: u8) -> UnaryOp {
+    use UnaryOp::*;
+    match op {
+        0x7b => NegInt,
+        0x7c => NotInt,
+        0x7d => NegLong,
+        0x7e => NotLong,
+        0x7f => NegFloat,
+        0x80 => NegDouble,
+        0x81 => IntToLong,
+        0x82 => IntToFloat,
+        0x83 => IntToDouble,
+        0x84 => LongToInt,
+        0x85 => LongToFloat,
+        0x86 => LongToDouble,
+        0x87 => FloatToInt,
+        0x88 => FloatToLong,
+        0x89 => FloatToDouble,
+        0x8a => DoubleToInt,
+        0x8b => DoubleToLong,
+        0x8c => DoubleToFloat,
+        0x8d => IntToByte,
+        0x8e => IntToChar,
+        _ => IntToShort,
+    }
+}
+
+/// Lower one method to canonical VMP IR (§5.3). Runs type inference
+/// first; the two CFG-dependent skip reasons surface as
+/// [`ExtractError::Skip`], as does any unsupported opcode.
+pub fn lower_method(
+    code: &CodeItem,
+    sig: &Signature,
+    symbols: &dyn Symbols,
+) -> Result<ExtractedMethod, ExtractError> {
+    let analysis = analyze_types(code, sig, symbols)?;
+    if analysis.string_unpairable {
+        return Err(ExtractError::Skip(SkipReason::StringInitUnpairable));
+    }
+    if analysis.ambiguous_zero {
+        return Err(ExtractError::Skip(SkipReason::AmbiguousZeroType));
+    }
+    let insns = &code.insns;
+    let mut infer = Infer {
+        code,
+        symbols,
+        flags: AnalysisFlags::default(),
+        recorder: None,
+    };
+    let mut out: Vec<IrInstr> = Vec::new();
+    let mut has_string_uninit = false;
+    for (bi, block) in analysis.cfg.blocks.iter().enumerate() {
+        let mut state = State {
+            regs: analysis.block_entry[bi].clone(),
+            result: None,
+        };
+        let block_insns: Vec<&Instruction> = analysis
+            .cfg
+            .instructions
+            .iter()
+            .filter(|i| i.pc >= block.start_pc && i.pc < block.end_pc && i.payload.is_none())
+            .collect();
+        let mut i = 0;
+        while i < block_insns.len() {
+            let insn = block_insns[i];
+            // Peephole fusion: new-instance immediately followed by
+            // invoke-direct <init> on the same register (§5.3).
+            if insn.opcode == 0x22 {
+                if let Some(next) = block_insns.get(i + 1) {
+                    if matches!(next.opcode, 0x70 | 0x76) {
+                        let dst = decode_regs(insns, insn)[0];
+                        let args = decode_regs(insns, next);
+                        if args.first() == Some(&dst) {
+                            let method_idx = opcode::index_operands(insns, next.pc)?[0].1;
+                            if let Some(msig) = symbols.method(method_idx) {
+                                if msig.name == "<init>" {
+                                    let type_idx = opcode::index_operands(insns, insn.pc)?[0].1;
+                                    out.push(IrInstr {
+                                        orig_pc: insn.pc,
+                                        op: IrOp::NewObject {
+                                            dst,
+                                            type_idx,
+                                            method_idx,
+                                            args,
+                                        },
+                                    });
+                                    infer.step(&mut state, insn)?;
+                                    infer.step(&mut state, next)?;
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let op = lower_one(code, symbols, &analysis, &state, insn)?;
+            if let IrOp::NewInstance { type_idx, .. } = &op {
+                if symbols.type_descriptor(*type_idx).as_deref() == Some("Ljava/lang/String;") {
+                    has_string_uninit = true;
+                }
+            }
+            out.push(IrInstr {
+                orig_pc: insn.pc,
+                op,
+            });
+            infer.step(&mut state, insn)?;
+            i += 1;
+        }
+    }
+    // Payloads are inlined into Switch/FillArray; unreachable
+    // payload-only regions produce no IR.
+    let mut tries = Vec::new();
+    for try_item in &code.tries {
+        let handler = code
+            .handlers
+            .iter()
+            .find(|h| h.offset == try_item.handler_off as u32)
+            .ok_or_else(|| malformed(try_item.start_addr as usize, "try handler not found"))?;
+        let start_pc = try_item.start_addr as usize;
+        let end_pc = start_pc + try_item.insn_count as usize;
+        for &(type_idx, addr) in &handler.pairs {
+            tries.push(IrTry {
+                start_pc,
+                end_pc,
+                handler_pc: addr as usize,
+                catch_type_idx: Some(type_idx),
+            });
+        }
+        if let Some(addr) = handler.catch_all_addr {
+            tries.push(IrTry {
+                start_pc,
+                end_pc,
+                handler_pc: addr as usize,
+                catch_type_idx: None,
+            });
+        }
+    }
+    Ok(ExtractedMethod {
+        registers_size: code.registers_size,
+        ins_size: code.ins_size,
+        instrs: out,
+        tries,
+        has_string_uninit,
+    })
+}
+
+fn lower_one(
+    code: &CodeItem,
+    symbols: &dyn Symbols,
+    analysis: &TypeAnalysis,
+    state: &State,
+    insn: &Instruction,
+) -> Result<IrOp, ExtractError> {
+    use RegType::*;
+    let insns = &code.insns;
+    let pc = insn.pc;
+    let op = insn.opcode;
+    match opcode::opcode_info(op) {
+        Some(info) if info.is_supported() => {}
+        _ => return Err(ExtractError::Skip(SkipReason::UnsupportedOpcode)),
+    }
+    let regs = decode_regs(insns, insn);
+    let r = |i: usize| regs.get(i).copied().unwrap_or(0);
+    let index = |code: &CodeItem| -> Result<u32, ExtractError> {
+        Ok(opcode::index_operands(&code.insns, pc)?[0].1)
+    };
+    let reg_type = |reg: u16| state.regs.get(reg as usize).copied().unwrap_or(Unknown);
+    let is_ref_like = |t: RegType| matches!(t, Ref | NullConst(_) | UninitializedString(_));
+    Ok(match op {
+        0x00 => IrOp::Nop,
+        0x01..=0x09 => IrOp::Move {
+            kind: match op {
+                0x04..=0x06 => Scalar64,
+                0x07..=0x09 => Ref,
+                _ => Scalar32,
+            },
+            dst: r(0),
+            src: r(1),
+        },
+        0x0a..=0x0c => IrOp::MoveResult {
+            kind: match op {
+                0x0b => Scalar64,
+                0x0c => Ref,
+                _ => Scalar32,
+            },
+            dst: r(0),
+        },
+        0x0d => IrOp::MoveException { dst: r(0) },
+        0x0e => IrOp::ReturnVoid,
+        0x0f..=0x11 => IrOp::Return {
+            kind: match op {
+                0x10 => Scalar64,
+                0x11 => Ref,
+                _ => Scalar32,
+            },
+            src: r(0),
+        },
+        0x12 => {
+            let imm = decode_imm(insns, insn);
+            if imm == 0 && analysis.null_ref_only.contains(&(pc as u32)) {
+                IrOp::ConstNull { dst: r(0) }
+            } else {
+                IrOp::Const32 {
+                    dst: r(0),
+                    value: imm,
+                }
+            }
+        }
+        0x13 => IrOp::Const32 {
+            dst: r(0),
+            value: decode_imm(insns, insn),
+        },
+        0x14 => IrOp::Const32 {
+            dst: r(0),
+            value: decode_u32(insns, pc) as i32,
+        },
+        0x15 => IrOp::Const32 {
+            dst: r(0),
+            value: decode_imm(insns, insn) << 16,
+        },
+        0x16 => IrOp::Const64 {
+            dst: r(0),
+            value: decode_imm(insns, insn) as i64,
+        },
+        0x17 => IrOp::Const64 {
+            dst: r(0),
+            value: decode_u32(insns, pc) as i32 as i64,
+        },
+        0x18 => {
+            let mut value = 0i64;
+            for i in 0..4 {
+                value |= (insns[pc + 1 + i] as i64) << (16 * i);
+            }
+            IrOp::Const64 { dst: r(0), value }
+        }
+        0x19 => IrOp::Const64 {
+            dst: r(0),
+            value: (decode_imm(insns, insn) as i64) << 48,
+        },
+        0x1a | 0x1b => IrOp::ConstString {
+            dst: r(0),
+            string_idx: index(code)?,
+        },
+        0x1c => IrOp::ConstClass {
+            dst: r(0),
+            type_idx: index(code)?,
+        },
+        0x1f => IrOp::CheckCast {
+            reg: r(0),
+            type_idx: index(code)?,
+        },
+        0x20 => IrOp::InstanceOf {
+            dst: r(0),
+            src: r(1),
+            type_idx: index(code)?,
+        },
+        0x21 => IrOp::ArrayLength {
+            dst: r(0),
+            src: r(1),
+        },
+        0x22 => IrOp::NewInstance {
+            dst: r(0),
+            type_idx: index(code)?,
+        },
+        0x23 => IrOp::NewArray {
+            dst: r(0),
+            size: r(1),
+            type_idx: index(code)?,
+        },
+        0x24 | 0x25 => IrOp::FilledNewArray {
+            type_idx: index(code)?,
+            args: regs.clone(),
+        },
+        0x26 => {
+            let payload_pc = pc as i64 + decode_u32(insns, pc) as i32 as i64;
+            let payload_pc = check_payload(insns, pc, payload_pc, PayloadKind::FillArrayData)?;
+            let width = insns[payload_pc + 1];
+            let size = decode_u32(insns, payload_pc + 1) as usize;
+            let byte_len = size
+                .checked_mul(width as usize)
+                .ok_or_else(|| malformed(pc, "fill-array-data size overflow"))?;
+            let mut data = Vec::with_capacity(byte_len);
+            for i in 0..byte_len {
+                let unit = insns[payload_pc + 4 + i / 2];
+                data.push(if i % 2 == 0 {
+                    (unit & 0xff) as u8
+                } else {
+                    (unit >> 8) as u8
+                });
+            }
+            IrOp::FillArray {
+                array: r(0),
+                width,
+                data,
+            }
+        }
+        0x27 => IrOp::Throw { src: r(0) },
+        0x28..=0x2a => IrOp::Goto {
+            target_pc: branch_target(insns, insn).unwrap_or(0) as usize,
+        },
+        0x2b | 0x2c => {
+            let mut cases = switch_cases(insns, insn)?;
+            cases.sort_by_key(|(key, _)| *key);
+            IrOp::Switch {
+                src: r(0),
+                cases,
+                default_pc: pc + insn.len,
+            }
+        }
+        0x2d..=0x31 => IrOp::Cmp {
+            kind: match op {
+                0x2d => CmpKind::FloatLt,
+                0x2e => CmpKind::FloatGt,
+                0x2f => CmpKind::DoubleLt,
+                0x30 => CmpKind::DoubleGt,
+                _ => CmpKind::Long,
+            },
+            dst: r(0),
+            lhs: r(1),
+            rhs: r(2),
+        },
+        0x32..=0x37 => IrOp::If {
+            obj: op <= 0x33 && (is_ref_like(reg_type(r(0))) || is_ref_like(reg_type(r(1)))),
+            zero: false,
+            cond: COND_MAP[(op - 0x32) as usize],
+            lhs: r(0),
+            rhs: Some(r(1)),
+            target_pc: branch_target(insns, insn).unwrap_or(0) as usize,
+        },
+        0x38..=0x3d => IrOp::If {
+            obj: op <= 0x39 && is_ref_like(reg_type(r(0))),
+            zero: true,
+            cond: COND_MAP[(op - 0x38) as usize],
+            lhs: r(0),
+            rhs: None,
+            target_pc: branch_target(insns, insn).unwrap_or(0) as usize,
+        },
+        0x44..=0x4a => IrOp::ArrayGet {
+            kind: array_kind(op),
+            dst: r(0),
+            array: r(1),
+            index: r(2),
+        },
+        0x4b..=0x51 => IrOp::ArrayPut {
+            kind: array_kind(op),
+            value: r(0),
+            array: r(1),
+            index: r(2),
+        },
+        0x52..=0x6d => {
+            let field_idx = index(code)?;
+            let desc = symbols
+                .field_descriptor(field_idx)
+                .ok_or_else(|| malformed(pc, "field index out of range"))?;
+            let kind = RegType::of_descriptor(&desc);
+            let is_get = matches!(op, 0x52..=0x58 | 0x60..=0x66);
+            let obj = if op <= 0x5f { Some(r(1)) } else { None };
+            if is_get {
+                IrOp::FieldGet {
+                    kind,
+                    field_idx,
+                    obj,
+                    dst: r(0),
+                }
+            } else {
+                IrOp::FieldPut {
+                    kind,
+                    field_idx,
+                    obj,
+                    value: r(0),
+                }
+            }
+        }
+        0x6e..=0x72 | 0x74..=0x78 => IrOp::Invoke {
+            kind: match op {
+                0x6e | 0x74 => InvokeKind::Virtual,
+                0x6f | 0x75 => InvokeKind::Super,
+                0x70 | 0x76 => InvokeKind::Direct,
+                0x71 | 0x77 => InvokeKind::Static,
+                _ => InvokeKind::Interface,
+            },
+            method_idx: index(code)?,
+            args: regs.clone(),
+        },
+        0x7b..=0x8f => IrOp::Unary {
+            op: unary_of(op),
+            dst: r(0),
+            src: r(1),
+        },
+        0x90..=0xaf => IrOp::BinOp {
+            kind: binop_kind(op),
+            op: binop_of(op),
+            dst: r(0),
+            lhs: Operand::Reg(r(1)),
+            rhs: Operand::Reg(r(2)),
+        },
+        0xb0..=0xcf => IrOp::BinOp {
+            kind: binop_kind(op - 0x20),
+            op: binop_of(op - 0x20),
+            dst: r(0),
+            lhs: Operand::Reg(r(0)),
+            rhs: Operand::Reg(r(1)),
+        },
+        0xd0..=0xe2 => {
+            // lit16/lit8 int ops; rsub (0xd1/0xd9) is imm - reg.
+            let imm = decode_imm(insns, insn);
+            let (binop, lhs, rhs) = match op {
+                0xd0 | 0xd8 => (BinOp::Add, Operand::Reg(r(1)), Operand::Imm(imm)),
+                0xd1 | 0xd9 => (BinOp::Sub, Operand::Imm(imm), Operand::Reg(r(1))),
+                0xd2 | 0xda => (BinOp::Mul, Operand::Reg(r(1)), Operand::Imm(imm)),
+                0xd3 | 0xdb => (BinOp::Div, Operand::Reg(r(1)), Operand::Imm(imm)),
+                0xd4 | 0xdc => (BinOp::Rem, Operand::Reg(r(1)), Operand::Imm(imm)),
+                0xd5 | 0xdd => (BinOp::And, Operand::Reg(r(1)), Operand::Imm(imm)),
+                0xd6 | 0xde => (BinOp::Or, Operand::Reg(r(1)), Operand::Imm(imm)),
+                0xd7 | 0xdf => (BinOp::Xor, Operand::Reg(r(1)), Operand::Imm(imm)),
+                0xe0 => (BinOp::Shl, Operand::Reg(r(1)), Operand::Imm(imm)),
+                0xe1 => (BinOp::Shr, Operand::Reg(r(1)), Operand::Imm(imm)),
+                _ => (BinOp::Ushr, Operand::Reg(r(1)), Operand::Imm(imm)),
+            };
+            IrOp::BinOp {
+                kind: Scalar32,
+                op: binop,
+                dst: r(0),
+                lhs,
+                rhs,
+            }
+        }
+        _ => return Err(ExtractError::Skip(SkipReason::UnsupportedOpcode)),
+    })
 }
 
 #[cfg(test)]
@@ -1464,6 +2257,15 @@ mod tests {
                 return_descriptor: "I".into(),
             },
         );
+        methods.insert(
+            4,
+            MethodSig {
+                class_descriptor: "Lx/A;".into(),
+                name: "<init>".into(),
+                params: vec![],
+                return_descriptor: "V".into(),
+            },
+        );
         let mut types = BTreeMap::new();
         types.insert(0, "Ljava/lang/String;".to_string());
         types.insert(1, "Lx/A;".to_string());
@@ -1595,5 +2397,198 @@ mod tests {
         let c = code(vec![0x1012, 0x1071, 3, 0x0000, 0x010a, 0x000e], 2);
         let a = analyze_types(&c, &static_sig(&[]), &symbols()).unwrap();
         assert!(!a.ambiguous_zero);
+    }
+    fn ops(m: &ExtractedMethod) -> Vec<IrOp> {
+        m.instrs.iter().map(|i| i.op.clone()).collect()
+    }
+
+    #[test]
+    fn lower_constants_and_arithmetic_normalized() {
+        // const/4 v0,3 ; const/high16 v1, 0x1234 ;
+        // add-int/2addr v0, v1 ; rsub-int/lit8 v2, v0, 10 ;
+        // const-wide/high16 v3, 1 ; return-void
+        let c = code(
+            vec![
+                0x3012, // const/4 v0, 3
+                0x0115, 0x1234, // const/high16 v1
+                0x10b0, // add-int/2addr v0, v1
+                0x02d9, 0x0a00, // rsub-int/lit8 v2, v0, 10
+                0x0319, 1, // const-wide/high16 v3, 1
+                0x000e,
+            ],
+            5,
+        );
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        assert_eq!(
+            ops(&m),
+            vec![
+                IrOp::Const32 { dst: 0, value: 3 },
+                IrOp::Const32 {
+                    dst: 1,
+                    value: 0x1234_0000
+                },
+                IrOp::BinOp {
+                    kind: RegType::Scalar32,
+                    op: BinOp::Add,
+                    dst: 0,
+                    lhs: Operand::Reg(0),
+                    rhs: Operand::Reg(1),
+                },
+                IrOp::BinOp {
+                    kind: RegType::Scalar32,
+                    op: BinOp::Sub,
+                    dst: 2,
+                    lhs: Operand::Imm(10),
+                    rhs: Operand::Reg(0),
+                },
+                IrOp::Const64 {
+                    dst: 3,
+                    value: 1i64 << 48
+                },
+                IrOp::ReturnVoid,
+            ]
+        );
+        assert_eq!(m.instrs[2].op.canonical_opcode(), Some(0x20));
+        assert_eq!(m.instrs[3].op.canonical_opcode(), None); // imm rhs
+    }
+
+    #[test]
+    fn lower_const_null_vs_zero_and_if_obj() {
+        // const/4 v0,0 ; if-eqz v0,+2 ; const/4 v1,1 ; return-void
+        // v0 only compared against null -> CONST_NULL + IF_OBJZ
+        let c = code(vec![0x0012, 0x0038, 3, 0x1112, 0x000e], 2);
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        assert_eq!(ops(&m)[0], IrOp::ConstNull { dst: 0 });
+        assert_eq!(
+            ops(&m)[1],
+            IrOp::If {
+                obj: true,
+                zero: true,
+                cond: 0,
+                lhs: 0,
+                rhs: None,
+                target_pc: 4,
+            }
+        );
+        assert_eq!(ops(&m)[1].canonical_opcode(), Some(0x18));
+        // scalar zero: const/4 v0,0 ; add-int/lit8 v0,v0,1 ; return
+        let c = code(vec![0x0012, 0x00d8, 0x0100, 0x000e], 1);
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        assert_eq!(ops(&m)[0], IrOp::Const32 { dst: 0, value: 0 });
+    }
+
+    #[test]
+    fn lower_new_object_fusion_and_string_alias() {
+        // new-instance v0, String ; const/4 v1,0 ;
+        // invoke-direct {v0,v1}, String.<init> -- not adjacent,
+        // no fusion, has_string_uninit set
+        let c = code(vec![0x0022, 0, 0x0112, 0x2170, 0, 0x0010, 0x000e], 2);
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        assert!(matches!(ops(&m)[0], IrOp::NewInstance { .. }));
+        assert!(m.has_string_uninit);
+        // adjacent: new-instance v0, A ; invoke-direct {v0}, <init>
+        // (method4 is A.<init>() in the fixture)
+        let c = code(vec![0x0022, 1, 0x1070, 4, 0x0000, 0x000e], 1);
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        assert_eq!(
+            ops(&m)[0],
+            IrOp::NewObject {
+                dst: 0,
+                type_idx: 1,
+                method_idx: 4,
+                args: vec![0],
+            }
+        );
+        assert!(!m.has_string_uninit);
+    }
+
+    #[test]
+    fn lower_switch_fill_array_and_tries() {
+        // packed-switch v0,+4 ; return-void ; nop ;
+        // payload size2 first_key=10 targets +3,+3 (to pc3)
+        let c = code(vec![0x002b, 4, 0, 0x000e, 0x0100, 2, 10, 0, 3, 0, 3, 0], 1);
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        assert_eq!(
+            ops(&m)[0],
+            IrOp::Switch {
+                src: 0,
+                cases: vec![(10, 3), (11, 3)],
+                default_pc: 3,
+            }
+        );
+        // fill-array-data v0, +3 ; return-void ;
+        // payload width=1 size=3 data 01 02 03
+        let c = code(
+            vec![0x0026, 4, 0, 0x000e, 0x0300, 1, 3, 0, 0x0201, 0x0003],
+            1,
+        );
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        assert_eq!(
+            ops(&m)[0],
+            IrOp::FillArray {
+                array: 0,
+                width: 1,
+                data: vec![1, 2, 3],
+            }
+        );
+        // try mapping
+        let mut c = code(vec![0x1012, 0x000e, 0x000d, 0x000e], 1);
+        c.tries = vec![TryItem {
+            start_addr: 0,
+            insn_count: 2,
+            handler_off: 0,
+        }];
+        c.handlers = vec![CatchHandler {
+            offset: 0,
+            pairs: vec![(3, 2)],
+            catch_all_addr: Some(2),
+        }];
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        assert_eq!(
+            m.tries,
+            vec![
+                IrTry {
+                    start_pc: 0,
+                    end_pc: 2,
+                    handler_pc: 2,
+                    catch_type_idx: Some(3),
+                },
+                IrTry {
+                    start_pc: 0,
+                    end_pc: 2,
+                    handler_pc: 2,
+                    catch_type_idx: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn lower_invoke_range_field_and_unsupported() {
+        // invoke-static/range {v0..v0}, id(I)I ; move-result v1 ;
+        // return-void ; param I at v1 (registers=2, ins=1) --
+        // use const instead for arg
+        let c = code(vec![0x5012, 0x0177, 3, 0, 0x010a, 0x000e], 2);
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
+        assert_eq!(
+            ops(&m)[1],
+            IrOp::Invoke {
+                kind: InvokeKind::Static,
+                method_idx: 3,
+                args: vec![0],
+            }
+        );
+        // monitor-enter is unsupported in phase 1
+        let c = code(vec![0x001d, 0x000e], 1);
+        assert_eq!(
+            lower_method(&c, &static_sig(&[]), &symbols()),
+            Err(ExtractError::Skip(SkipReason::UnsupportedOpcode))
+        );
+        // ambiguous zero surfaces as skip
+        let c = code(vec![0x0012, 0x1071, 2, 0x0000, 0x0190, 0x0000, 0x000e], 2);
+        assert_eq!(
+            lower_method(&c, &static_sig(&[]), &symbols()),
+            Err(ExtractError::Skip(SkipReason::AmbiguousZeroType))
+        );
     }
 }
