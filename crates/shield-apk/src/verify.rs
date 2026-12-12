@@ -10,6 +10,8 @@
 //! [`ApkError::UnsupportedSignatureAlgorithm`] rather than passing.
 
 use crate::align::{audit_alignment, AlignmentViolation};
+use crate::bigint::{big_cmp, big_from_bytes_be, big_modpow, big_to_bytes_be};
+use crate::der::{der_children, read_der};
 use crate::digest::{chunked_content_digest, sha256, to_hex, DigestAlgorithm};
 use crate::error::ApkError;
 use crate::signing_block::{
@@ -156,63 +158,6 @@ fn verify_signer(signer: &Signer, segments: &[&[u8]; 3]) -> Result<(), ApkError>
     Ok(())
 }
 
-// ---- Minimal DER walking (certificate SPKI extraction, RSA SPKI) ----
-
-struct DerElement<'a> {
-    tag: u8,
-    /// Full TLV bytes.
-    raw: &'a [u8],
-    /// Content bytes.
-    content: &'a [u8],
-}
-
-fn read_der(bytes: &[u8]) -> Result<(DerElement<'_>, &[u8]), ApkError> {
-    let bad = ApkError::BadSignerData {
-        reason: "malformed DER",
-    };
-    if bytes.len() < 2 {
-        return Err(bad);
-    }
-    let tag = bytes[0];
-    let first_len = bytes[1];
-    let (len, header_len) = if first_len & 0x80 == 0 {
-        (first_len as usize, 2)
-    } else {
-        let len_bytes = (first_len & 0x7f) as usize;
-        if len_bytes == 0 || len_bytes > 4 || bytes.len() < 2 + len_bytes {
-            return Err(bad);
-        }
-        let mut len = 0usize;
-        for i in 0..len_bytes {
-            len = (len << 8) | bytes[2 + i] as usize;
-        }
-        (len, 2 + len_bytes)
-    };
-    let total = header_len + len;
-    if total > bytes.len() {
-        return Err(bad);
-    }
-    Ok((
-        DerElement {
-            tag,
-            raw: &bytes[..total],
-            content: &bytes[header_len..total],
-        },
-        &bytes[total..],
-    ))
-}
-
-fn der_children(content: &[u8]) -> Result<Vec<DerElement<'_>>, ApkError> {
-    let mut children = Vec::new();
-    let mut rest = content;
-    while !rest.is_empty() {
-        let (element, next) = read_der(rest)?;
-        children.push(element);
-        rest = next;
-    }
-    Ok(children)
-}
-
 /// SubjectPublicKeyInfo raw bytes from an X.509 certificate:
 /// Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm,
 /// signatureValue }; inside tbs, SPKI follows version [0] (optional),
@@ -244,7 +189,7 @@ pub fn certificate_spki(certificate_der: &[u8]) -> Result<&[u8], ApkError> {
 }
 
 /// RSA modulus and public exponent from a SubjectPublicKeyInfo.
-fn rsa_public_key(spki_der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ApkError> {
+pub(crate) fn rsa_public_key(spki_der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ApkError> {
     let bad = ApkError::BadSignerData {
         reason: "malformed RSA SubjectPublicKeyInfo",
     };
@@ -270,148 +215,11 @@ fn rsa_public_key(spki_der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ApkError> {
     Ok((strip(integers[0].content), strip(integers[1].content)))
 }
 
-// ---- Big unsigned arithmetic for RSA verification (public exponent) ----
-
-type BigUint = Vec<u32>; // little-endian limbs, no trailing zero limbs
-
-fn big_from_bytes_be(bytes: &[u8]) -> BigUint {
-    let mut limbs = vec![0u32; bytes.len().div_ceil(4)];
-    for (i, &byte) in bytes.iter().rev().enumerate() {
-        limbs[i / 4] |= (byte as u32) << (8 * (i % 4));
-    }
-    trim(&mut limbs);
-    limbs
-}
-
-fn big_to_bytes_be(value: &BigUint, len: usize) -> Vec<u8> {
-    let mut out = vec![0u8; len];
-    for (i, byte) in out.iter_mut().rev().enumerate() {
-        let limb = value.get(i / 4).copied().unwrap_or(0);
-        *byte = (limb >> (8 * (i % 4))) as u8;
-    }
-    out
-}
-
-fn trim(value: &mut BigUint) {
-    while value.last() == Some(&0) {
-        value.pop();
-    }
-}
-
-fn big_cmp(a: &BigUint, b: &BigUint) -> std::cmp::Ordering {
-    if a.len() != b.len() {
-        return a.len().cmp(&b.len());
-    }
-    for i in (0..a.len()).rev() {
-        if a[i] != b[i] {
-            return a[i].cmp(&b[i]);
-        }
-    }
-    std::cmp::Ordering::Equal
-}
-
-fn big_sub_assign(a: &mut BigUint, b: &BigUint) {
-    let mut borrow = 0i64;
-    for (i, limb) in a.iter_mut().enumerate() {
-        let subtrahend = b.get(i).copied().unwrap_or(0) as i64 + borrow;
-        let diff = *limb as i64 - subtrahend;
-        if diff < 0 {
-            *limb = (diff + (1i64 << 32)) as u32;
-            borrow = 1;
-        } else {
-            *limb = diff as u32;
-            borrow = 0;
-        }
-    }
-    trim(a);
-}
-
-fn big_mul(a: &BigUint, b: &BigUint) -> BigUint {
-    if a.is_empty() || b.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![0u32; a.len() + b.len()];
-    for (i, &x) in a.iter().enumerate() {
-        let mut carry = 0u64;
-        for (j, &y) in b.iter().enumerate() {
-            let acc = out[i + j] as u64 + x as u64 * y as u64 + carry;
-            out[i + j] = acc as u32;
-            carry = acc >> 32;
-        }
-        let mut at = i + b.len();
-        while carry > 0 {
-            let acc = out[at] as u64 + carry;
-            out[at] = acc as u32;
-            carry = acc >> 32;
-            at += 1;
-        }
-    }
-    trim(&mut out);
-    out
-}
-
-/// `value % modulus` by binary long division. Adequate for RSA
-/// verification (small public exponent, few multiplications).
-fn big_mod(mut value: BigUint, modulus: &BigUint) -> BigUint {
-    if big_cmp(&value, modulus) == std::cmp::Ordering::Less {
-        return value;
-    }
-    let value_bits = value.len() * 32 - value.last().unwrap().leading_zeros() as usize;
-    let modulus_bits = modulus.len() * 32 - modulus.last().unwrap().leading_zeros() as usize;
-    let mut shift = value_bits - modulus_bits;
-    loop {
-        // shifted = modulus << shift
-        let limb_shift = shift / 32;
-        let bit_shift = shift % 32;
-        let mut shifted = vec![0u32; limb_shift];
-        let mut carry = 0u32;
-        for &limb in modulus {
-            shifted.push((limb << bit_shift) | carry);
-            carry = if bit_shift == 0 {
-                0
-            } else {
-                limb >> (32 - bit_shift)
-            };
-        }
-        if carry != 0 {
-            shifted.push(carry);
-        }
-        trim(&mut shifted);
-        if big_cmp(&value, &shifted) != std::cmp::Ordering::Less {
-            big_sub_assign(&mut value, &shifted);
-        }
-        if shift == 0 {
-            break;
-        }
-        shift -= 1;
-    }
-    value
-}
-
-pub(crate) fn big_modpow(base: &BigUint, exponent: &BigUint, modulus: &BigUint) -> BigUint {
-    let mut result = vec![1u32];
-    let mut base = big_mod(base.clone(), modulus);
-    let exponent_bits = if exponent.is_empty() {
-        0
-    } else {
-        exponent.len() * 32 - exponent.last().unwrap().leading_zeros() as usize
-    };
-    for bit in 0..exponent_bits {
-        if (exponent[bit / 32] >> (bit % 32)) & 1 == 1 {
-            result = big_mod(big_mul(&result, &base), modulus);
-        }
-        if bit + 1 < exponent_bits {
-            base = big_mod(big_mul(&base, &base), modulus);
-        }
-    }
-    result
-}
-
-const SHA256_DIGEST_INFO_PREFIX: &[u8] = &[
+pub(crate) const SHA256_DIGEST_INFO_PREFIX: &[u8] = &[
     0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
     0x00, 0x04, 0x20,
 ];
-const SHA512_DIGEST_INFO_PREFIX: &[u8] = &[
+pub(crate) const SHA512_DIGEST_INFO_PREFIX: &[u8] = &[
     0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
     0x00, 0x04, 0x40,
 ];
