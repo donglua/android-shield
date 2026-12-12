@@ -74,12 +74,47 @@ pub struct EncodedField {
 }
 
 /// One `encoded_method` with the differential index already resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedMethod {
     pub method_idx: u32,
     pub access_flags: u32,
     /// Offset of the `code_item`, or 0 for abstract/native methods.
     pub code_off: u32,
+    /// Parsed `code_item`; `None` when `code_off` is 0.
+    pub code: Option<CodeItem>,
+}
+
+/// One `try_item`: protected range in 16-bit code units plus the offset
+/// of its handler inside the `encoded_catch_handler_list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryItem {
+    pub start_addr: u32,
+    pub insn_count: u16,
+    pub handler_off: u16,
+}
+
+/// One `encoded_catch_handler` with its list-relative offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchHandler {
+    /// Offset from the start of the `encoded_catch_handler_list`.
+    pub offset: u32,
+    /// `(type_idx, handler_addr)` pairs in declaration order.
+    pub pairs: Vec<(u32, u32)>,
+    /// `catch_all` handler address, when present.
+    pub catch_all_addr: Option<u32>,
+}
+
+/// One parsed `code_item`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeItem {
+    pub registers_size: u16,
+    pub ins_size: u16,
+    pub outs_size: u16,
+    pub debug_info_off: u32,
+    /// Raw Dalvik instruction stream in 16-bit code units.
+    pub insns: Vec<u16>,
+    pub tries: Vec<TryItem>,
+    pub handlers: Vec<CatchHandler>,
 }
 
 /// One parsed `class_data_item`. Each member list is in strictly
