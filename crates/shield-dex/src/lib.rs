@@ -10,8 +10,8 @@
 //! precheck ([`rules`]), and Pass 2 extraction: CFG construction,
 //! lightweight type inference, and canonical VMP IR lowering
 //! ([`extractor`]), and SHLD VMP section/container emission
-//! ([`shld_emit`]). Remapping and the writer land in later work
-//! packages.
+//! ([`shld_emit`]), and extracted-method stub generation
+//! ([`stub`]). Remapping and the writer land in later work packages.
 
 #![forbid(unsafe_code)]
 
@@ -24,6 +24,7 @@ pub mod opcode;
 pub mod parser;
 pub mod rules;
 pub mod shld_emit;
+pub mod stub;
 pub mod vmp_ref;
 
 pub use model::DexFile;
