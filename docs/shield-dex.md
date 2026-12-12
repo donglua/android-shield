@@ -146,7 +146,7 @@ Dalvik 对 `const/4 vA, 0` 与 `if-eq`/`if-eqz` 不区分标量与引用，而 J
 
 - `0x00–0x08`（移动与常量）：`NOP`、`MOVE_32`/`64`/`OBJ`、`CONST_32`/`64`/`NULL`/`STR`/`CLASS`；
 - `0x10–0x1B`（返回、分支与异常）：`RETURN_VOID`/`32`/`64`/`OBJ`、`GOTO`、`IF_I32`/`I32Z`/`OBJ`/`OBJZ`、`SWITCH`、`THROW`、`MOVE_EXC`；
-- `0x20–0x43`（算术与转换）：32/64 位整数运算 `ADD..USHR`（设备端须防有符号溢出 UB 与 `INT_MIN / -1` 硬件 SIGFPE）、`FLOAT_BIN`、`UNARY_OP`、`CAST_NUM`（浮点转整须遵循 Java 饱和语义）、`CMP_WIDE`；
+- `0x20–0x43`（算术与转换）：32 位整数运算 `ADD_I32..USHR_I32`（`0x20–0x2A`）、64 位整数运算 `ADD_I64..USHR_I64`（`0x2B–0x35`，设备端须防有符号溢出 UB 与 `INT_MIN / -1` 硬件 SIGFPE）、浮点运算 `ADD_F32..REM_F32`（`0x36–0x3A`）与 `ADD_F64..REM_F64`（`0x3B–0x3F`）、`CMP_WIDE`（`0x40`，`cmp_kind` 子码）、`UNARY_OP`（`0x41`，`unary_op` 子码）、`CAST_NUM`（`0x42`，`cast_op` 子码，浮点转整须遵循 Java 饱和语义）、`BIN_I32_IMM`（`0x43`，`bin_op` 子码 + 立即数侧标志，承载 `*-int/lit*` 归一形态）；
 - `0x50–0x59`（对象与数组）：`NEW_INSTANCE`、`NEW_OBJECT`、`CHECK_CAST`、`INSTANCE_OF`、`NEW_ARRAY`、`ARRAY_LEN`、`AGET`、`APUT`、`FILL_ARRAY`、`FILLED_NEW_ARRAY`；
 - `0x60–0x6B`（字段与调用）：`IGET`/`IPUT`/`SGET`/`SPUT`、`INVOKE_VIRTUAL`/`DIRECT`/`STATIC`/`INTERFACE`/`SUPER`、`MOVE_RESULT_32`/`64`/`OBJ`；
 - `0x70–0x71`（二期预留）：`MONITOR_ENTER` / `MONITOR_EXIT`；

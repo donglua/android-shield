@@ -47,8 +47,55 @@ GE = 3
 LE = 4
 GT = 5
 
-# Canonical opcodes needed by the first cross-language interpreter slice.
-# The complete ISA is added here before either endpoint implements it.
+# Sub-opcode tables for the parameterized canonical opcodes
+# (BIN_I32_IMM, CMP_WIDE, UNARY_OP, CAST_NUM).
+[bin_op]
+ADD = 0
+SUB = 1
+MUL = 2
+DIV = 3
+REM = 4
+AND = 5
+OR = 6
+XOR = 7
+SHL = 8
+SHR = 9
+USHR = 10
+
+[cmp_kind]
+FLOAT_LT = 0
+FLOAT_GT = 1
+DOUBLE_LT = 2
+DOUBLE_GT = 3
+LONG = 4
+
+[unary_op]
+NEG_INT = 0
+NOT_INT = 1
+NEG_LONG = 2
+NOT_LONG = 3
+NEG_FLOAT = 4
+NEG_DOUBLE = 5
+
+[cast_op]
+INT_TO_LONG = 0
+INT_TO_FLOAT = 1
+INT_TO_DOUBLE = 2
+LONG_TO_INT = 3
+LONG_TO_FLOAT = 4
+LONG_TO_DOUBLE = 5
+FLOAT_TO_INT = 6
+FLOAT_TO_LONG = 7
+FLOAT_TO_DOUBLE = 8
+DOUBLE_TO_INT = 9
+DOUBLE_TO_LONG = 10
+DOUBLE_TO_FLOAT = 11
+INT_TO_BYTE = 12
+INT_TO_CHAR = 13
+INT_TO_SHORT = 14
+
+# Canonical ISA v1 opcodes (docs/shield-dex.md section 5.4 segments).
+# 0x80-0xFF is reserved for hardened-mode fused opcodes.
 [opcodes]
 NOP = 0x00
 MOVE_32 = 0x01
@@ -74,3 +121,60 @@ MOVE_EXC = 0x1B
 ADD_I32 = 0x20
 SUB_I32 = 0x21
 MUL_I32 = 0x22
+DIV_I32 = 0x23
+REM_I32 = 0x24
+AND_I32 = 0x25
+OR_I32 = 0x26
+XOR_I32 = 0x27
+SHL_I32 = 0x28
+SHR_I32 = 0x29
+USHR_I32 = 0x2A
+ADD_I64 = 0x2B
+SUB_I64 = 0x2C
+MUL_I64 = 0x2D
+DIV_I64 = 0x2E
+REM_I64 = 0x2F
+AND_I64 = 0x30
+OR_I64 = 0x31
+XOR_I64 = 0x32
+SHL_I64 = 0x33
+SHR_I64 = 0x34
+USHR_I64 = 0x35
+ADD_F32 = 0x36
+SUB_F32 = 0x37
+MUL_F32 = 0x38
+DIV_F32 = 0x39
+REM_F32 = 0x3A
+ADD_F64 = 0x3B
+SUB_F64 = 0x3C
+MUL_F64 = 0x3D
+DIV_F64 = 0x3E
+REM_F64 = 0x3F
+CMP_WIDE = 0x40
+UNARY_OP = 0x41
+CAST_NUM = 0x42
+BIN_I32_IMM = 0x43
+NEW_INSTANCE = 0x50
+NEW_OBJECT = 0x51
+CHECK_CAST = 0x52
+INSTANCE_OF = 0x53
+NEW_ARRAY = 0x54
+ARRAY_LEN = 0x55
+AGET = 0x56
+APUT = 0x57
+FILL_ARRAY = 0x58
+FILLED_NEW_ARRAY = 0x59
+IGET = 0x60
+IPUT = 0x61
+SGET = 0x62
+SPUT = 0x63
+INVOKE_VIRTUAL = 0x64
+INVOKE_DIRECT = 0x65
+INVOKE_STATIC = 0x66
+INVOKE_INTERFACE = 0x67
+INVOKE_SUPER = 0x68
+MOVE_RESULT_32 = 0x69
+MOVE_RESULT_64 = 0x6A
+MOVE_RESULT_OBJ = 0x6B
+MONITOR_ENTER = 0x70
+MONITOR_EXIT = 0x71

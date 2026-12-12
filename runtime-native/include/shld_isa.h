@@ -60,6 +60,55 @@ inline constexpr std::uint8_t LE = 4;
 inline constexpr std::uint8_t GT = 5;
 }  // namespace branch_condition
 
+namespace bin_op {
+inline constexpr std::uint8_t ADD = 0;
+inline constexpr std::uint8_t SUB = 1;
+inline constexpr std::uint8_t MUL = 2;
+inline constexpr std::uint8_t DIV = 3;
+inline constexpr std::uint8_t REM = 4;
+inline constexpr std::uint8_t AND = 5;
+inline constexpr std::uint8_t OR = 6;
+inline constexpr std::uint8_t XOR = 7;
+inline constexpr std::uint8_t SHL = 8;
+inline constexpr std::uint8_t SHR = 9;
+inline constexpr std::uint8_t USHR = 10;
+}  // namespace bin_op
+
+namespace cmp_kind {
+inline constexpr std::uint8_t FLOAT_LT = 0;
+inline constexpr std::uint8_t FLOAT_GT = 1;
+inline constexpr std::uint8_t DOUBLE_LT = 2;
+inline constexpr std::uint8_t DOUBLE_GT = 3;
+inline constexpr std::uint8_t LONG = 4;
+}  // namespace cmp_kind
+
+namespace unary_op {
+inline constexpr std::uint8_t NEG_INT = 0;
+inline constexpr std::uint8_t NOT_INT = 1;
+inline constexpr std::uint8_t NEG_LONG = 2;
+inline constexpr std::uint8_t NOT_LONG = 3;
+inline constexpr std::uint8_t NEG_FLOAT = 4;
+inline constexpr std::uint8_t NEG_DOUBLE = 5;
+}  // namespace unary_op
+
+namespace cast_op {
+inline constexpr std::uint8_t INT_TO_LONG = 0;
+inline constexpr std::uint8_t INT_TO_FLOAT = 1;
+inline constexpr std::uint8_t INT_TO_DOUBLE = 2;
+inline constexpr std::uint8_t LONG_TO_INT = 3;
+inline constexpr std::uint8_t LONG_TO_FLOAT = 4;
+inline constexpr std::uint8_t LONG_TO_DOUBLE = 5;
+inline constexpr std::uint8_t FLOAT_TO_INT = 6;
+inline constexpr std::uint8_t FLOAT_TO_LONG = 7;
+inline constexpr std::uint8_t FLOAT_TO_DOUBLE = 8;
+inline constexpr std::uint8_t DOUBLE_TO_INT = 9;
+inline constexpr std::uint8_t DOUBLE_TO_LONG = 10;
+inline constexpr std::uint8_t DOUBLE_TO_FLOAT = 11;
+inline constexpr std::uint8_t INT_TO_BYTE = 12;
+inline constexpr std::uint8_t INT_TO_CHAR = 13;
+inline constexpr std::uint8_t INT_TO_SHORT = 14;
+}  // namespace cast_op
+
 namespace opcode {
 inline constexpr std::uint8_t NOP = 0;
 inline constexpr std::uint8_t MOVE_32 = 1;
@@ -85,6 +134,63 @@ inline constexpr std::uint8_t MOVE_EXC = 27;
 inline constexpr std::uint8_t ADD_I32 = 32;
 inline constexpr std::uint8_t SUB_I32 = 33;
 inline constexpr std::uint8_t MUL_I32 = 34;
+inline constexpr std::uint8_t DIV_I32 = 35;
+inline constexpr std::uint8_t REM_I32 = 36;
+inline constexpr std::uint8_t AND_I32 = 37;
+inline constexpr std::uint8_t OR_I32 = 38;
+inline constexpr std::uint8_t XOR_I32 = 39;
+inline constexpr std::uint8_t SHL_I32 = 40;
+inline constexpr std::uint8_t SHR_I32 = 41;
+inline constexpr std::uint8_t USHR_I32 = 42;
+inline constexpr std::uint8_t ADD_I64 = 43;
+inline constexpr std::uint8_t SUB_I64 = 44;
+inline constexpr std::uint8_t MUL_I64 = 45;
+inline constexpr std::uint8_t DIV_I64 = 46;
+inline constexpr std::uint8_t REM_I64 = 47;
+inline constexpr std::uint8_t AND_I64 = 48;
+inline constexpr std::uint8_t OR_I64 = 49;
+inline constexpr std::uint8_t XOR_I64 = 50;
+inline constexpr std::uint8_t SHL_I64 = 51;
+inline constexpr std::uint8_t SHR_I64 = 52;
+inline constexpr std::uint8_t USHR_I64 = 53;
+inline constexpr std::uint8_t ADD_F32 = 54;
+inline constexpr std::uint8_t SUB_F32 = 55;
+inline constexpr std::uint8_t MUL_F32 = 56;
+inline constexpr std::uint8_t DIV_F32 = 57;
+inline constexpr std::uint8_t REM_F32 = 58;
+inline constexpr std::uint8_t ADD_F64 = 59;
+inline constexpr std::uint8_t SUB_F64 = 60;
+inline constexpr std::uint8_t MUL_F64 = 61;
+inline constexpr std::uint8_t DIV_F64 = 62;
+inline constexpr std::uint8_t REM_F64 = 63;
+inline constexpr std::uint8_t CMP_WIDE = 64;
+inline constexpr std::uint8_t UNARY_OP = 65;
+inline constexpr std::uint8_t CAST_NUM = 66;
+inline constexpr std::uint8_t BIN_I32_IMM = 67;
+inline constexpr std::uint8_t NEW_INSTANCE = 80;
+inline constexpr std::uint8_t NEW_OBJECT = 81;
+inline constexpr std::uint8_t CHECK_CAST = 82;
+inline constexpr std::uint8_t INSTANCE_OF = 83;
+inline constexpr std::uint8_t NEW_ARRAY = 84;
+inline constexpr std::uint8_t ARRAY_LEN = 85;
+inline constexpr std::uint8_t AGET = 86;
+inline constexpr std::uint8_t APUT = 87;
+inline constexpr std::uint8_t FILL_ARRAY = 88;
+inline constexpr std::uint8_t FILLED_NEW_ARRAY = 89;
+inline constexpr std::uint8_t IGET = 96;
+inline constexpr std::uint8_t IPUT = 97;
+inline constexpr std::uint8_t SGET = 98;
+inline constexpr std::uint8_t SPUT = 99;
+inline constexpr std::uint8_t INVOKE_VIRTUAL = 100;
+inline constexpr std::uint8_t INVOKE_DIRECT = 101;
+inline constexpr std::uint8_t INVOKE_STATIC = 102;
+inline constexpr std::uint8_t INVOKE_INTERFACE = 103;
+inline constexpr std::uint8_t INVOKE_SUPER = 104;
+inline constexpr std::uint8_t MOVE_RESULT_32 = 105;
+inline constexpr std::uint8_t MOVE_RESULT_64 = 106;
+inline constexpr std::uint8_t MOVE_RESULT_OBJ = 107;
+inline constexpr std::uint8_t MONITOR_ENTER = 112;
+inline constexpr std::uint8_t MONITOR_EXIT = 113;
 }  // namespace opcode
 
 }  // namespace shld

@@ -52,6 +52,55 @@ pub mod branch_condition {
     pub const GT: u8 = 5;
 }
 
+pub mod bin_op {
+    pub const ADD: u8 = 0;
+    pub const SUB: u8 = 1;
+    pub const MUL: u8 = 2;
+    pub const DIV: u8 = 3;
+    pub const REM: u8 = 4;
+    pub const AND: u8 = 5;
+    pub const OR: u8 = 6;
+    pub const XOR: u8 = 7;
+    pub const SHL: u8 = 8;
+    pub const SHR: u8 = 9;
+    pub const USHR: u8 = 10;
+}
+
+pub mod cmp_kind {
+    pub const FLOAT_LT: u8 = 0;
+    pub const FLOAT_GT: u8 = 1;
+    pub const DOUBLE_LT: u8 = 2;
+    pub const DOUBLE_GT: u8 = 3;
+    pub const LONG: u8 = 4;
+}
+
+pub mod unary_op {
+    pub const NEG_INT: u8 = 0;
+    pub const NOT_INT: u8 = 1;
+    pub const NEG_LONG: u8 = 2;
+    pub const NOT_LONG: u8 = 3;
+    pub const NEG_FLOAT: u8 = 4;
+    pub const NEG_DOUBLE: u8 = 5;
+}
+
+pub mod cast_op {
+    pub const INT_TO_LONG: u8 = 0;
+    pub const INT_TO_FLOAT: u8 = 1;
+    pub const INT_TO_DOUBLE: u8 = 2;
+    pub const LONG_TO_INT: u8 = 3;
+    pub const LONG_TO_FLOAT: u8 = 4;
+    pub const LONG_TO_DOUBLE: u8 = 5;
+    pub const FLOAT_TO_INT: u8 = 6;
+    pub const FLOAT_TO_LONG: u8 = 7;
+    pub const FLOAT_TO_DOUBLE: u8 = 8;
+    pub const DOUBLE_TO_INT: u8 = 9;
+    pub const DOUBLE_TO_LONG: u8 = 10;
+    pub const DOUBLE_TO_FLOAT: u8 = 11;
+    pub const INT_TO_BYTE: u8 = 12;
+    pub const INT_TO_CHAR: u8 = 13;
+    pub const INT_TO_SHORT: u8 = 14;
+}
+
 pub mod opcode {
     pub const NOP: u8 = 0;
     pub const MOVE_32: u8 = 1;
@@ -77,4 +126,61 @@ pub mod opcode {
     pub const ADD_I32: u8 = 32;
     pub const SUB_I32: u8 = 33;
     pub const MUL_I32: u8 = 34;
+    pub const DIV_I32: u8 = 35;
+    pub const REM_I32: u8 = 36;
+    pub const AND_I32: u8 = 37;
+    pub const OR_I32: u8 = 38;
+    pub const XOR_I32: u8 = 39;
+    pub const SHL_I32: u8 = 40;
+    pub const SHR_I32: u8 = 41;
+    pub const USHR_I32: u8 = 42;
+    pub const ADD_I64: u8 = 43;
+    pub const SUB_I64: u8 = 44;
+    pub const MUL_I64: u8 = 45;
+    pub const DIV_I64: u8 = 46;
+    pub const REM_I64: u8 = 47;
+    pub const AND_I64: u8 = 48;
+    pub const OR_I64: u8 = 49;
+    pub const XOR_I64: u8 = 50;
+    pub const SHL_I64: u8 = 51;
+    pub const SHR_I64: u8 = 52;
+    pub const USHR_I64: u8 = 53;
+    pub const ADD_F32: u8 = 54;
+    pub const SUB_F32: u8 = 55;
+    pub const MUL_F32: u8 = 56;
+    pub const DIV_F32: u8 = 57;
+    pub const REM_F32: u8 = 58;
+    pub const ADD_F64: u8 = 59;
+    pub const SUB_F64: u8 = 60;
+    pub const MUL_F64: u8 = 61;
+    pub const DIV_F64: u8 = 62;
+    pub const REM_F64: u8 = 63;
+    pub const CMP_WIDE: u8 = 64;
+    pub const UNARY_OP: u8 = 65;
+    pub const CAST_NUM: u8 = 66;
+    pub const BIN_I32_IMM: u8 = 67;
+    pub const NEW_INSTANCE: u8 = 80;
+    pub const NEW_OBJECT: u8 = 81;
+    pub const CHECK_CAST: u8 = 82;
+    pub const INSTANCE_OF: u8 = 83;
+    pub const NEW_ARRAY: u8 = 84;
+    pub const ARRAY_LEN: u8 = 85;
+    pub const AGET: u8 = 86;
+    pub const APUT: u8 = 87;
+    pub const FILL_ARRAY: u8 = 88;
+    pub const FILLED_NEW_ARRAY: u8 = 89;
+    pub const IGET: u8 = 96;
+    pub const IPUT: u8 = 97;
+    pub const SGET: u8 = 98;
+    pub const SPUT: u8 = 99;
+    pub const INVOKE_VIRTUAL: u8 = 100;
+    pub const INVOKE_DIRECT: u8 = 101;
+    pub const INVOKE_STATIC: u8 = 102;
+    pub const INVOKE_INTERFACE: u8 = 103;
+    pub const INVOKE_SUPER: u8 = 104;
+    pub const MOVE_RESULT_32: u8 = 105;
+    pub const MOVE_RESULT_64: u8 = 106;
+    pub const MOVE_RESULT_OBJ: u8 = 107;
+    pub const MONITOR_ENTER: u8 = 112;
+    pub const MONITOR_EXIT: u8 = 113;
 }

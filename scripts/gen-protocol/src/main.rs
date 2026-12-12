@@ -169,6 +169,10 @@ fn validate(doc: &SpecDoc) -> Result<(), String> {
         ("opcodes", 0xFFi64),
         ("value_kind", 0xFFi64),
         ("branch_condition", 0xFFi64),
+        ("bin_op", 0xFFi64),
+        ("cmp_kind", 0xFFi64),
+        ("unary_op", 0xFFi64),
+        ("cast_op", 0xFFi64),
     ] {
         let entries = doc.section(group)?;
         let mut seen = HashSet::new();
@@ -321,6 +325,10 @@ fn golden_entries(doc: &SpecDoc) -> Result<Vec<GoldenEntry>, String> {
     for (group, ns, upper_const) in [
         ("value_kind", "value_kind", true),
         ("branch_condition", "branch_condition", false),
+        ("bin_op", "bin_op", false),
+        ("cmp_kind", "cmp_kind", false),
+        ("unary_op", "unary_op", false),
+        ("cast_op", "cast_op", false),
         ("opcodes", "opcode", false),
     ] {
         let sec = doc.section(group)?;
@@ -451,27 +459,28 @@ fn render_rust(doc: &SpecDoc) -> Result<String, String> {
     }
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
-    writeln!(out, "pub mod branch_condition {{").unwrap();
-    for (name, _) in doc.section("branch_condition")? {
-        writeln!(
-            out,
-            "    pub const {name}: u8 = {};",
-            lookup_int(doc.section("branch_condition")?, name)?
-        )
-        .unwrap();
+    for (group, module) in [
+        ("branch_condition", "branch_condition"),
+        ("bin_op", "bin_op"),
+        ("cmp_kind", "cmp_kind"),
+        ("unary_op", "unary_op"),
+        ("cast_op", "cast_op"),
+        ("opcodes", "opcode"),
+    ] {
+        writeln!(out, "pub mod {module} {{").unwrap();
+        for (name, _) in doc.section(group)? {
+            writeln!(
+                out,
+                "    pub const {name}: u8 = {};",
+                lookup_int(doc.section(group)?, name)?
+            )
+            .unwrap();
+        }
+        writeln!(out, "}}").unwrap();
+        if module != "opcode" {
+            writeln!(out).unwrap();
+        }
     }
-    writeln!(out, "}}").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "pub mod opcode {{").unwrap();
-    for (name, _) in doc.section("opcodes")? {
-        writeln!(
-            out,
-            "    pub const {name}: u8 = {};",
-            lookup_int(doc.section("opcodes")?, name)?
-        )
-        .unwrap();
-    }
-    writeln!(out, "}}").unwrap();
     Ok(out)
 }
 
@@ -598,28 +607,26 @@ fn render_cpp(doc: &SpecDoc) -> Result<String, String> {
     }
     writeln!(out, "}}  // namespace value_kind").unwrap();
     writeln!(out).unwrap();
-    writeln!(out, "namespace branch_condition {{").unwrap();
-    for (name, _) in doc.section("branch_condition")? {
-        writeln!(
-            out,
-            "inline constexpr std::uint8_t {name} = {};",
-            lookup_int(doc.section("branch_condition")?, name)?
-        )
-        .unwrap();
+    for (group, ns) in [
+        ("branch_condition", "branch_condition"),
+        ("bin_op", "bin_op"),
+        ("cmp_kind", "cmp_kind"),
+        ("unary_op", "unary_op"),
+        ("cast_op", "cast_op"),
+        ("opcodes", "opcode"),
+    ] {
+        writeln!(out, "namespace {ns} {{").unwrap();
+        for (name, _) in doc.section(group)? {
+            writeln!(
+                out,
+                "inline constexpr std::uint8_t {name} = {};",
+                lookup_int(doc.section(group)?, name)?
+            )
+            .unwrap();
+        }
+        writeln!(out, "}}  // namespace {ns}").unwrap();
+        writeln!(out).unwrap();
     }
-    writeln!(out, "}}  // namespace branch_condition").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "namespace opcode {{").unwrap();
-    for (name, _) in doc.section("opcodes")? {
-        writeln!(
-            out,
-            "inline constexpr std::uint8_t {name} = {};",
-            lookup_int(doc.section("opcodes")?, name)?
-        )
-        .unwrap();
-    }
-    writeln!(out, "}}  // namespace opcode").unwrap();
-    writeln!(out).unwrap();
     writeln!(out, "}}  // namespace shld").unwrap();
     Ok(out)
 }
