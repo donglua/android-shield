@@ -7,11 +7,14 @@
 //! ([`DexFile::parse`]), the Dalvik opcode format table with
 //! pseudo-instruction payload skipping ([`opcode`]), and Pass 1
 //! rule matching with eligibility checks and the 64K index-capacity
-//! precheck ([`rules`]). VMP extraction, remapping, and the writer
-//! land in later work packages.
+//! precheck ([`rules`]), and Pass 2 extraction: CFG construction,
+//! lightweight type inference, and canonical VMP IR lowering
+//! ([`extractor`]). Remapping and the writer land in later work
+//! packages.
 
 #![forbid(unsafe_code)]
 
+pub mod extractor;
 pub mod header;
 pub mod leb128;
 pub mod model;
