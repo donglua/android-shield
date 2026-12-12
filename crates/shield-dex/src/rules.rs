@@ -1523,10 +1523,12 @@ com.example.Unrenamed -> com.example.Unrenamed:
             access_flags: 0x1,
             superclass_idx: crate::header::NO_INDEX,
             interfaces_off: 0,
+            interfaces: vec![],
             source_file_idx: crate::header::NO_INDEX,
             annotations_off: 0,
             class_data_off: 0,
             static_values_off: 0,
+            static_values: None,
         };
         let encoded = |method_idx, access_flags| EncodedMethod {
             method_idx,
@@ -1587,6 +1589,8 @@ com.example.Unrenamed -> com.example.Unrenamed:
             vec![class_def(0), class_def(2)],
             class_data,
             annotations,
+            vec![],
+            vec![],
             vec![],
         )
     }

@@ -1,0 +1,1199 @@
+//! Unified DEX index remapping (`docs/shield-dex.md` §3).
+//!
+//! Injecting bridge symbols can reorder every ID table. This module
+//! rebuilds the string/type/proto/field/method tables in their required
+//! sort order and rewrites all ten index-bearing structure classes:
+//! ID tables, `class_defs`, `class_data_item`, code operands and catch
+//! handlers, debug info, annotations and encoded values, call sites,
+//! and method handles. A `hiddenapi_class_data_item` section is
+//! rejected rather than reordered, matching the phase-1 policy in §2.
+//!
+//! The returned [`DexFile`] is a model for [`crate::writer`]: table
+//! sizes are current, while file offsets, the map list, and the retained
+//! original bytes are cleared because layout is recomputed on write.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+
+use crate::header::{map_type, NO_INDEX};
+use crate::model::{
+    AnnotationSet, ClassData, CodeItem, DebugInfo, DebugOpcode, DexFile, EncodedAnnotation,
+    EncodedValue, FieldId, MethodId, ProtoId, StringId, TypeId,
+};
+use crate::mutf8::{cmp_mutf8_utf16, encode_mutf8};
+use crate::opcode::{self, IndexKind};
+use crate::rules::{self, SkipReason};
+use crate::stub::BridgeSymbols;
+
+/// A proto to add, identified by descriptors. Dependent strings and
+/// types are added automatically; the shorty is derived.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProtoSpec {
+    pub return_descriptor: String,
+    pub parameter_descriptors: Vec<String>,
+}
+
+/// A field to add, identified by descriptors and name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FieldSpec {
+    pub class_descriptor: String,
+    pub type_descriptor: String,
+    pub name: String,
+}
+
+/// A method to add, identified by descriptors and name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MethodSpec {
+    pub class_descriptor: String,
+    pub name: String,
+    pub proto: ProtoSpec,
+}
+
+/// Symbols to inject before remapping. Entries already present are
+/// deduplicated; dependent strings/types/protos are implied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolAdditions {
+    pub strings: Vec<String>,
+    pub types: Vec<String>,
+    pub protos: Vec<ProtoSpec>,
+    pub fields: Vec<FieldSpec>,
+    pub methods: Vec<MethodSpec>,
+}
+
+/// Old-index to new-index maps for the five ID tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemapTable {
+    pub strings: Vec<u32>,
+    pub types: Vec<u32>,
+    pub protos: Vec<u32>,
+    pub fields: Vec<u32>,
+    pub methods: Vec<u32>,
+}
+
+/// Result of [`remap_dex`]: the remapped model plus its index maps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemapOutcome {
+    pub dex: DexFile,
+    pub table: RemapTable,
+}
+
+/// Why remapping failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemapError {
+    /// A table would exceed the 64K capacity rule, or a `21c`
+    /// `const-string` operand would reach 65536 after reordering.
+    DexIndexOverflow,
+    /// The DEX carries a section phase 1 does not reorder
+    /// (`hiddenapi_class_data_item` or a link section).
+    UnsupportedDexFeature,
+    /// An existing index operand is outside its table.
+    IndexOutOfBounds { table: &'static str, index: u32 },
+    /// An instruction stream cannot be scanned for operands.
+    BadCode { pc: usize },
+}
+
+impl fmt::Display for RemapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DexIndexOverflow => write!(f, "DEX index capacity exceeded after remapping"),
+            Self::UnsupportedDexFeature => {
+                write!(f, "DEX feature is not supported by remapping")
+            }
+            Self::IndexOutOfBounds { table, index } => {
+                write!(f, "DEX index {index} out of bounds for {table}")
+            }
+            Self::BadCode { pc } => write!(f, "unscannable instruction stream at pc {pc}"),
+        }
+    }
+}
+
+impl std::error::Error for RemapError {}
+
+impl From<SkipReason> for RemapError {
+    fn from(reason: SkipReason) -> Self {
+        match reason {
+            SkipReason::DexIndexOverflow => Self::DexIndexOverflow,
+            SkipReason::UnsupportedDexFeature => Self::UnsupportedDexFeature,
+            _ => Self::BadCode { pc: 0 },
+        }
+    }
+}
+
+fn shorty(return_descriptor: &str, parameters: &[String]) -> String {
+    let first = |descriptor: &str| match descriptor.chars().next() {
+        Some('L') | Some('[') => 'L',
+        Some(c) => c,
+        None => 'V',
+    };
+    let mut out = String::with_capacity(parameters.len() + 1);
+    out.push(first(return_descriptor));
+    out.extend(parameters.iter().map(|p| first(p)));
+    out
+}
+
+/// Symbol additions for the §6.1 bridge contract: the ten `exec*`
+/// entry points on `bridge_descriptor`, `Object[]`, and the eight
+/// boxing `valueOf` methods.
+pub fn bridge_symbol_additions(bridge_descriptor: &str) -> SymbolAdditions {
+    let exec = [
+        ("execVoid", "V"),
+        ("execBoolean", "Z"),
+        ("execByte", "B"),
+        ("execChar", "C"),
+        ("execShort", "S"),
+        ("execInt", "I"),
+        ("execLong", "J"),
+        ("execFloat", "F"),
+        ("execDouble", "D"),
+        ("execObject", "Ljava/lang/Object;"),
+    ];
+    let boxing = [
+        ("Ljava/lang/Boolean;", "Z"),
+        ("Ljava/lang/Byte;", "B"),
+        ("Ljava/lang/Character;", "C"),
+        ("Ljava/lang/Short;", "S"),
+        ("Ljava/lang/Integer;", "I"),
+        ("Ljava/lang/Long;", "J"),
+        ("Ljava/lang/Float;", "F"),
+        ("Ljava/lang/Double;", "D"),
+    ];
+    let exec_params = vec![
+        "I".to_string(),
+        "Ljava/lang/Object;".to_string(),
+        "[Ljava/lang/Object;".to_string(),
+    ];
+    let mut additions = SymbolAdditions {
+        types: vec!["[Ljava/lang/Object;".to_string()],
+        ..Default::default()
+    };
+    for (name, ret) in exec {
+        additions.methods.push(MethodSpec {
+            class_descriptor: bridge_descriptor.to_string(),
+            name: name.to_string(),
+            proto: ProtoSpec {
+                return_descriptor: ret.to_string(),
+                parameter_descriptors: exec_params.clone(),
+            },
+        });
+    }
+    for (class, prim) in boxing {
+        additions.methods.push(MethodSpec {
+            class_descriptor: class.to_string(),
+            name: "valueOf".to_string(),
+            proto: ProtoSpec {
+                return_descriptor: class.to_string(),
+                parameter_descriptors: vec![prim.to_string()],
+            },
+        });
+    }
+    additions
+}
+
+/// Resolve the stub bridge indices in a remapped DEX. Returns `None`
+/// when any contract symbol is absent.
+pub fn bridge_symbols(dex: &DexFile, bridge_descriptor: &str) -> Option<BridgeSymbols> {
+    let type_index = |descriptor: &str| {
+        dex.types
+            .iter()
+            .position(|t| dex.string(t.descriptor_idx) == Some(descriptor))
+            .map(|i| i as u32)
+    };
+    let method_index = |class: &str, name: &str, ret: &str, params: &[&str]| {
+        dex.methods
+            .iter()
+            .position(|method| {
+                if dex.type_descriptor(method.class_idx as u32) != Some(class)
+                    || dex.string(method.name_idx) != Some(name)
+                {
+                    return false;
+                }
+                let Some(proto) = dex.protos.get(method.proto_idx as usize) else {
+                    return false;
+                };
+                dex.type_descriptor(proto.return_type_idx) == Some(ret)
+                    && proto.parameters.len() == params.len()
+                    && proto
+                        .parameters
+                        .iter()
+                        .zip(params)
+                        .all(|(&idx, want)| dex.type_descriptor(idx as u32) == Some(*want))
+            })
+            .map(|i| i as u32)
+    };
+    let exec_params = ["I", "Ljava/lang/Object;", "[Ljava/lang/Object;"];
+    let exec = [
+        ("execVoid", "V"),
+        ("execBoolean", "Z"),
+        ("execByte", "B"),
+        ("execChar", "C"),
+        ("execShort", "S"),
+        ("execInt", "I"),
+        ("execLong", "J"),
+        ("execFloat", "F"),
+        ("execDouble", "D"),
+        ("execObject", "Ljava/lang/Object;"),
+    ];
+    let boxing = [
+        ("Ljava/lang/Boolean;", "Z"),
+        ("Ljava/lang/Byte;", "B"),
+        ("Ljava/lang/Character;", "C"),
+        ("Ljava/lang/Short;", "S"),
+        ("Ljava/lang/Integer;", "I"),
+        ("Ljava/lang/Long;", "J"),
+        ("Ljava/lang/Float;", "F"),
+        ("Ljava/lang/Double;", "D"),
+    ];
+    let mut exec_methods = [0u32; 10];
+    for (slot, (name, ret)) in exec_methods.iter_mut().zip(exec) {
+        *slot = method_index(bridge_descriptor, name, ret, &exec_params)?;
+    }
+    let mut boxing_methods = [0u32; 8];
+    for (slot, (class, prim)) in boxing_methods.iter_mut().zip(boxing) {
+        *slot = method_index(class, "valueOf", class, &[prim])?;
+    }
+    Some(BridgeSymbols {
+        object_array_type: type_index("[Ljava/lang/Object;")?,
+        exec_methods,
+        boxing_methods,
+    })
+}
+
+struct Tables {
+    strings: Vec<StringId>,
+    types: Vec<TypeId>,
+    protos: Vec<ProtoId>,
+    fields: Vec<FieldId>,
+    methods: Vec<MethodId>,
+    table: RemapTable,
+}
+
+fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, RemapError> {
+    // Collect descriptor-level identities for every table.
+    let mut string_values: BTreeSet<String> = dex.strings.iter().map(|s| s.value.clone()).collect();
+    string_values.extend(additions.strings.iter().cloned());
+
+    let mut type_descriptors: BTreeSet<String> = dex
+        .types
+        .iter()
+        .filter_map(|t| dex.string(t.descriptor_idx).map(str::to_string))
+        .collect();
+    type_descriptors.extend(additions.types.iter().cloned());
+
+    let mut proto_specs: BTreeSet<ProtoSpec> = dex
+        .protos
+        .iter()
+        .filter_map(|proto| {
+            Some(ProtoSpec {
+                return_descriptor: dex.type_descriptor(proto.return_type_idx)?.to_string(),
+                parameter_descriptors: proto
+                    .parameters
+                    .iter()
+                    .map(|&idx| dex.type_descriptor(idx as u32).map(str::to_string))
+                    .collect::<Option<Vec<_>>>()?,
+            })
+        })
+        .collect();
+    proto_specs.extend(additions.protos.iter().cloned());
+
+    let mut field_specs: BTreeSet<FieldSpec> = dex
+        .fields
+        .iter()
+        .filter_map(|field| {
+            Some(FieldSpec {
+                class_descriptor: dex.type_descriptor(field.class_idx as u32)?.to_string(),
+                type_descriptor: dex.type_descriptor(field.type_idx as u32)?.to_string(),
+                name: dex.string(field.name_idx)?.to_string(),
+            })
+        })
+        .collect();
+    field_specs.extend(additions.fields.iter().cloned());
+
+    let mut method_specs: BTreeSet<MethodSpec> = dex
+        .methods
+        .iter()
+        .filter_map(|method| {
+            let proto = dex.protos.get(method.proto_idx as usize)?;
+            Some(MethodSpec {
+                class_descriptor: dex.type_descriptor(method.class_idx as u32)?.to_string(),
+                name: dex.string(method.name_idx)?.to_string(),
+                proto: ProtoSpec {
+                    return_descriptor: dex.type_descriptor(proto.return_type_idx)?.to_string(),
+                    parameter_descriptors: proto
+                        .parameters
+                        .iter()
+                        .map(|&idx| dex.type_descriptor(idx as u32).map(str::to_string))
+                        .collect::<Option<Vec<_>>>()?,
+                },
+            })
+        })
+        .collect();
+    method_specs.extend(additions.methods.iter().cloned());
+
+    // Dependencies imply strings/types/protos.
+    for spec in &method_specs {
+        proto_specs.insert(spec.proto.clone());
+        type_descriptors.insert(spec.class_descriptor.clone());
+        string_values.insert(spec.name.clone());
+    }
+    for spec in &field_specs {
+        type_descriptors.insert(spec.class_descriptor.clone());
+        type_descriptors.insert(spec.type_descriptor.clone());
+        string_values.insert(spec.name.clone());
+    }
+    for spec in &proto_specs {
+        type_descriptors.insert(spec.return_descriptor.clone());
+        type_descriptors.extend(spec.parameter_descriptors.iter().cloned());
+        string_values.insert(shorty(&spec.return_descriptor, &spec.parameter_descriptors));
+    }
+    string_values.extend(type_descriptors.iter().cloned());
+
+    if type_descriptors.len() > rules::MAX_INDEX_TABLE
+        || proto_specs.len() > rules::MAX_INDEX_TABLE
+        || field_specs.len() > rules::MAX_INDEX_TABLE
+        || method_specs.len() > rules::MAX_INDEX_TABLE
+    {
+        return Err(RemapError::DexIndexOverflow);
+    }
+
+    // Strings sort by UTF-16 code-unit order of their MUTF-8 form.
+    let existing: HashMap<&str, &StringId> =
+        dex.strings.iter().map(|s| (s.value.as_str(), s)).collect();
+    let mut sorted_strings: Vec<String> = string_values.into_iter().collect();
+    let mut encoded: HashMap<String, Vec<u8>> = HashMap::new();
+    for value in &sorted_strings {
+        encoded.insert(
+            value.clone(),
+            existing
+                .get(value.as_str())
+                .map(|s| s.mutf8.clone())
+                .unwrap_or_else(|| encode_mutf8(value)),
+        );
+    }
+    sorted_strings.sort_by(|a, b| {
+        cmp_mutf8_utf16(&encoded[a], &encoded[b]).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let string_index: HashMap<&str, u32> = sorted_strings
+        .iter()
+        .enumerate()
+        .map(|(i, value)| (value.as_str(), i as u32))
+        .collect();
+    let strings: Vec<StringId> = sorted_strings
+        .iter()
+        .map(|value| StringId {
+            data_offset: 0,
+            utf16_size: value.encode_utf16().count() as u32,
+            mutf8: encoded[value].clone(),
+            value: value.clone(),
+        })
+        .collect();
+    let string_remap: Vec<u32> = dex
+        .strings
+        .iter()
+        .map(|s| string_index[s.value.as_str()])
+        .collect();
+
+    // Types sort by descriptor string index.
+    let mut sorted_types: Vec<String> = type_descriptors.into_iter().collect();
+    sorted_types.sort_by_key(|descriptor| string_index[descriptor.as_str()]);
+    let type_index: HashMap<&str, u32> = sorted_types
+        .iter()
+        .enumerate()
+        .map(|(i, descriptor)| (descriptor.as_str(), i as u32))
+        .collect();
+    let types: Vec<TypeId> = sorted_types
+        .iter()
+        .map(|descriptor| TypeId {
+            descriptor_idx: string_index[descriptor.as_str()],
+        })
+        .collect();
+    let type_remap: Vec<u32> = dex
+        .types
+        .iter()
+        .map(|t| {
+            let descriptor = dex.string(t.descriptor_idx).unwrap_or_default();
+            type_index[descriptor]
+        })
+        .collect();
+
+    // Protos sort by (return type, parameter type list).
+    let proto_key = |spec: &ProtoSpec| {
+        (
+            type_index[spec.return_descriptor.as_str()],
+            spec.parameter_descriptors
+                .iter()
+                .map(|d| type_index[d.as_str()] as u16)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut sorted_protos: Vec<ProtoSpec> = proto_specs.into_iter().collect();
+    sorted_protos.sort_by_key(&proto_key);
+    let proto_index: HashMap<&ProtoSpec, u32> = sorted_protos
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| (spec, i as u32))
+        .collect();
+    let protos: Vec<ProtoId> = sorted_protos
+        .iter()
+        .map(|spec| ProtoId {
+            shorty_idx: string_index
+                [shorty(&spec.return_descriptor, &spec.parameter_descriptors).as_str()],
+            return_type_idx: type_index[spec.return_descriptor.as_str()],
+            parameters_off: 0,
+            parameters: spec
+                .parameter_descriptors
+                .iter()
+                .map(|d| type_index[d.as_str()] as u16)
+                .collect(),
+        })
+        .collect();
+    let proto_remap: Vec<u32> = dex
+        .protos
+        .iter()
+        .map(|proto| {
+            let spec = ProtoSpec {
+                return_descriptor: dex
+                    .type_descriptor(proto.return_type_idx)
+                    .unwrap_or_default()
+                    .to_string(),
+                parameter_descriptors: proto
+                    .parameters
+                    .iter()
+                    .map(|&idx| {
+                        dex.type_descriptor(idx as u32)
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .collect(),
+            };
+            proto_index[&spec]
+        })
+        .collect();
+
+    // Fields sort by (class, name, type); methods by (class, name, proto).
+    let mut sorted_fields: Vec<FieldSpec> = field_specs.into_iter().collect();
+    sorted_fields.sort_by_key(|spec| {
+        (
+            type_index[spec.class_descriptor.as_str()],
+            string_index[spec.name.as_str()],
+            type_index[spec.type_descriptor.as_str()],
+        )
+    });
+    let field_index: HashMap<&FieldSpec, u32> = sorted_fields
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| (spec, i as u32))
+        .collect();
+    let fields: Vec<FieldId> = sorted_fields
+        .iter()
+        .map(|spec| FieldId {
+            class_idx: type_index[spec.class_descriptor.as_str()] as u16,
+            type_idx: type_index[spec.type_descriptor.as_str()] as u16,
+            name_idx: string_index[spec.name.as_str()],
+        })
+        .collect();
+    let field_remap: Vec<u32> = dex
+        .fields
+        .iter()
+        .map(|field| {
+            let spec = FieldSpec {
+                class_descriptor: dex
+                    .type_descriptor(field.class_idx as u32)
+                    .unwrap_or_default()
+                    .to_string(),
+                type_descriptor: dex
+                    .type_descriptor(field.type_idx as u32)
+                    .unwrap_or_default()
+                    .to_string(),
+                name: dex.string(field.name_idx).unwrap_or_default().to_string(),
+            };
+            field_index[&spec]
+        })
+        .collect();
+
+    let mut sorted_methods: Vec<MethodSpec> = method_specs.into_iter().collect();
+    sorted_methods.sort_by_key(|spec| {
+        (
+            type_index[spec.class_descriptor.as_str()],
+            string_index[spec.name.as_str()],
+            proto_index[&spec.proto],
+        )
+    });
+    let method_index: HashMap<&MethodSpec, u32> = sorted_methods
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| (spec, i as u32))
+        .collect();
+    let methods: Vec<MethodId> = sorted_methods
+        .iter()
+        .map(|spec| MethodId {
+            class_idx: type_index[spec.class_descriptor.as_str()] as u16,
+            proto_idx: proto_index[&spec.proto] as u16,
+            name_idx: string_index[spec.name.as_str()],
+        })
+        .collect();
+    let method_remap: Vec<u32> = dex
+        .methods
+        .iter()
+        .map(|method| {
+            let proto = &dex.protos[method.proto_idx as usize];
+            let spec = MethodSpec {
+                class_descriptor: dex
+                    .type_descriptor(method.class_idx as u32)
+                    .unwrap_or_default()
+                    .to_string(),
+                name: dex.string(method.name_idx).unwrap_or_default().to_string(),
+                proto: ProtoSpec {
+                    return_descriptor: dex
+                        .type_descriptor(proto.return_type_idx)
+                        .unwrap_or_default()
+                        .to_string(),
+                    parameter_descriptors: proto
+                        .parameters
+                        .iter()
+                        .map(|&idx| {
+                            dex.type_descriptor(idx as u32)
+                                .unwrap_or_default()
+                                .to_string()
+                        })
+                        .collect(),
+                },
+            };
+            method_index[&spec]
+        })
+        .collect();
+
+    Ok(Tables {
+        strings,
+        types,
+        protos,
+        fields,
+        methods,
+        table: RemapTable {
+            strings: string_remap,
+            types: type_remap,
+            protos: proto_remap,
+            fields: field_remap,
+            methods: method_remap,
+        },
+    })
+}
+
+fn map_index(map: &[u32], table: &'static str, index: u32) -> Result<u32, RemapError> {
+    map.get(index as usize)
+        .copied()
+        .ok_or(RemapError::IndexOutOfBounds { table, index })
+}
+
+fn remap_encoded_value(
+    value: &mut EncodedValue,
+    table: &RemapTable,
+    call_sites: usize,
+    method_handles: usize,
+) -> Result<(), RemapError> {
+    match value {
+        EncodedValue::MethodType(idx) => *idx = map_index(&table.protos, "proto_ids", *idx)?,
+        EncodedValue::String(idx) => *idx = map_index(&table.strings, "string_ids", *idx)?,
+        EncodedValue::Type(idx) => *idx = map_index(&table.types, "type_ids", *idx)?,
+        EncodedValue::Field(idx) | EncodedValue::Enum(idx) => {
+            *idx = map_index(&table.fields, "field_ids", *idx)?
+        }
+        EncodedValue::Method(idx) => *idx = map_index(&table.methods, "method_ids", *idx)?,
+        EncodedValue::MethodHandle(idx) => {
+            if *idx as usize >= method_handles {
+                return Err(RemapError::IndexOutOfBounds {
+                    table: "method_handles",
+                    index: *idx,
+                });
+            }
+        }
+        EncodedValue::Array(values) => {
+            for value in values {
+                remap_encoded_value(value, table, call_sites, method_handles)?;
+            }
+        }
+        EncodedValue::Annotation(annotation) => {
+            remap_annotation(annotation, table, call_sites, method_handles)?
+        }
+        _ => {}
+    }
+    let _ = call_sites;
+    Ok(())
+}
+
+fn remap_annotation(
+    annotation: &mut EncodedAnnotation,
+    table: &RemapTable,
+    call_sites: usize,
+    method_handles: usize,
+) -> Result<(), RemapError> {
+    annotation.type_idx = map_index(&table.types, "type_ids", annotation.type_idx)?;
+    for (name_idx, value) in &mut annotation.elements {
+        *name_idx = map_index(&table.strings, "string_ids", *name_idx)?;
+        remap_encoded_value(value, table, call_sites, method_handles)?;
+    }
+    annotation.elements.sort_by_key(|(name_idx, _)| *name_idx);
+    Ok(())
+}
+
+fn remap_annotation_set(
+    set: &mut AnnotationSet,
+    table: &RemapTable,
+    call_sites: usize,
+    method_handles: usize,
+) -> Result<(), RemapError> {
+    for entry in &mut set.entries {
+        remap_annotation(&mut entry.annotation, table, call_sites, method_handles)?;
+    }
+    set.entries.sort_by_key(|entry| entry.annotation.type_idx);
+    Ok(())
+}
+
+fn remap_debug(debug: &mut DebugInfo, table: &RemapTable) -> Result<(), RemapError> {
+    for idx in debug.parameter_names.iter_mut().flatten() {
+        *idx = map_index(&table.strings, "string_ids", *idx)?;
+    }
+    for opcode in &mut debug.opcodes {
+        match opcode {
+            DebugOpcode::StartLocal {
+                name_idx, type_idx, ..
+            } => {
+                if let Some(idx) = name_idx {
+                    *idx = map_index(&table.strings, "string_ids", *idx)?;
+                }
+                if let Some(idx) = type_idx {
+                    *idx = map_index(&table.types, "type_ids", *idx)?;
+                }
+            }
+            DebugOpcode::StartLocalExtended {
+                name_idx,
+                type_idx,
+                sig_idx,
+                ..
+            } => {
+                if let Some(idx) = name_idx {
+                    *idx = map_index(&table.strings, "string_ids", *idx)?;
+                }
+                if let Some(idx) = type_idx {
+                    *idx = map_index(&table.types, "type_ids", *idx)?;
+                }
+                if let Some(idx) = sig_idx {
+                    *idx = map_index(&table.strings, "string_ids", *idx)?;
+                }
+            }
+            DebugOpcode::SetFile(Some(idx)) => {
+                *idx = map_index(&table.strings, "string_ids", *idx)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn remap_code(
+    code: &mut CodeItem,
+    table: &RemapTable,
+    call_sites: usize,
+    method_handles: usize,
+) -> Result<(), RemapError> {
+    let scanned = opcode::scan(&code.insns).map_err(|err| match err {
+        opcode::OpcodeError::UnknownOpcode { pc, .. }
+        | opcode::OpcodeError::Truncated { pc }
+        | opcode::OpcodeError::BadPayloadIdent { pc, .. } => RemapError::BadCode { pc },
+    })?;
+    for insn in scanned {
+        if insn.payload.is_some() {
+            continue;
+        }
+        let operands = opcode::index_operands(&code.insns, insn.pc)
+            .map_err(|_| RemapError::BadCode { pc: insn.pc })?;
+        for (position, (kind, old)) in operands.into_iter().enumerate() {
+            let new = match kind {
+                IndexKind::String => map_index(&table.strings, "string_ids", old)?,
+                IndexKind::Type => map_index(&table.types, "type_ids", old)?,
+                IndexKind::Field => map_index(&table.fields, "field_ids", old)?,
+                IndexKind::Method => map_index(&table.methods, "method_ids", old)?,
+                IndexKind::Proto => map_index(&table.protos, "proto_ids", old)?,
+                IndexKind::CallSite => {
+                    if old as usize >= call_sites {
+                        return Err(RemapError::IndexOutOfBounds {
+                            table: "call_site_ids",
+                            index: old,
+                        });
+                    }
+                    old
+                }
+                IndexKind::MethodHandle => {
+                    if old as usize >= method_handles {
+                        return Err(RemapError::IndexOutOfBounds {
+                            table: "method_handles",
+                            index: old,
+                        });
+                    }
+                    old
+                }
+            };
+            let info = opcode::opcode_info(insn.opcode).expect("scanned opcode");
+            if position == 0 && info.format == opcode::Format::F31c {
+                code.insns[insn.pc + 1] = (new & 0xffff) as u16;
+                code.insns[insn.pc + 2] = (new >> 16) as u16;
+            } else if position == 0 {
+                code.insns[insn.pc + 1] =
+                    u16::try_from(new).map_err(|_| RemapError::DexIndexOverflow)?;
+            } else {
+                code.insns[insn.pc + 3] =
+                    u16::try_from(new).map_err(|_| RemapError::DexIndexOverflow)?;
+            }
+        }
+    }
+    for handler in &mut code.handlers {
+        for (type_idx, _) in &mut handler.pairs {
+            *type_idx = map_index(&table.types, "type_ids", *type_idx)?;
+        }
+    }
+    if let Some(debug) = &mut code.debug_info {
+        remap_debug(debug, table)?;
+    }
+    Ok(())
+}
+
+fn remap_class_data(
+    data: &mut ClassData,
+    table: &RemapTable,
+    call_sites: usize,
+    method_handles: usize,
+) -> Result<(), RemapError> {
+    for field in data
+        .static_fields
+        .iter_mut()
+        .chain(data.instance_fields.iter_mut())
+    {
+        field.field_idx = map_index(&table.fields, "field_ids", field.field_idx)?;
+    }
+    data.static_fields.sort_by_key(|f| f.field_idx);
+    data.instance_fields.sort_by_key(|f| f.field_idx);
+    for method in data
+        .direct_methods
+        .iter_mut()
+        .chain(data.virtual_methods.iter_mut())
+    {
+        method.method_idx = map_index(&table.methods, "method_ids", method.method_idx)?;
+        if let Some(code) = &mut method.code {
+            remap_code(code, table, call_sites, method_handles)?;
+        }
+    }
+    data.direct_methods.sort_by_key(|m| m.method_idx);
+    data.virtual_methods.sort_by_key(|m| m.method_idx);
+    Ok(())
+}
+
+/// Inject `additions`, rebuild the ID tables in required sort order,
+/// and rewrite every index-bearing structure (§3).
+///
+/// Capacity is checked against the 64K rule and the `21c`
+/// `const-string` constraint before any structure is rewritten; on
+/// failure the input model is untouched (it is borrowed immutably).
+pub fn remap_dex(dex: &DexFile, additions: &SymbolAdditions) -> Result<RemapOutcome, RemapError> {
+    if dex.header.link_size != 0
+        || dex
+            .map_list
+            .iter()
+            .any(|item| item.type_code == map_type::HIDDENAPI_CLASS_DATA_ITEM)
+    {
+        return Err(RemapError::UnsupportedDexFeature);
+    }
+    let tables = build_tables(dex, additions)?;
+    rules::check_const_string_remap(dex, &tables.table.strings)?;
+    let table = tables.table;
+    let call_sites_len = dex.call_sites.len();
+    let method_handles_len = dex.method_handles.len();
+
+    let mut out = dex.clone();
+    out.strings = tables.strings;
+    out.types = tables.types;
+    out.protos = tables.protos;
+    out.fields = tables.fields;
+    out.methods = tables.methods;
+
+    for def in &mut out.class_defs {
+        def.class_idx = map_index(&table.types, "type_ids", def.class_idx)?;
+        if def.superclass_idx != NO_INDEX {
+            def.superclass_idx = map_index(&table.types, "type_ids", def.superclass_idx)?;
+        }
+        for interface in &mut def.interfaces {
+            *interface = map_index(&table.types, "type_ids", u32::from(*interface))? as u16;
+        }
+        if def.source_file_idx != NO_INDEX {
+            def.source_file_idx = map_index(&table.strings, "string_ids", def.source_file_idx)?;
+        }
+        if let Some(values) = &mut def.static_values {
+            for value in values {
+                remap_encoded_value(value, &table, call_sites_len, method_handles_len)?;
+            }
+        }
+    }
+    for data in out.class_data.iter_mut().flatten() {
+        remap_class_data(data, &table, call_sites_len, method_handles_len)?;
+    }
+    for directory in out.annotations.iter_mut().flatten() {
+        if let Some(set) = &mut directory.class_annotations {
+            remap_annotation_set(set, &table, call_sites_len, method_handles_len)?;
+        }
+        for (field_idx, set) in &mut directory.field_annotations {
+            *field_idx = map_index(&table.fields, "field_ids", *field_idx)?;
+            remap_annotation_set(set, &table, call_sites_len, method_handles_len)?;
+        }
+        directory.field_annotations.sort_by_key(|(idx, _)| *idx);
+        for (method_idx, set) in &mut directory.method_annotations {
+            *method_idx = map_index(&table.methods, "method_ids", *method_idx)?;
+            remap_annotation_set(set, &table, call_sites_len, method_handles_len)?;
+        }
+        directory.method_annotations.sort_by_key(|(idx, _)| *idx);
+        for (method_idx, sets) in &mut directory.parameter_annotations {
+            *method_idx = map_index(&table.methods, "method_ids", *method_idx)?;
+            for set in sets.iter_mut().flatten() {
+                remap_annotation_set(set, &table, call_sites_len, method_handles_len)?;
+            }
+        }
+        directory.parameter_annotations.sort_by_key(|(idx, _)| *idx);
+    }
+    for call_site in &mut out.call_sites {
+        for value in call_site {
+            remap_encoded_value(value, &table, call_sites_len, method_handles_len)?;
+        }
+    }
+    for handle in &mut out.method_handles {
+        let mapped = match handle.handle_type {
+            0..=3 => map_index(
+                &table.fields,
+                "field_ids",
+                u32::from(handle.field_or_method_idx),
+            )?,
+            4..=8 => map_index(
+                &table.methods,
+                "method_ids",
+                u32::from(handle.field_or_method_idx),
+            )?,
+            _ => return Err(RemapError::UnsupportedDexFeature),
+        };
+        handle.field_or_method_idx = mapped as u16;
+    }
+
+    // Layout is recomputed by the writer; clear stale file state.
+    out.header.string_ids_size = out.strings.len() as u32;
+    out.header.type_ids_size = out.types.len() as u32;
+    out.header.proto_ids_size = out.protos.len() as u32;
+    out.header.field_ids_size = out.fields.len() as u32;
+    out.header.method_ids_size = out.methods.len() as u32;
+    out.header.class_defs_size = out.class_defs.len() as u32;
+    out.header.file_size = 0;
+    out.header.map_off = 0;
+    out.header.data_size = 0;
+    out.header.data_off = 0;
+    out.map_list.clear();
+    let out = DexFile::new(
+        out.header,
+        Vec::new(),
+        out.strings,
+        out.types,
+        out.protos,
+        out.fields,
+        out.methods,
+        out.class_defs,
+        out.class_data,
+        out.annotations,
+        out.call_sites,
+        out.method_handles,
+        Vec::new(),
+    );
+    Ok(RemapOutcome { dex: out, table })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::{DexHeader, ENDIAN_TAG, HEADER_SIZE};
+    use crate::model::{
+        AnnotationItem, AnnotationsDirectory, CatchHandler, ClassDef, EncodedField, EncodedMethod,
+        MethodHandle, TryItem,
+    };
+
+    fn header() -> DexHeader {
+        DexHeader {
+            version: 35,
+            checksum: 0,
+            signature: [0; 20],
+            file_size: 0,
+            header_size: HEADER_SIZE as u32,
+            endian_tag: ENDIAN_TAG,
+            link_size: 0,
+            link_off: 0,
+            map_off: 0,
+            string_ids_size: 0,
+            string_ids_off: 0,
+            type_ids_size: 0,
+            type_ids_off: 0,
+            proto_ids_size: 0,
+            proto_ids_off: 0,
+            field_ids_size: 0,
+            field_ids_off: 0,
+            method_ids_size: 0,
+            method_ids_off: 0,
+            class_defs_size: 0,
+            class_defs_off: 0,
+            data_size: 0,
+            data_off: 0,
+        }
+    }
+
+    fn string_id(value: &str) -> StringId {
+        StringId {
+            data_offset: 0,
+            utf16_size: value.encode_utf16().count() as u32,
+            mutf8: encode_mutf8(value),
+            value: value.to_string(),
+        }
+    }
+
+    /// One class with a field, a method whose code references a string,
+    /// type, field, and method, plus annotation/static/call-site/handle
+    /// index carriers.
+    fn fixture() -> DexFile {
+        // Sorted strings.
+        let strings: Vec<StringId> = [
+            "I",
+            "Lcom/example/A;",
+            "Lcom/example/Anno;",
+            "V",
+            "hello",
+            "run",
+            "value",
+        ]
+        .iter()
+        .map(|s| string_id(s))
+        .collect();
+        let types = vec![
+            TypeId { descriptor_idx: 0 }, // I
+            TypeId { descriptor_idx: 1 }, // A
+            TypeId { descriptor_idx: 2 }, // Anno
+        ];
+        let protos = vec![ProtoId {
+            shorty_idx: 3,
+            return_type_idx: 0,
+            parameters_off: 0,
+            parameters: vec![],
+        }];
+        let fields = vec![FieldId {
+            class_idx: 1,
+            type_idx: 0,
+            name_idx: 6,
+        }];
+        let methods = vec![MethodId {
+            class_idx: 1,
+            proto_idx: 0,
+            name_idx: 5,
+        }];
+        let code = CodeItem {
+            registers_size: 2,
+            ins_size: 1,
+            outs_size: 1,
+            debug_info_off: 1,
+            debug_info: Some(DebugInfo {
+                line_start: 1,
+                parameter_names: vec![Some(4)],
+                opcodes: vec![
+                    DebugOpcode::StartLocal {
+                        register: 0,
+                        name_idx: Some(6),
+                        type_idx: Some(0),
+                    },
+                    DebugOpcode::EndSequence,
+                ],
+            }),
+            insns: vec![
+                0x001a, 4, // const-string v0, "hello"
+                0x001c, 1, // const-class v0, A
+                0x0062, 0, // sget v0, field 0
+                0x1071, 0, 0x0000, // invoke-static {v0}, method 0
+                0x000f, // return v0
+            ],
+            tries: vec![TryItem {
+                start_addr: 0,
+                insn_count: 2,
+                handler_off: 1,
+            }],
+            handlers: vec![CatchHandler {
+                offset: 1,
+                pairs: vec![(1, 4)],
+                catch_all_addr: None,
+            }],
+        };
+        let class_data = vec![Some(ClassData {
+            static_fields: vec![EncodedField {
+                field_idx: 0,
+                access_flags: 0x19,
+            }],
+            instance_fields: vec![],
+            direct_methods: vec![],
+            virtual_methods: vec![EncodedMethod {
+                method_idx: 0,
+                access_flags: 0x1,
+                code_off: 1,
+                code: Some(code),
+            }],
+        })];
+        let annotations = vec![Some(AnnotationsDirectory {
+            class_annotations: Some(AnnotationSet {
+                entries: vec![AnnotationItem {
+                    visibility: 1,
+                    annotation: EncodedAnnotation {
+                        type_idx: 2,
+                        elements: vec![(6, EncodedValue::String(4))],
+                    },
+                }],
+            }),
+            field_annotations: vec![],
+            method_annotations: vec![],
+            parameter_annotations: vec![],
+        })];
+        let class_defs = vec![ClassDef {
+            class_idx: 1,
+            access_flags: 0x1,
+            superclass_idx: NO_INDEX,
+            interfaces_off: 0,
+            interfaces: vec![],
+            source_file_idx: NO_INDEX,
+            annotations_off: 1,
+            class_data_off: 1,
+            static_values_off: 1,
+            static_values: Some(vec![EncodedValue::Method(0), EncodedValue::Type(1)]),
+        }];
+        DexFile::new(
+            header(),
+            vec![],
+            strings,
+            types,
+            protos,
+            fields,
+            methods,
+            class_defs,
+            class_data,
+            annotations,
+            vec![vec![EncodedValue::Field(0), EncodedValue::MethodHandle(0)]],
+            vec![MethodHandle {
+                handle_type: 4,
+                field_or_method_idx: 0,
+            }],
+            vec![],
+        )
+    }
+
+    #[test]
+    fn bridge_injection_reorders_and_rewrites_every_structure() {
+        let dex = fixture();
+        let outcome =
+            remap_dex(&dex, &bridge_symbol_additions("Lcom/shield/rt/VmpRuntime;")).unwrap();
+        let out = &outcome.dex;
+        // Tables stay in required sort order.
+        for pair in out.strings.windows(2) {
+            assert_eq!(
+                cmp_mutf8_utf16(&pair[0].mutf8, &pair[1].mutf8).unwrap(),
+                std::cmp::Ordering::Less
+            );
+        }
+        for pair in out.types.windows(2) {
+            assert!(pair[0].descriptor_idx < pair[1].descriptor_idx);
+        }
+        for pair in out.methods.windows(2) {
+            assert!(
+                (pair[0].class_idx, pair[0].name_idx, pair[0].proto_idx)
+                    < (pair[1].class_idx, pair[1].name_idx, pair[1].proto_idx)
+            );
+        }
+        // Bridge symbols resolve for stub generation.
+        let symbols = bridge_symbols(out, "Lcom/shield/rt/VmpRuntime;").unwrap();
+        assert_eq!(
+            out.type_descriptor(symbols.object_array_type),
+            Some("[Ljava/lang/Object;")
+        );
+        // Code operands point at the same logical symbols.
+        let code = out.class_data[0].as_ref().unwrap().virtual_methods[0]
+            .code
+            .as_ref()
+            .unwrap();
+        assert_eq!(out.string(code.insns[1] as u32), Some("hello"));
+        assert_eq!(
+            out.type_descriptor(code.insns[3] as u32),
+            Some("Lcom/example/A;")
+        );
+        let field = &out.fields[code.insns[5] as usize];
+        assert_eq!(out.string(field.name_idx), Some("value"));
+        let method = &out.methods[code.insns[7] as usize];
+        assert_eq!(out.string(method.name_idx), Some("run"));
+        // Handler, debug, annotation, static, call-site, handle carriers.
+        assert_eq!(
+            out.type_descriptor(code.handlers[0].pairs[0].0),
+            Some("Lcom/example/A;")
+        );
+        let debug = code.debug_info.as_ref().unwrap();
+        assert_eq!(out.string(debug.parameter_names[0].unwrap()), Some("hello"));
+        let annotation = &out.annotations[0]
+            .as_ref()
+            .unwrap()
+            .class_annotations
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .annotation;
+        assert_eq!(
+            out.type_descriptor(annotation.type_idx),
+            Some("Lcom/example/Anno;")
+        );
+        assert!(
+            matches!(annotation.elements[0].1, EncodedValue::String(idx) if out.string(idx) == Some("hello"))
+        );
+        assert!(
+            matches!(out.class_defs[0].static_values.as_ref().unwrap()[1], EncodedValue::Type(idx) if out.type_descriptor(idx) == Some("Lcom/example/A;"))
+        );
+        assert_eq!(out.method_handles[0].field_or_method_idx, code.insns[7]);
+        // Input model is untouched.
+        assert_eq!(dex.methods.len(), 1);
+        assert!(out.bytes().is_empty());
+    }
+
+    #[test]
+    fn duplicate_additions_deduplicate_and_capacity_is_checked() {
+        let dex = fixture();
+        let additions = SymbolAdditions {
+            strings: vec!["hello".into(), "hello".into()],
+            types: vec!["I".into()],
+            ..Default::default()
+        };
+        let outcome = remap_dex(&dex, &additions).unwrap();
+        assert_eq!(outcome.dex.strings.len(), dex.strings.len());
+        assert_eq!(outcome.dex.types.len(), dex.types.len());
+
+        // 65536 distinct new types exceed the table capacity rule.
+        let additions = SymbolAdditions {
+            types: (0..65_536).map(|i| format!("Lcom/example/T{i};")).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            remap_dex(&dex, &additions).unwrap_err(),
+            RemapError::DexIndexOverflow
+        );
+    }
+
+    #[test]
+    fn hiddenapi_section_is_rejected() {
+        let mut dex = fixture();
+        dex.map_list.push(crate::header::MapItem {
+            type_code: map_type::HIDDENAPI_CLASS_DATA_ITEM,
+            size: 1,
+            offset: 0,
+        });
+        assert_eq!(
+            remap_dex(&dex, &SymbolAdditions::default()).unwrap_err(),
+            RemapError::UnsupportedDexFeature
+        );
+    }
+}

@@ -11,7 +11,8 @@
 //! lightweight type inference, and canonical VMP IR lowering
 //! ([`extractor`]), and SHLD VMP section/container emission
 //! ([`shld_emit`]), and extracted-method stub generation
-//! ([`stub`]). Remapping and the writer land in later work packages.
+//! ([`stub`]), and unified index remapping ([`remap`]). The writer
+//! lands in a later work package.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +23,7 @@ pub mod model;
 pub mod mutf8;
 pub mod opcode;
 pub mod parser;
+pub mod remap;
 pub mod rules;
 pub mod shld_emit;
 pub mod stub;

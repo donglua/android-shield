@@ -54,16 +54,27 @@ pub struct MethodId {
 
 /// One `class_def_item`. Index fields use [`crate::header::NO_INDEX`]
 /// where the format allows absence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassDef {
     pub class_idx: u32,
     pub access_flags: u32,
     pub superclass_idx: u32,
     pub interfaces_off: u32,
+    /// Resolved interface type indices in declaration order.
+    pub interfaces: Vec<u16>,
     pub source_file_idx: u32,
     pub annotations_off: u32,
     pub class_data_off: u32,
     pub static_values_off: u32,
+    /// Resolved `encoded_array_item` static initializers.
+    pub static_values: Option<Vec<EncodedValue>>,
+}
+
+/// One `method_handle_item`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodHandle {
+    pub handle_type: u16,
+    pub field_or_method_idx: u16,
 }
 
 /// One `encoded_field` with the differential index already resolved.
@@ -146,8 +157,7 @@ pub enum EncodedValue {
     Field(u32),
     Method(u32),
     Enum(u32),
-    /// `method_handle` index; the handle table is not parsed yet, so the
-    /// index is stored without a bounds check.
+    /// `method_handle` index into [`DexFile::method_handles`].
     MethodHandle(u32),
     Array(Vec<EncodedValue>),
     Annotation(Box<EncodedAnnotation>),
@@ -247,6 +257,9 @@ pub struct DexFile {
     /// Parsed `annotations_directory_item` per `class_defs` entry,
     /// parallel to `class_defs`; `None` where `annotations_off` is 0.
     pub annotations: Vec<Option<AnnotationsDirectory>>,
+    /// Resolved `call_site_ids`, each an `encoded_array_item`.
+    pub call_sites: Vec<Vec<EncodedValue>>,
+    pub method_handles: Vec<MethodHandle>,
     bytes: Vec<u8>,
 }
 
@@ -262,6 +275,8 @@ impl DexFile {
         class_defs: Vec<ClassDef>,
         class_data: Vec<Option<ClassData>>,
         annotations: Vec<Option<AnnotationsDirectory>>,
+        call_sites: Vec<Vec<EncodedValue>>,
+        method_handles: Vec<MethodHandle>,
         bytes: Vec<u8>,
     ) -> Self {
         Self {
@@ -275,6 +290,8 @@ impl DexFile {
             class_defs,
             class_data,
             annotations,
+            call_sites,
+            method_handles,
             bytes,
         }
     }

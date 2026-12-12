@@ -9,12 +9,12 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use crate::header::{parse_header, parse_map_list, read_u16, read_u32, NO_INDEX};
+use crate::header::{map_type, parse_header, parse_map_list, read_u16, read_u32, NO_INDEX};
 use crate::leb128::{read_sleb128, read_uleb128, read_uleb128p1, Leb128Error};
 use crate::model::{
     AnnotationItem, AnnotationSet, AnnotationsDirectory, CatchHandler, ClassData, ClassDef,
     CodeItem, DebugInfo, DebugOpcode, DexFile, EncodedAnnotation, EncodedField, EncodedMethod,
-    EncodedValue, FieldId, MethodId, ProtoId, StringId, TryItem, TypeId,
+    EncodedValue, FieldId, MethodHandle, MethodId, ProtoId, StringId, TryItem, TypeId,
 };
 use crate::mutf8::{cmp_mutf8_utf16, decode_mutf8, utf16_len, Mutf8Error};
 
@@ -159,6 +159,7 @@ struct IndexCounts {
     fields: usize,
     methods: usize,
     protos: usize,
+    method_handles: usize,
 }
 
 fn parse_strings(bytes: &[u8], size: u32, offset: u32) -> Result<Vec<StringId>, DexError> {
@@ -339,32 +340,37 @@ fn parse_class_defs(
     bytes: &[u8],
     size: u32,
     offset: u32,
-    string_count: usize,
-    type_count: usize,
+    counts: IndexCounts,
 ) -> Result<Vec<ClassDef>, DexError> {
     let range = table_range(bytes, "class_defs", offset, size, 32)?;
     let mut class_defs = Vec::with_capacity(size as usize);
     for i in 0..size as usize {
         let base = range.start + i * 32;
+        let interfaces_off = read_u32(bytes, base + 12)?;
+        let static_values_off = read_u32(bytes, base + 28)?;
         let class_def = ClassDef {
             class_idx: read_u32(bytes, base)?,
             access_flags: read_u32(bytes, base + 4)?,
             superclass_idx: read_u32(bytes, base + 8)?,
-            interfaces_off: read_u32(bytes, base + 12)?,
+            interfaces_off,
+            interfaces: parse_type_list(bytes, interfaces_off, counts.types)?,
             source_file_idx: read_u32(bytes, base + 16)?,
             annotations_off: read_u32(bytes, base + 20)?,
             class_data_off: read_u32(bytes, base + 24)?,
-            static_values_off: read_u32(bytes, base + 28)?,
+            static_values_off,
+            static_values: if static_values_off == 0 {
+                None
+            } else {
+                Some(parse_encoded_array(bytes, static_values_off, counts)?)
+            },
         };
-        check_index("type_ids", class_def.class_idx, type_count)?;
+        check_index("type_ids", class_def.class_idx, counts.types)?;
         if class_def.superclass_idx != NO_INDEX {
-            check_index("type_ids", class_def.superclass_idx, type_count)?;
+            check_index("type_ids", class_def.superclass_idx, counts.types)?;
         }
         if class_def.source_file_idx != NO_INDEX {
-            check_index("string_ids", class_def.source_file_idx, string_count)?;
+            check_index("string_ids", class_def.source_file_idx, counts.strings)?;
         }
-        // Interfaces must resolve as a type_list when present.
-        parse_type_list(bytes, class_def.interfaces_off, type_count)?;
         class_defs.push(class_def);
     }
     Ok(class_defs)
@@ -493,7 +499,7 @@ fn parse_encoded_value(
         0x10 => EncodedValue::Float((raw(cursor)? << (32 - 8 * (value_arg + 1))) as u32),
         0x11 => EncodedValue::Double(raw(cursor)? << (64 - 8 * (value_arg + 1))),
         0x15 => EncodedValue::MethodType(index(cursor, "proto_ids", counts.protos)?),
-        0x16 => EncodedValue::MethodHandle(u32::try_from(raw(cursor)?).map_err(|_| bad())?),
+        0x16 => EncodedValue::MethodHandle(index(cursor, "method_handles", counts.method_handles)?),
         0x17 => EncodedValue::String(index(cursor, "string_ids", counts.strings)?),
         0x18 => EncodedValue::Type(index(cursor, "type_ids", counts.types)?),
         0x19 => EncodedValue::Field(index(cursor, "field_ids", counts.fields)?),
@@ -536,6 +542,107 @@ fn parse_encoded_value(
         },
         _ => return Err(bad()),
     })
+}
+
+fn parse_encoded_array(
+    bytes: &[u8],
+    offset: u32,
+    counts: IndexCounts,
+) -> Result<Vec<EncodedValue>, DexError> {
+    let mut cursor = Cursor {
+        bytes,
+        pos: offset as usize,
+        item_offset: offset as usize,
+    };
+    let size = cursor.uleb()?;
+    if size as usize > bytes.len().saturating_sub(cursor.pos) + 1 {
+        return Err(DexError::BadAnnotation {
+            offset: offset as usize,
+        });
+    }
+    let mut values = Vec::with_capacity(size as usize);
+    for _ in 0..size {
+        values.push(parse_encoded_value(&mut cursor, counts, 0)?);
+    }
+    Ok(values)
+}
+
+fn map_section(
+    map_list: &[crate::header::MapItem],
+    type_code: u16,
+) -> Result<Option<crate::header::MapItem>, DexError> {
+    let mut found = None;
+    for item in map_list.iter().filter(|item| item.type_code == type_code) {
+        if found.replace(*item).is_some() {
+            return Err(DexError::TableOutOfBounds { table: "map_list" });
+        }
+    }
+    Ok(found)
+}
+
+fn parse_call_sites(
+    bytes: &[u8],
+    map_list: &[crate::header::MapItem],
+    counts: IndexCounts,
+) -> Result<Vec<Vec<EncodedValue>>, DexError> {
+    let Some(item) = map_section(map_list, map_type::CALL_SITE_ID_ITEM)? else {
+        return Ok(Vec::new());
+    };
+    if !item.offset.is_multiple_of(4) {
+        return Err(DexError::BadAnnotation {
+            offset: item.offset as usize,
+        });
+    }
+    let range = table_range(bytes, "call_site_ids", item.offset, item.size, 4)?;
+    let mut call_sites = Vec::with_capacity(item.size as usize);
+    for i in 0..item.size as usize {
+        let offset = read_u32(bytes, range.start + i * 4)?;
+        call_sites.push(parse_encoded_array(bytes, offset, counts)?);
+    }
+    Ok(call_sites)
+}
+
+fn parse_method_handles(
+    bytes: &[u8],
+    map_list: &[crate::header::MapItem],
+    counts: IndexCounts,
+) -> Result<Vec<MethodHandle>, DexError> {
+    let Some(item) = map_section(map_list, map_type::METHOD_HANDLE_ITEM)? else {
+        return Ok(Vec::new());
+    };
+    if !item.offset.is_multiple_of(4) {
+        return Err(DexError::TableOutOfBounds {
+            table: "method_handles",
+        });
+    }
+    let range = table_range(bytes, "method_handles", item.offset, item.size, 8)?;
+    let mut handles = Vec::with_capacity(item.size as usize);
+    for i in 0..item.size as usize {
+        let base = range.start + i * 8;
+        let handle = MethodHandle {
+            handle_type: read_u16(bytes, base)?,
+            field_or_method_idx: read_u16(bytes, base + 4)?,
+        };
+        match handle.handle_type {
+            0..=3 => check_index(
+                "field_ids",
+                u32::from(handle.field_or_method_idx),
+                counts.fields,
+            )?,
+            4..=8 => check_index(
+                "method_ids",
+                u32::from(handle.field_or_method_idx),
+                counts.methods,
+            )?,
+            _ => {
+                return Err(DexError::TableOutOfBounds {
+                    table: "method_handles",
+                })
+            }
+        }
+        handles.push(handle);
+    }
+    Ok(handles)
 }
 
 fn parse_encoded_annotation(
@@ -1019,20 +1126,19 @@ impl DexFile {
             types.len(),
             protos.len(),
         )?;
-        let class_defs = parse_class_defs(
-            bytes,
-            header.class_defs_size,
-            header.class_defs_off,
-            strings.len(),
-            types.len(),
-        )?;
         let counts = IndexCounts {
             strings: strings.len(),
             types: types.len(),
             fields: fields.len(),
             methods: methods.len(),
             protos: protos.len(),
+            method_handles: map_section(&map_list, map_type::METHOD_HANDLE_ITEM)?
+                .map_or(0, |item| item.size as usize),
         };
+        let class_defs =
+            parse_class_defs(bytes, header.class_defs_size, header.class_defs_off, counts)?;
+        let call_sites = parse_call_sites(bytes, &map_list, counts)?;
+        let method_handles = parse_method_handles(bytes, &map_list, counts)?;
         let class_data = class_defs
             .iter()
             .map(|def| {
@@ -1064,6 +1170,8 @@ impl DexFile {
             class_defs,
             class_data,
             annotations,
+            call_sites,
+            method_handles,
             bytes.to_vec(),
         ))
     }
@@ -1214,6 +1322,7 @@ mod tests {
             fields: 4,
             methods: 2,
             protos: 1,
+            method_handles: 0,
         }
     }
 
