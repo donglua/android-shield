@@ -9,8 +9,9 @@
 //! features — and are produced by later Pass 1 stages; the enum is
 //! complete now so `report.json` reasons stay stable.
 //!
-//! Rule matching itself (include/exclude patterns, annotations, R8
-//! mapping reverse lookup, §4.1) is a later work package.
+//! Rule matching (§4.1) lives here too: include/exclude wildcard
+//! patterns, runtime-annotation selection, R8 mapping reverse lookup,
+//! and the 64K index-capacity precheck.
 
 use crate::model::CodeItem;
 use crate::opcode;
@@ -91,6 +92,259 @@ pub fn check_eligibility(
         }
     }
     Ok(())
+}
+
+/// `ACC_SYNTHETIC` access flag; class-level annotation rules do not
+/// cover synthetic methods (§4.1).
+pub const ACC_SYNTHETIC: u32 = 0x1000;
+/// `ACC_INTERFACE` class access flag.
+pub const ACC_INTERFACE: u32 = 0x0200;
+
+/// Normalize a class name to dotted form: accepts `com.example.Foo`,
+/// `com/example/Foo`, and the descriptor form `Lcom/example/Foo;`.
+/// Array descriptors keep their `[` prefixes. Primitive descriptors
+/// (`I`, `Z`, ...) are returned unchanged.
+pub fn normalize_class_name(name: &str) -> String {
+    let name = name.trim();
+    if let Some(inner) = name.strip_prefix('L').and_then(|n| n.strip_suffix(';')) {
+        if !inner.is_empty() && !inner.contains(['.', ';', '[']) {
+            return inner.replace('/', ".");
+        }
+    }
+    name.replace('/', ".")
+}
+
+/// Glob match where `*` matches any (possibly empty) character
+/// sequence — including `.`, so `com.example.risk.*` covers nested
+/// packages — and `?` matches exactly one character. All other
+/// characters match literally. Matching is over Unicode scalar
+/// values, not bytes.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    // Classic two-pointer glob with backtracking on the last `*`.
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut retry) = (usize::MAX, 0usize);
+    while t < txt.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star = p;
+            retry = t;
+            p += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            retry += 1;
+            t = retry;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// One include/exclude rule: `class#method(params)` (§4.1, config
+/// example in `docs/architecture.md` §5).
+///
+/// - The class part is a [`glob_match`] pattern over the dotted class
+///   name; descriptor form (`Lcom/example/Foo;`) is normalized.
+/// - The method part is a glob over the method name; `#*` matches
+///   every method. A rule without `#` matches every method of the
+///   class.
+/// - The parameter part is optional: absent, `*`, or `(*)` matches
+///   any parameter list; otherwise it is the exact Dalvik parameter
+///   descriptor list, e.g. `(ILjava/lang/String;)` or `()` for no
+///   parameters. A trailing return descriptor (`(II)Z`) is accepted
+///   and checked as well.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodPattern {
+    pub class_pattern: String,
+    pub method_pattern: String,
+    /// `None` = any parameters; `Some("(II)")` = exact parameter
+    /// descriptors (parentheses included).
+    pub params: Option<String>,
+    /// Exact return type descriptor when the rule spelled one out.
+    pub return_type: Option<String>,
+}
+
+/// Why a rule string could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternError {
+    pub rule: String,
+    pub reason: &'static str,
+}
+
+impl std::fmt::Display for PatternError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid rule {:?}: {}", self.rule, self.reason)
+    }
+}
+
+impl std::error::Error for PatternError {}
+
+impl MethodPattern {
+    pub fn parse(rule: &str) -> Result<Self, PatternError> {
+        let err = |reason| PatternError {
+            rule: rule.to_string(),
+            reason,
+        };
+        let rule = rule.trim();
+        if rule.is_empty() {
+            return Err(err("empty rule"));
+        }
+        let (class_part, method_part) = match rule.split_once('#') {
+            Some((c, m)) => (c, Some(m)),
+            None => (rule, None),
+        };
+        if class_part.is_empty() {
+            return Err(err("missing class pattern"));
+        }
+        let class_pattern = normalize_class_name(class_part);
+        let (method_pattern, params, return_type) = match method_part {
+            None => ("*".to_string(), None, None),
+            Some(m) => {
+                if m.is_empty() {
+                    return Err(err("missing method pattern after '#'"));
+                }
+                match m.find('(') {
+                    None => (m.to_string(), None, None),
+                    Some(open) => {
+                        let name = &m[..open];
+                        if name.is_empty() {
+                            return Err(err("missing method pattern before '('"));
+                        }
+                        let close = m[open..]
+                            .find(')')
+                            .map(|i| open + i)
+                            .ok_or_else(|| err("unclosed '(' in parameter list"))?;
+                        let inner = &m[open + 1..close];
+                        let params = if inner == "*" {
+                            None
+                        } else {
+                            Some(format!("({inner})"))
+                        };
+                        let rest = &m[close + 1..];
+                        let return_type = if rest.is_empty() {
+                            None
+                        } else {
+                            Some(rest.to_string())
+                        };
+                        (name.to_string(), params, return_type)
+                    }
+                }
+            }
+        };
+        Ok(Self {
+            class_pattern,
+            method_pattern,
+            params,
+            return_type,
+        })
+    }
+
+    /// Does this rule match a candidate method? `class_name` may be
+    /// dotted or descriptor form; `params` is the Dalvik parameter
+    /// descriptor list with parentheses, e.g. `(II)`; `return_type`
+    /// is a single descriptor, e.g. `Z`.
+    pub fn matches(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        params: &str,
+        return_type: &str,
+    ) -> bool {
+        glob_match(&self.class_pattern, &normalize_class_name(class_name))
+            && glob_match(&self.method_pattern, method_name)
+            && self.params.as_deref().is_none_or(|p| p == params)
+            && self.return_type.as_deref().is_none_or(|r| r == return_type)
+    }
+}
+
+/// The `vmp.rules` configuration (§4.1): annotation type names plus
+/// include/exclude method patterns. Set evaluation is
+/// `(annotations ∪ include) \ exclude`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleSet {
+    /// Annotation type names, dotted or descriptor form; glob
+    /// patterns are allowed.
+    pub annotations: Vec<String>,
+    pub include: Vec<MethodPattern>,
+    pub exclude: Vec<MethodPattern>,
+}
+
+impl RuleSet {
+    /// Parse rule strings as written in the YAML config. The first
+    /// malformed rule aborts with its [`PatternError`].
+    pub fn parse(
+        annotations: &[&str],
+        include: &[&str],
+        exclude: &[&str],
+    ) -> Result<Self, PatternError> {
+        Ok(Self {
+            annotations: annotations
+                .iter()
+                .map(|a| normalize_class_name(a))
+                .collect(),
+            include: include
+                .iter()
+                .map(|r| MethodPattern::parse(r))
+                .collect::<Result<_, _>>()?,
+            exclude: exclude
+                .iter()
+                .map(|r| MethodPattern::parse(r))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Does an annotation type (dotted or descriptor form) match the
+    /// configured annotation rules?
+    pub fn annotation_matches(&self, annotation_type: &str) -> bool {
+        let name = normalize_class_name(annotation_type);
+        self.annotations.iter().any(|a| glob_match(a, &name))
+    }
+
+    pub fn include_matches(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        params: &str,
+        return_type: &str,
+    ) -> bool {
+        self.include
+            .iter()
+            .any(|p| p.matches(class_name, method_name, params, return_type))
+    }
+
+    pub fn exclude_matches(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        params: &str,
+        return_type: &str,
+    ) -> bool {
+        self.exclude
+            .iter()
+            .any(|p| p.matches(class_name, method_name, params, return_type))
+    }
+
+    /// Set evaluation `(annotations ∪ include) \ exclude` for one
+    /// candidate method; `annotation_hit` says whether annotation
+    /// selection already claimed this method.
+    pub fn is_selected(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        params: &str,
+        return_type: &str,
+        annotation_hit: bool,
+    ) -> bool {
+        (annotation_hit || self.include_matches(class_name, method_name, params, return_type))
+            && !self.exclude_matches(class_name, method_name, params, return_type)
+    }
 }
 
 #[cfg(test)]
@@ -216,5 +470,92 @@ mod tests {
             SkipReason::UnsupportedDexFeature.as_str(),
             "UNSUPPORTED_DEX_FEATURE"
         );
+    }
+    #[test]
+    fn glob_matching_boundaries() {
+        assert!(glob_match("*", ""));
+        assert!(glob_match("*", "com.example.Foo"));
+        assert!(glob_match("com.example.risk.*", "com.example.risk.Engine"));
+        // `*` crosses package separators.
+        assert!(glob_match(
+            "com.example.risk.*",
+            "com.example.risk.sub.Engine"
+        ));
+        assert!(glob_match(
+            "com.example.*.Signer",
+            "com.example.security.Signer"
+        ));
+        assert!(!glob_match("com.example.*.Signer", "com.example.SignerX"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("a?c", "ac"));
+        assert!(!glob_match("a?c", "abbc"));
+        assert!(glob_match("sign", "sign"));
+        assert!(!glob_match("sign", "sign2"));
+        assert!(glob_match("*sign*", "resign2"));
+        assert!(!glob_match("", "x"));
+        assert!(glob_match("", ""));
+        // Unicode scalar matching, not bytes.
+        assert!(glob_match("?", "é"));
+    }
+
+    #[test]
+    fn method_pattern_forms() {
+        let any = MethodPattern::parse("com.example.security.Signer#sign(*)").unwrap();
+        assert!(any.matches("com.example.security.Signer", "sign", "([B)", "[B"));
+        assert!(any.matches("Lcom/example/security/Signer;", "sign", "()", "V"));
+        assert!(!any.matches("com.example.security.Signer", "verify", "()", "V"));
+
+        let exact = MethodPattern::parse("com.example.Foo#bar(II)Z").unwrap();
+        assert!(exact.matches("com.example.Foo", "bar", "(II)", "Z"));
+        assert!(!exact.matches("com.example.Foo", "bar", "(I)", "Z"));
+        assert!(!exact.matches("com.example.Foo", "bar", "(II)", "V"));
+
+        let no_params = MethodPattern::parse("com.example.Foo#bar()").unwrap();
+        assert!(no_params.matches("com.example.Foo", "bar", "()", "V"));
+        assert!(!no_params.matches("com.example.Foo", "bar", "(I)", "V"));
+
+        // No `#`: every method of the class.
+        let whole_class = MethodPattern::parse("com.example.risk.*").unwrap();
+        assert!(whole_class.matches("com.example.risk.Engine", "eval", "(II)", "Z"));
+
+        // Descriptor class form normalizes to dotted.
+        let desc = MethodPattern::parse("Lcom/example/Foo;#bar").unwrap();
+        assert!(desc.matches("com.example.Foo", "bar", "()", "V"));
+    }
+
+    #[test]
+    fn method_pattern_rejects_malformed() {
+        for rule in [
+            "",
+            "  ",
+            "#sign",
+            "com.example.Foo#",
+            "com.example.Foo#(II)",
+        ] {
+            assert!(MethodPattern::parse(rule).is_err(), "{rule:?}");
+        }
+        assert!(MethodPattern::parse("com.example.Foo#bar(II").is_err());
+    }
+
+    #[test]
+    fn rule_set_evaluation() {
+        let rules = RuleSet::parse(
+            &["com.example.VmpProtect"],
+            &["com.example.risk.*#*"],
+            &["com.example.risk.HotLoop#fastCalc(*)"],
+        )
+        .unwrap();
+        // Include hit.
+        assert!(rules.is_selected("com.example.risk.Engine", "eval", "(II)", "Z", false));
+        // Exclude wins over include.
+        assert!(!rules.is_selected("com.example.risk.HotLoop", "fastCalc", "()", "V", false));
+        // Annotation hit selects even without include...
+        assert!(rules.is_selected("com.other.Foo", "bar", "()", "V", true));
+        // ...but exclude still wins over annotation.
+        assert!(!rules.is_selected("com.example.risk.HotLoop", "fastCalc", "()", "V", true));
+        // Neither: not selected.
+        assert!(!rules.is_selected("com.other.Foo", "bar", "()", "V", false));
+        assert!(rules.annotation_matches("Lcom/example/VmpProtect;"));
+        assert!(!rules.annotation_matches("com.example.Other"));
     }
 }
