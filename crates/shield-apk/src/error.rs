@@ -51,6 +51,12 @@ pub enum ApkError {
     AntiRollbackViolation,
     /// No v2 or v3 signer block was found.
     NoSignatureBlock,
+    /// Keystore / PEM material is malformed or inconsistent.
+    BadKeystore { reason: &'static str },
+    /// Key type or container is recognized but not supported yet.
+    UnsupportedKey { reason: &'static str },
+    /// Password source (`env:` / `file:` / `pass:`) could not be read.
+    PasswordSource { reason: &'static str },
 }
 
 impl fmt::Display for ApkError {
@@ -108,6 +114,11 @@ impl fmt::Display for ApkError {
                 write!(f, "v2 anti-rollback attribute missing or invalid")
             }
             ApkError::NoSignatureBlock => write!(f, "no v2/v3 signature block found"),
+            ApkError::BadKeystore { reason } => write!(f, "bad keystore: {reason}"),
+            ApkError::UnsupportedKey { reason } => write!(f, "unsupported key: {reason}"),
+            ApkError::PasswordSource { reason } => {
+                write!(f, "password source error: {reason}")
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ pub(crate) mod bigint;
 pub(crate) mod der;
 pub mod digest;
 pub mod elf_audit;
+pub mod keystore;
 pub mod error;
 pub mod signing_block;
 pub mod verify;
