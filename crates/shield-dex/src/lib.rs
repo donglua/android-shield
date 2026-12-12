@@ -9,7 +9,8 @@
 //! rule matching with eligibility checks and the 64K index-capacity
 //! precheck ([`rules`]), and Pass 2 extraction: CFG construction,
 //! lightweight type inference, and canonical VMP IR lowering
-//! ([`extractor`]). Remapping and the writer land in later work
+//! ([`extractor`]), and SHLD VMP section/container emission
+//! ([`shld_emit`]). Remapping and the writer land in later work
 //! packages.
 
 #![forbid(unsafe_code)]
@@ -22,6 +23,7 @@ pub mod mutf8;
 pub mod opcode;
 pub mod parser;
 pub mod rules;
+pub mod shld_emit;
 
 pub use model::DexFile;
 pub use parser::DexError;

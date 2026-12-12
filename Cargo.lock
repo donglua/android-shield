@@ -22,3 +22,6 @@ version = "0.1.0"
 [[package]]
 name = "shield-dex"
 version = "0.1.0"
+dependencies = [
+ "shield-core",
+]

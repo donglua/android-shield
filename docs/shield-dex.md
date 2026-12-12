@@ -343,3 +343,7 @@ return-object v0
 3. **重映射与容量压力验证**：构造同时包含静态初值、运行时注解、参数注解、跨字节宽度 `encoded_value`、Lambda（`call_site` / `method_handle`）、`packed-switch`、`sparse-switch`、`fill-array-data`、`try-catch` 及超过 `16` 个参数方法的样本 DEX，注入 `VmpRuntime` 符号触发全表重排，验证 `dexdump -c` 零错误，并单独构造逼近 `65535` `string_ids` 阈值的负样本验证 `DEX_INDEX_OVERFLOW` 安全降级。
 4. **ART 真机 Verifier 与 Stub 全覆盖门禁**：覆盖全部 10 种返回类型、静态与实例方法、无参/超 8 参/超 16 参方法、`synchronized` 方法及高寄存器号方法；除 `dexdump -c` 外，必须安装至真机执行 `adb shell cmd package compile -m verify -f <pkg>` 拉起 `dex2oat` 全量跑通 ART Verifier，确保零 `VerifyError`。
 5. **跨语言 Golden 与等价性回归**：在 `protocol/golden/` 固化边界向量（`INT32_MIN / -1`、浮点饱和转换、`switch`、数组填充、`new-instance String`、`invoke-super` 多态继承、嵌套 `try-catch-finally`），确保 Rust 序列化输出与 C++17 宿主机解码逐字段一致，且加固前后在 API 24 与 Android 15/16（16 KB 页设备）上的 `androidTest` 返回值、副作用与抛出异常类型完全一致。
+
+### 7.5 指令操作数编码（`shld_emit.rs`）
+
+小端序，寄存器为 `u8`（`registers_size <= 240`）。M1.1 切片编码保持不变（`MOVE_32 dst src`、`CONST_32 dst i32`、`GOTO i32` 相对指令首字节、`IF_I32 lhs rhs cond i32`、`IF_I32Z src cond i32`、`ADD_I32 dst lhs rhs`）；其余指令同构：寄存器操作数在前，其后 `u8` 子码/`value_kind`，再 `u32` 池索引或立即数。`SWITCH` 为 `src u32_count (key i32, rel i32)* default_rel i32`（case 按 key 升序）；调用类为 `pool_idx u32 argc u8 argv[argc] u8`；`BIN_I32_IMM` 为 `dst reg imm i32 bin_op u8 imm_side u8`（0=立即数为右操作数，1=左操作数，承载 `rsub`）；`FILL_ARRAY` 为 `array width u16 byte_len u32 data`；数组访问为 `value_kind u8` 前置后接三寄存器；字段访问为寄存器后接 `field_idx u32 value_kind u8`。数组操作码不区分 int/float、long/double 元素类型，`value_kind` 分别记 `INT`/`LONG`（宽度与位模式相同，窄类型 bool/byte/char/short 精确）。
