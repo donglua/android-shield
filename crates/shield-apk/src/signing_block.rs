@@ -282,7 +282,14 @@ fn parse_signed_data(signed_data: &[u8], v3: bool) -> Result<ParsedSignedData, A
         None
     };
     let attributes = parse_attributes(reader.lp()?)?;
-    reader.finish()?;
+    // apksig appends a trailing empty length-prefixed element to
+    // signed data (reserved for future fields). Consume any
+    // remaining well-formed length-prefixed elements instead of
+    // rejecting externally signed APKs; the signature covers the
+    // raw signed_data bytes either way.
+    while reader.remaining() > 0 {
+        reader.lp()?;
+    }
     Ok((digests, certificates, sdk_range, attributes))
 }
 
@@ -424,6 +431,8 @@ pub fn encode_v2_signed_data(input: &SignerInput) -> Vec<u8> {
     lp(&mut out, &encode_digests(input.digests));
     lp(&mut out, &encode_certificates(input.certificates));
     lp(&mut out, &encode_attributes(input.additional_attributes));
+    // Trailing empty element, matching apksig's signed-data layout.
+    lp(&mut out, &[]);
     out
 }
 
@@ -448,6 +457,8 @@ pub fn encode_v3_signed_data(input: &SignerInput, min_sdk: u32, max_sdk: u32) ->
     out.extend_from_slice(&min_sdk.to_le_bytes());
     out.extend_from_slice(&max_sdk.to_le_bytes());
     lp(&mut out, &encode_attributes(input.additional_attributes));
+    // Trailing empty element, matching apksig's signed-data layout.
+    lp(&mut out, &[]);
     out
 }
 
