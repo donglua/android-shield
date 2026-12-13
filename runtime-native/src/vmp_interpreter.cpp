@@ -326,6 +326,8 @@ public:
         result_.steps_executed = 0;
         result_.fault_opcode = -1;
         result_.fault_pc = 0;
+        result_.fault_register = -1;
+        result_.fault_frame_size = frame_.regs.size();
         if (code_len_ == 0) {
             return fail(Status::kMissingReturn);
         }
@@ -366,7 +368,12 @@ private:
     }
 
     bool need(std::size_t len) const noexcept { return code_len_ - pc_ >= len; }
-    bool reg_ok(std::uint8_t r) const noexcept { return r < frame_.regs.size(); }
+    bool reg_ok(std::uint8_t r) const noexcept {
+        if (r < frame_.regs.size()) return true;
+        result_.fault_register = r;
+        result_.fault_frame_size = frame_.regs.size();
+        return false;
+    }
 
     Flow jump(std::int32_t rel) noexcept {
         const std::int64_t target =
@@ -549,10 +556,14 @@ private:
                     const std::uint8_t* param_kinds,
                     std::uint8_t param_count,
                     std::vector<jvalue>& out) noexcept {
+        result_.fault_register = -1;
         std::size_t slot = first;
         out.clear();
         for (std::uint8_t i = 0; i < param_count; ++i) {
-            if (slot >= argc || !reg_ok(argv[slot])) {
+            if (slot >= argc) {
+                return false;
+            }
+            if (!reg_ok(argv[slot])) {
                 return false;
             }
             const VReg& reg = frame_.regs[argv[slot]];
@@ -899,7 +910,43 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
         case CONST_CLASS: {
             if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
             if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
-            jclass cls = resolve_class(read_u32_le(c + 2));
+            const std::uint32_t type_idx = read_u32_le(c + 2);
+            const char* desc = type_descriptor(type_idx);
+            // Primitive class literals (int.class etc.): FindClass
+            // has no name for them; read the wrapper TYPE field.
+            const char* wrapper = nullptr;
+            if (desc != nullptr && desc[0] != '\0' && desc[1] == '\0') {
+                switch (desc[0]) {
+                    case 'Z': wrapper = "java/lang/Boolean"; break;
+                    case 'B': wrapper = "java/lang/Byte"; break;
+                    case 'C': wrapper = "java/lang/Character"; break;
+                    case 'S': wrapper = "java/lang/Short"; break;
+                    case 'I': wrapper = "java/lang/Integer"; break;
+                    case 'J': wrapper = "java/lang/Long"; break;
+                    case 'F': wrapper = "java/lang/Float"; break;
+                    case 'D': wrapper = "java/lang/Double"; break;
+                    case 'V': wrapper = "java/lang/Void"; break;
+                    default: break;
+                }
+            }
+            if (wrapper != nullptr) {
+                jclass wrapper_cls = env_->FindClass(wrapper);
+                jfieldID type_field = wrapper_cls != nullptr
+                    ? env_->GetStaticFieldID(wrapper_cls, "TYPE", "Ljava/lang/Class;")
+                    : nullptr;
+                jobject type_obj = type_field != nullptr
+                    ? env_->GetStaticObjectField(wrapper_cls, type_field)
+                    : nullptr;
+                if (wrapper_cls != nullptr) env_->DeleteLocalRef(wrapper_cls);
+                if (type_obj == nullptr) {
+                    if (jni_failed(flow)) return flow;
+                    return fail_flow(Status::kInvalidOpcode);
+                }
+                store_ref(c[1], type_obj);
+                pc_ += 6;
+                return Flow::kContinue;
+            }
+            jclass cls = resolve_class(type_idx);
             if (cls == nullptr) {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
@@ -951,7 +998,9 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
             if (kinds == nullptr) return fail_flow(Status::kInvalidOpcode);
             std::vector<jvalue> args;
             if (!build_args(c + 11, argc, 1, kinds, method->param_count, args)) {
-                return fail_flow(Status::kInvalidOpcode);
+                return fail_flow(result_.fault_register >= 0
+                                     ? Status::kRegisterOutOfBounds
+                                     : Status::kInvalidOpcode);
             }
             jclass cls = resolve_class(type_idx);
             if (cls == nullptr) {
@@ -1368,7 +1417,8 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
     jobject receiver = nullptr;
     std::uint32_t receiver_alias = 0;
     if (!is_static) {
-        if (argc == 0 || !reg_ok(argv[0])) return fail_flow(Status::kInvalidOpcode);
+        if (argc == 0) return fail_flow(Status::kInvalidOpcode);
+        if (!reg_ok(argv[0])) return fail_flow(Status::kRegisterOutOfBounds);
         receiver = frame_.regs[argv[0]].ref_handle;
         receiver_alias = frame_.regs[argv[0]].alias_id;
         if (receiver == nullptr &&
@@ -1378,7 +1428,8 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
     }
     std::vector<jvalue> args;
     if (!build_args(argv, argc, is_static ? 0 : 1, kinds, method->param_count, args)) {
-        return fail_flow(Status::kInvalidOpcode);
+        return fail_flow(result_.fault_register >= 0 ? Status::kRegisterOutOfBounds
+                                                      : Status::kInvalidOpcode);
     }
     const char* name = program_.pools.string_at(method->name_str_idx);
     const char* desc = program_.pools.string_at(method->desc_str_idx);
@@ -1574,6 +1625,29 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
         throw_runtime_exception(env, status_to_string(result.status));
         return result.status;
     }
+    // Parameter slots (this + params, wide = 2) must fit the
+    // declared input area; the host validator enforces the same
+    // invariant before emission.
+    {
+        std::size_t required = meta->is_static() ? 0 : 1;
+        bool kinds_ok = meta->param_kinds_rel_off + meta->param_count <=
+                        program.methods.param_kinds.size();
+        if (kinds_ok) {
+            for (std::uint8_t i = 0; i < meta->param_count; ++i) {
+                const std::uint8_t kind =
+                    program.methods.param_kinds[meta->param_kinds_rel_off + i];
+                required += (kind == shld::value_kind::LONG ||
+                             kind == shld::value_kind::DOUBLE)
+                                ? 2
+                                : 1;
+            }
+        }
+        if (!kinds_ok || required > meta->ins_size) {
+            result.status = Status::kInvalidMethod;
+            throw_runtime_exception(env, status_to_string(result.status));
+            return result.status;
+        }
+    }
     Frame frame;
     frame.regs.resize(meta->registers_size);
     std::size_t reg_idx = meta->registers_size - meta->ins_size;
@@ -1586,6 +1660,8 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
     };
     if (!meta->is_static()) {
         if (reg_idx >= frame.regs.size()) {
+            result.fault_register = static_cast<std::int32_t>(reg_idx);
+            result.fault_frame_size = frame.regs.size();
             return fail(Status::kRegisterOutOfBounds, "receiver slot out of bounds");
         }
         jobject local_thiz = thiz != nullptr ? env->NewLocalRef(thiz) : nullptr;
@@ -1622,6 +1698,8 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
             const bool wide = kind == shld::value_kind::LONG ||
                               kind == shld::value_kind::DOUBLE;
             if (reg_idx + (wide ? 2 : 1) > frame.regs.size() || kind > shld::value_kind::DOUBLE) {
+                result.fault_register = static_cast<std::int32_t>(reg_idx);
+                result.fault_frame_size = frame.regs.size();
                 return fail(Status::kRegisterOutOfBounds, "parameter slot out of bounds");
             }
             jobject boxed = env->GetObjectArrayElement(args, static_cast<jsize>(i));
@@ -1695,16 +1773,19 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
     Runner runner(program, *meta, frame, env, max_steps, result);
     const Status exec_status = runner.run();
     if (exec_status != Status::kOk && env->ExceptionCheck() != JNI_TRUE) {
-        char message[160];
+        char message[224];
         if (result.fault_opcode >= 0) {
             std::snprintf(message, sizeof(message),
-                          "%s (method=%u pc=%zu opcode=0x%02x)",
+                          "%s (method=%u pc=%zu opcode=0x%02x reg=%d regs=%zu native=%s)",
                           status_to_string(exec_status), method_id,
                           result.fault_pc,
-                          static_cast<unsigned>(result.fault_opcode));
+                          static_cast<unsigned>(result.fault_opcode),
+                          result.fault_register, result.fault_frame_size,
+                          kNativeAbiMarker);
         } else {
-            std::snprintf(message, sizeof(message), "%s (method=%u)",
-                          status_to_string(exec_status), method_id);
+            std::snprintf(message, sizeof(message), "%s (method=%u native=%s)",
+                          status_to_string(exec_status), method_id,
+                          kNativeAbiMarker);
         }
         throw_runtime_exception(env, message);
     }

@@ -491,6 +491,54 @@ int test_field_ops_encoding() {
     return 0;
 }
 
+// Register faults carry the offending register and frame size,
+// and primitive const-class resolves via the wrapper TYPE field.
+int test_register_fault_diagnostics_and_const_class() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    std::vector<std::uint8_t> code{shld::opcode::MOVE_32, 5, 0,
+                                   shld::opcode::RETURN_32, 0};
+    auto prog = make_single_method_program(2, 0, code);
+    CHECK(interp.execute(prog, 0, nullptr, 0, res) ==
+          shield::Status::kRegisterOutOfBounds);
+    CHECK(res.fault_register == 5);
+    CHECK(res.fault_frame_size == 2);
+    CHECK(res.fault_opcode == shld::opcode::MOVE_32);
+    CHECK(res.fault_pc == 0);
+
+    shield::testing::MockJniHarness jni;
+    jni.jni_table.GetStaticObjectField = [](JNIEnv* env, jclass, jfieldID) -> jobject {
+        return shield::testing::detail::find_class(env, "java/lang/Class");
+    };
+    std::vector<std::uint8_t> cc;
+    cc.push_back(shld::opcode::CONST_CLASS);
+    cc.push_back(0);
+    cc.insert(cc.end(), {0, 0, 0, 0});  // type 0
+    cc.push_back(shld::opcode::RETURN_OBJ);
+    cc.push_back(0);
+    auto prog2 = make_single_method_program(1, 0, cc, false);
+    const char* strings[] = {"I", "I"};
+    std::vector<std::uint8_t> blob;
+    for (const char* text : strings) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog2.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+    }
+    prog2.pools.header.str_blob_off = 48;
+    prog2.pools.plaintext.assign(48, 0);
+    prog2.pools.plaintext.insert(prog2.pools.plaintext.end(), blob.begin(), blob.end());
+    shield::container::PoolTypeEntry type;
+    type.desc_str_idx = 0;
+    type.findclass_str_idx = 1;
+    prog2.pools.types.push_back(type);
+    CHECK(interp.execute(prog2, 0, nullptr, 0, res, &jni.env) == shield::Status::kOk);
+    CHECK(res.obj_value != nullptr);
+    jni.env.DeleteLocalRef(res.obj_value);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -507,6 +555,9 @@ int main() {
         return 1;
     }
     if (test_field_ops_encoding() != 0) {
+        return 1;
+    }
+    if (test_register_fault_diagnostics_and_const_class() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";

@@ -77,7 +77,18 @@ struct ExecuteResult {
     std::int32_t fault_opcode = -1;
     std::size_t fault_pc = 0;
     std::uint32_t fault_method_id = 0;
+    // For kRegisterOutOfBounds: the offending register index and
+    // the frame register-file size. fault_register is -1 otherwise.
+    std::int32_t fault_register = -1;
+    std::size_t fault_frame_size = 0;
 };
+
+// Native runtime ABI marker. Embedded in libshield.so and in
+// fault messages so a stale prebuilt library (payload emitted by
+// a newer host tool than the injected native runtime) is
+// identifiable from the crash text alone; protect refuses to
+// inject a libshield.so without this marker.
+inline constexpr const char* kNativeAbiMarker = "shield-native-abi-2";
 
 class VmpInterpreter final {
 public:

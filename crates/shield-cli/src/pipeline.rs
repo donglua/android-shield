@@ -51,6 +51,11 @@ use crate::config::Config;
 
 const ACC_STATIC: u32 = 0x0008;
 
+/// Marker embedded in libshield.so (`kNativeAbiMarker` in
+/// `runtime-native/include/shield/vmp_interpreter.hpp`); bump
+/// both together when the payload/interpreter contract changes.
+const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-2";
+
 /// Pipeline failure. Messages never contain passwords or key material.
 #[derive(Debug)]
 pub enum PipelineError {
@@ -896,6 +901,24 @@ pub fn protect(
     // APK fail 16 KB devices for a fixable build reason).
     for entry in workspace.entries() {
         if let Some(abi) = shield_apk::zip_reader::native_lib_abi(&entry.name) {
+            // Stale-native guard: the payload wire format and the
+            // interpreter ship together; a prebuilt libshield.so
+            // from an older build faults on device with misleading
+            // opcode/register errors. The runtime embeds this
+            // marker (kNativeAbiMarker) in its fault messages.
+            if entry.name.ends_with("/libshield.so")
+                && !entry
+                    .data
+                    .windows(NATIVE_ABI_MARKER.len())
+                    .any(|w| w == NATIVE_ABI_MARKER)
+            {
+                return Err(message(format!(
+                    "{}: injected libshield.so is stale (missing {} marker); \
+                     rebuild it with scripts/build-native.sh and re-run protect",
+                    entry.name,
+                    String::from_utf8_lossy(NATIVE_ABI_MARKER)
+                )));
+            }
             if shield_apk::align::is_64bit_abi(abi) {
                 let is_shield = entry.name.ends_with("/libshield.so");
                 match audit_elf64(&entry.data, is_shield) {
