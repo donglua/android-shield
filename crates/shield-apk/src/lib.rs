@@ -4,9 +4,10 @@
 //! with APK Signing Block detection ([`ZipArchive::parse`]), entry
 //! alignment policy and padding math, 16 KB ELF64 audit, SHA-256/512
 //! chunked content digests, v2/v3 signing-block parsing and encoding,
-//! v2/v3 signature verification ([`verify_apk`]), PEM and JKS
-//! keystore loading ([`keystore::load_pem`],
-//! [`keystore::load_jks`]), private-key signing
+//! v2/v3 signature verification ([`verify_apk`]), PEM, JKS, and
+//! PKCS#12 keystore loading ([`keystore::load_pem`],
+//! [`keystore::load_jks`], [`keystore::load_pkcs12`]),
+//! private-key signing
 //! ([`signer::sign_apk`]), a zero-dependency DEFLATE codec with
 //! CRC-32 ([`deflate`]), and the workspace model with deterministic
 //! aligned repacking and runtime injection points
@@ -23,6 +24,7 @@ pub mod elf_audit;
 pub mod error;
 pub mod keystore;
 pub(crate) mod pbe;
+pub mod pkcs12;
 pub mod signer;
 pub mod signing_block;
 pub mod verify;

@@ -168,7 +168,7 @@ fn cbc_decrypt<F: Fn(&[u8]) -> Vec<u8>>(
         reason: "PBE ciphertext is not a whole number of blocks",
     };
     let block_len = iv.len();
-    if block_len == 0 || ciphertext.is_empty() || ciphertext.len() % block_len != 0 {
+    if block_len == 0 || ciphertext.is_empty() || !ciphertext.len().is_multiple_of(block_len) {
         return Err(bad);
     }
     let mut plain = Vec::with_capacity(ciphertext.len());
@@ -201,10 +201,18 @@ fn gf_inv(a: u8) -> u8 {
     if a == 0 {
         return 0;
     }
-    (1..=255u16)
-        .map(|candidate| candidate as u8)
-        .find(|&candidate| gf_mul(a, candidate) == 1)
-        .unwrap_or(0)
+    // a^254 is the multiplicative inverse in GF(2^8).
+    let mut result = 1u8;
+    let mut base = a;
+    let mut exponent = 254u16;
+    while exponent > 0 {
+        if exponent & 1 == 1 {
+            result = gf_mul(result, base);
+        }
+        base = gf_mul(base, base);
+        exponent >>= 1;
+    }
+    result
 }
 
 fn aes_sbox(byte: u8) -> u8 {
@@ -213,10 +221,16 @@ fn aes_sbox(byte: u8) -> u8 {
 }
 
 fn aes_inv_sbox(byte: u8) -> u8 {
-    (0..=255u16)
-        .map(|candidate| candidate as u8)
-        .find(|&candidate| aes_sbox(candidate) == byte)
-        .unwrap_or(0)
+    // Inverse S-box table, built once from the forward S-box.
+    static TABLE: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = [0u8; 256];
+        for candidate in 0..=255u16 {
+            table[aes_sbox(candidate as u8) as usize] = candidate as u8;
+        }
+        table
+    });
+    table[byte as usize]
 }
 
 struct AesKey {
@@ -236,10 +250,7 @@ impl AesKey {
             }
         };
         let rounds = nk + 6;
-        let mut words: Vec<[u8; 4]> = key
-            .chunks_exact(4)
-            .map(|chunk| [chunk[0], chunk[1], chunk[2], chunk[3]])
-            .collect();
+        let mut words: Vec<[u8; 4]> = key.as_chunks::<4>().0.to_vec();
         let mut rcon = 1u8;
         for i in nk..4 * (rounds + 1) {
             let mut temp = words[i - 1];
@@ -268,7 +279,9 @@ impl AesKey {
             ]);
         }
         let round_keys = words
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|group| {
                 let mut round_key = [0u8; 16];
                 for (column, word) in group.iter().enumerate() {
@@ -295,8 +308,7 @@ impl AesKey {
             let mut shifted = [0u8; 16];
             for row in 0..4 {
                 for column in 0..4 {
-                    shifted[column * 4 + row] =
-                        state[((column + 4 - row) % 4) * 4 + row];
+                    shifted[column * 4 + row] = state[((column + 4 - row) % 4) * 4 + row];
                 }
             }
             state = shifted;
@@ -354,9 +366,9 @@ pub(crate) fn aes_cbc_decrypt(
 // ---- DES / 3DES (decryption only, FIPS 46-3) ----
 
 const DES_IP: [usize; 64] = [
-    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6, 64,
-    56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53,
-    45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6,
+    64, 56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61,
+    53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
 ];
 const DES_FP: [usize; 64] = [
     40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30,
@@ -384,38 +396,38 @@ const DES_SHIFTS: [u32; 16] = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
 const DES_SBOX: [[u8; 64]; 8] = [
     [
         14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12,
-        11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9, 1,
-        7, 5, 11, 3, 14, 10, 0, 6, 13,
+        11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9,
+        1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
     ],
     [
         15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1,
-        10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15, 4,
-        2, 11, 6, 7, 12, 0, 5, 14, 9,
+        10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15,
+        4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
     ],
     [
-        10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14,
-        12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6, 9, 8, 7,
-        4, 15, 14, 3, 11, 5, 2, 12,
+        10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5,
+        14, 12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6,
+        9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12,
     ],
     [
-        7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12,
-        1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1, 13, 8,
-        9, 4, 5, 11, 12, 7, 2, 14,
+        7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2,
+        12, 1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1,
+        13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
     ],
     [
         2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15,
-        10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14, 2,
-        13, 6, 15, 0, 9, 10, 4, 5, 3,
+        10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14,
+        2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
     ],
     [
         12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13,
-        14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5, 15,
-        10, 11, 14, 1, 7, 6, 0, 8, 13,
+        14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5,
+        15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
     ],
     [
         4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5,
-        12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4, 10,
-        7, 9, 5, 0, 15, 14, 2, 3, 12,
+        12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4,
+        10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
     ],
     [
         13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6,
@@ -461,11 +473,11 @@ fn des_crypt_block(key: &[u8], block: &[u8], decrypt: bool) -> Vec<u8> {
         };
         let expanded = permute(right as u64, &DES_E, 32) ^ subkey;
         let mut substituted = 0u32;
-        for group in 0..8 {
+        for (group, sbox) in DES_SBOX.iter().enumerate() {
             let chunk = ((expanded >> (42 - group * 6)) & 0x3f) as usize;
             let row = ((chunk & 0x20) >> 4) | (chunk & 1);
             let column = (chunk >> 1) & 0x0f;
-            substituted = (substituted << 4) | DES_SBOX[group][row * 16 + column] as u32;
+            substituted = (substituted << 4) | sbox[row * 16 + column] as u32;
         }
         let f = permute(substituted as u64, &DES_P, 32) as u32;
         let next = left ^ f;
@@ -534,11 +546,13 @@ fn rc2_expand_key(key: &[u8], effective_bits: usize) -> [u16; 64] {
     let mut expanded = [0u8; 128];
     expanded[..key.len()].copy_from_slice(key);
     for i in key.len()..128 {
-        expanded[i] = RC2_PTABLE[(expanded[i - 1] as usize + expanded[i - key.len()] as usize) & 0xff];
+        expanded[i] =
+            RC2_PTABLE[(expanded[i - 1] as usize + expanded[i - key.len()] as usize) & 0xff];
     }
     let effective_bytes = effective_bits.div_ceil(8);
     let mask = 0xffu8 >> (effective_bytes * 8 - effective_bits);
-    expanded[128 - effective_bytes] = RC2_PTABLE[expanded[128 - effective_bytes] as usize & mask as usize];
+    expanded[128 - effective_bytes] =
+        RC2_PTABLE[expanded[128 - effective_bytes] as usize & mask as usize];
     for i in (0..128 - effective_bytes).rev() {
         expanded[i] = RC2_PTABLE[(expanded[i + 1] ^ expanded[i + effective_bytes]) as usize];
     }
@@ -682,7 +696,10 @@ mod tests {
         assert_ne!(key, pkcs12_kdf(HashKind::Sha1, 2, &password, &salt, 1, 24));
         // Longer than one digest exercises the I-update loop.
         let long = pkcs12_kdf(HashKind::Sha1, 1, &password, &salt, 2, 64);
-        assert_eq!(&long[..24], &pkcs12_kdf(HashKind::Sha1, 1, &password, &salt, 2, 24)[..]);
+        assert_eq!(
+            &long[..24],
+            &pkcs12_kdf(HashKind::Sha1, 1, &password, &salt, 2, 24)[..]
+        );
     }
 
     #[test]
@@ -724,11 +741,7 @@ mod tests {
         // Classic DES vector: key 0123456789abcdef, plaintext
         // "Now is t" (4e6f772069732074), ciphertext
         // 3fa40e8a984d4815.
-        let block = des_crypt_block(
-            &hex("0123456789abcdef"),
-            &hex("3fa40e8a984d4815"),
-            true,
-        );
+        let block = des_crypt_block(&hex("0123456789abcdef"), &hex("3fa40e8a984d4815"), true);
         assert_eq!(block, hex("4e6f772069732074"));
         // RFC 2268 RC2 vector: 8-byte key ff*8, effective 64 bits,
         // plaintext ff*8, ciphertext 278b27e42e2f0d49.

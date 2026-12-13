@@ -1,13 +1,14 @@
 //! Keystore loading and password sources, per `docs/shield-apk.md`
 //! section 5.
 //!
-//! Implemented: PEM certificate chain + unencrypted PKCS#8 / PKCS#1
-//! RSA private key, JKS v2 loading (SHA-1 integrity check and
-//! SunKeyProtector private-key decryption), and `env:` / `file:` /
-//! `pass:` password sources.
-//! Encrypted PKCS#8 and PKCS#12 containers are recognized and
-//! rejected with [`ApkError::UnsupportedKey`] until their work
-//! packages land; nothing here pretends to have loaded them.
+//! Implemented: PEM certificate chain + PKCS#8 / PKCS#1 RSA
+//! private key (including encrypted PKCS#8 via
+//! [`load_pem_with_password`]), JKS v2 loading (SHA-1 integrity
+//! check and SunKeyProtector private-key decryption), PKCS#12
+//! loading ([`load_pkcs12`], see [`crate::pkcs12`]), and `env:` /
+//! `file:` / `pass:` password sources. Unsupported key types and
+//! protection schemes are rejected with
+//! [`ApkError::UnsupportedKey`].
 //!
 //! Passwords and private-key bytes are never logged, and key
 //! material is overwritten on drop.
@@ -281,6 +282,17 @@ fn parse_pkcs8_rsa(der: &[u8]) -> Result<RsaPrivateKey, ApkError> {
 /// `PRIVATE KEY` (PKCS#8) or `RSA PRIVATE KEY` (PKCS#1) block.
 /// The key modulus must match the leaf certificate.
 pub fn load_pem(certificate_pem: &str, key_pem: &str) -> Result<SigningKey, ApkError> {
+    load_pem_with_password(certificate_pem, key_pem, None)
+}
+
+/// [`load_pem`] with a password for an `ENCRYPTED PRIVATE KEY`
+/// (encrypted PKCS#8) block. Without a password, an encrypted
+/// block is rejected with [`ApkError::UnsupportedKey`].
+pub fn load_pem_with_password(
+    certificate_pem: &str,
+    key_pem: &str,
+    key_password: Option<&[u8]>,
+) -> Result<SigningKey, ApkError> {
     let certificates: Vec<Vec<u8>> = parse_pem_blocks(certificate_pem)?
         .into_iter()
         .filter(|(label, _)| label == "CERTIFICATE")
@@ -299,9 +311,13 @@ pub fn load_pem(certificate_pem: &str, key_pem: &str) -> Result<SigningKey, ApkE
             "PRIVATE KEY" => private_key = Some(parse_pkcs8_rsa(der)?),
             "RSA PRIVATE KEY" => private_key = Some(parse_pkcs1_rsa(der)?),
             "ENCRYPTED PRIVATE KEY" => {
-                return Err(ApkError::UnsupportedKey {
-                    reason: "encrypted PKCS#8 keys are not supported yet",
-                })
+                let password = key_password.ok_or(ApkError::UnsupportedKey {
+                    reason: "encrypted PKCS#8 key requires a key password",
+                })?;
+                let mut plain = decrypt_encrypted_pkcs8(der, password)?;
+                let parsed = parse_pkcs8_rsa(&plain);
+                zeroize(&mut plain);
+                private_key = Some(parsed?);
             }
             _ => {}
         }
@@ -339,6 +355,102 @@ fn signing_key_from_parts(
         certificates,
         public_key_spki,
     })
+}
+
+/// Decrypt an `EncryptedPrivateKeyInfo` DER structure
+/// (SEQUENCE { algorithm, OCTET STRING }) to plain PKCS#8 bytes.
+/// The caller zeroizes the result after parsing.
+fn decrypt_encrypted_pkcs8(der: &[u8], password: &[u8]) -> Result<Vec<u8>, ApkError> {
+    let bad = ApkError::BadKeystore {
+        reason: "malformed EncryptedPrivateKeyInfo",
+    };
+    let (sequence, rest) = read_der(der).map_err(|_| bad.clone())?;
+    if sequence.tag != 0x30 || !rest.is_empty() {
+        return Err(bad);
+    }
+    let fields = der_children(sequence.content).map_err(|_| bad.clone())?;
+    if fields.len() != 2 || fields[1].tag != 0x04 {
+        return Err(bad);
+    }
+    crate::pkcs12::decrypt_pbe(&fields[0], password, fields[1].content).map_err(|error| match error
+    {
+        ApkError::BadKeystore { .. } => ApkError::BadKeystore {
+            reason: "encrypted PKCS#8 decryption failed (wrong key password or corrupted key)",
+        },
+        other => other,
+    })
+}
+
+/// Load a signing identity from a PKCS#12 container (spec
+/// section 5): verify the MAC with `store_password`, select a
+/// key bag by friendlyName `alias` (case-insensitive; `None`
+/// requires exactly one key bag), decrypt it with `key_password`
+/// (defaults to the store password), and assemble the certificate
+/// chain leaf-first using localKeyId matching when present.
+pub fn load_pkcs12(
+    bytes: &[u8],
+    store_password: &[u8],
+    key_password: Option<&[u8]>,
+    alias: Option<&str>,
+) -> Result<SigningKey, ApkError> {
+    let mut contents = crate::pkcs12::parse_pkcs12(bytes, store_password, key_password)?;
+    let key_index = match alias {
+        Some(wanted) => contents
+            .key_bags
+            .iter()
+            .position(|bag| {
+                bag.alias
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+            })
+            .ok_or(ApkError::BadKeystore {
+                reason: "no PKCS#12 key bag with the requested alias",
+            })?,
+        None => match contents.key_bags.len() {
+            1 => 0,
+            0 => {
+                return Err(ApkError::BadKeystore {
+                    reason: "PKCS#12 contains no private key bag",
+                })
+            }
+            _ => {
+                return Err(ApkError::BadKeystore {
+                    reason: "PKCS#12 contains multiple private key bags; an alias is required",
+                })
+            }
+        },
+    };
+    let key_bag = contents.key_bags.swap_remove(key_index);
+    let private_key = parse_pkcs8_rsa(&key_bag.private_key_der);
+
+    // Leaf first: the cert bag sharing the key bag's localKeyId
+    // (or alias, when no localKeyId is present) leads the chain;
+    // remaining cert bags follow in container order.
+    let leaf_index = contents.cert_bags.iter().position(|cert| {
+        match (&key_bag.local_key_id, &cert.local_key_id) {
+            (Some(key_id), Some(cert_id)) => key_id == cert_id,
+            _ => match (&key_bag.alias, &cert.alias) {
+                (Some(key_alias), Some(cert_alias)) => key_alias.eq_ignore_ascii_case(cert_alias),
+                _ => false,
+            },
+        }
+    });
+    let mut certificates = Vec::with_capacity(contents.cert_bags.len());
+    if let Some(index) = leaf_index {
+        certificates.push(contents.cert_bags.swap_remove(index).certificate_der);
+    }
+    certificates.extend(
+        contents
+            .cert_bags
+            .into_iter()
+            .map(|cert| cert.certificate_der),
+    );
+    if certificates.is_empty() {
+        return Err(ApkError::BadKeystore {
+            reason: "PKCS#12 contains no certificate bag",
+        });
+    }
+    signing_key_from_parts(private_key?, certificates)
 }
 
 // ---- JKS v2 container ----
@@ -690,6 +802,24 @@ pub(crate) mod test_support {
     // Generated with an independent JKS writer around the PEM
     // fixtures above. Never use for real signing.
     pub const TEST_JKS_B64: &str = include_str!("test_fixtures/test.jks.b64.txt");
+    // Test-only PKCS#12 stores (base64 text; `*.p12` is gitignored
+    // and snapshot pushes are text-only), generated with OpenSSL
+    // around the PEM fixtures above. Store/key password
+    // `shield-store-pass`, key alias `shield-test`. The modern
+    // store uses PBES2/PBKDF2-HMAC-SHA256/AES-256-CBC with a
+    // SHA-256 MAC; the legacy store uses pbeWithSHA1And40BitRC2-CBC
+    // cert protection, pbeWithSHA1And3-KeyTripleDES-CBC key
+    // protection, and a SHA-1 MAC. Never use for real signing.
+    pub const TEST_P12_B64: &str = include_str!("test_fixtures/test.p12.b64.txt");
+    pub const TEST_P12_LEGACY_B64: &str = include_str!("test_fixtures/test-legacy.p12.b64.txt");
+
+    pub fn test_p12_bytes() -> Vec<u8> {
+        super::base64_decode(TEST_P12_B64).unwrap()
+    }
+
+    pub fn test_p12_legacy_bytes() -> Vec<u8> {
+        super::base64_decode(TEST_P12_LEGACY_B64).unwrap()
+    }
 
     pub fn test_jks_bytes() -> Vec<u8> {
         super::base64_decode(TEST_JKS_B64).unwrap()
@@ -830,6 +960,65 @@ mod tests {
         assert!(decode_modified_utf8(&[0x00]).is_err());
         assert!(decode_modified_utf8(&[0xf0, 0x9f, 0x98, 0x80]).is_err());
         assert!(decode_modified_utf8(&[0xc3]).is_err());
+    }
+
+    #[test]
+    fn loads_encrypted_pkcs8_pem() {
+        // Fixture password is `shield-key-pass` (PBES2/PBKDF2-
+        // HMAC-SHA256/AES-256-CBC).
+        let key = load_pem_with_password(
+            TEST_CERT_PEM,
+            TEST_KEY_ENCRYPTED_PEM,
+            Some(b"shield-key-pass"),
+        )
+        .unwrap();
+        let pem_key = load_pem(TEST_CERT_PEM, TEST_KEY_PKCS8_PEM).unwrap();
+        assert_eq!(key.private_key.modulus, pem_key.private_key.modulus);
+        // Wrong password fails decryption; no password is an
+        // explicit UnsupportedKey, never a silent skip.
+        assert!(
+            load_pem_with_password(TEST_CERT_PEM, TEST_KEY_ENCRYPTED_PEM, Some(b"wrong")).is_err()
+        );
+        assert!(matches!(
+            load_pem(TEST_CERT_PEM, TEST_KEY_ENCRYPTED_PEM),
+            Err(ApkError::UnsupportedKey { .. })
+        ));
+    }
+
+    #[test]
+    fn loads_pkcs12_modern_and_legacy() {
+        for bytes in [test_p12_bytes(), test_p12_legacy_bytes()] {
+            let key = load_pkcs12(&bytes, b"shield-store-pass", None, Some("SHIELD-TEST")).unwrap();
+            assert_eq!(key.private_key.modulus.len(), 256);
+            assert_eq!(key.certificates.len(), 1);
+            let pem_key = load_pem(TEST_CERT_PEM, TEST_KEY_PKCS8_PEM).unwrap();
+            assert_eq!(key.private_key.modulus, pem_key.private_key.modulus);
+            assert_eq!(key.certificates, pem_key.certificates);
+            // No alias: exactly one key bag, so it is selected.
+            let key = load_pkcs12(&bytes, b"shield-store-pass", None, None).unwrap();
+            assert_eq!(key.private_key.modulus.len(), 256);
+        }
+    }
+
+    #[test]
+    fn rejects_pkcs12_wrong_password_alias_and_tamper() {
+        for bytes in [test_p12_bytes(), test_p12_legacy_bytes()] {
+            // Wrong store password fails the MAC check.
+            assert!(matches!(
+                load_pkcs12(&bytes, b"wrong", None, None),
+                Err(ApkError::BadKeystore { .. })
+            ));
+            // Unknown alias.
+            assert!(load_pkcs12(&bytes, b"shield-store-pass", None, Some("missing")).is_err());
+            // Tampering anywhere in the AuthenticatedSafe breaks
+            // the MAC (offset 40 is inside the content).
+            let mut tampered = bytes.clone();
+            tampered[40] ^= 1;
+            assert!(load_pkcs12(&tampered, b"shield-store-pass", None, None).is_err());
+            // Truncation is rejected.
+            assert!(load_pkcs12(&bytes[..60], b"shield-store-pass", None, None).is_err());
+        }
+        assert!(load_pkcs12(b"not a keystore", b"x", None, None).is_err());
     }
 
     #[test]

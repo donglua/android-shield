@@ -4,6 +4,7 @@
 
 use crate::error::ApkError;
 
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct DerElement<'a> {
     pub tag: u8,
     /// Full TLV bytes.
@@ -146,13 +147,15 @@ pub(crate) fn der_string(element: &DerElement<'_>) -> Result<String, ApkError> {
             .map_err(|_| bad),
         0x14 => Ok(element.content.iter().map(|&b| b as char).collect()),
         0x1e => {
-            if element.content.len() % 2 != 0 {
+            if !element.content.len().is_multiple_of(2) {
                 return Err(bad);
             }
             let units: Vec<u16> = element
                 .content
-                .chunks_exact(2)
-                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
                 .collect();
             String::from_utf16(&units).map_err(|_| bad)
         }

@@ -215,9 +215,9 @@ fn strip_signing_block(bytes: &[u8]) -> Result<Vec<u8>, ApkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keystore::load_jks;
     use crate::keystore::load_pem;
     use crate::keystore::test_support::*;
+    use crate::keystore::{load_jks, load_pkcs12};
     use crate::verify::verify_apk;
     use crate::zip_reader::test_support::build_zip;
 
@@ -272,6 +272,23 @@ mod tests {
             .unwrap();
         tampered[at] ^= 1;
         assert!(verify_apk(&tampered, None).is_err());
+    }
+
+    #[test]
+    fn sign_with_pkcs12_key_end_to_end() {
+        for bytes in [test_p12_bytes(), test_p12_legacy_bytes()] {
+            let key = load_pkcs12(&bytes, b"shield-store-pass", None, Some("shield-test")).unwrap();
+            let signed = sign_apk(&unsigned_apk(), &key, &SignOptions::default()).unwrap();
+            let report = verify_apk(&signed, None).unwrap();
+            assert_eq!((report.v2_signers, report.v3_signers), (1, 1));
+            let mut tampered = signed.clone();
+            let at = tampered
+                .windows(9)
+                .position(|window| window == b"dex-bytes")
+                .unwrap();
+            tampered[at] ^= 1;
+            assert!(verify_apk(&tampered, None).is_err());
+        }
     }
 
     #[test]
