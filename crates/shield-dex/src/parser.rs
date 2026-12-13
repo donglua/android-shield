@@ -1282,6 +1282,19 @@ mod tests {
     }
 
     #[test]
+    fn string_data_tolerates_unpaired_surrogate() {
+        // utf16_size 1, lone high surrogate D83D in three-byte MUTF-8
+        // form, NUL terminator. Real-world DEX files contain such
+        // strings; parsing must not fail, and the raw bytes are kept
+        // for round-tripping while the decoded value is lossy.
+        let bytes = [0x01, 0xed, 0xa0, 0xbd, 0x00];
+        let string = parse_string_data(&bytes, 0).unwrap();
+        assert_eq!(string.utf16_size, 1);
+        assert_eq!(string.mutf8, [0xed, 0xa0, 0xbd]);
+        assert_eq!(string.value, "\u{fffd}");
+    }
+
+    #[test]
     fn rejects_version_41() {
         assert_eq!(
             DexFile::parse(&minimal_dex(41)),

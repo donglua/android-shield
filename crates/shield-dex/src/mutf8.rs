@@ -19,9 +19,6 @@ pub enum Mutf8Error {
     /// Byte sequence is not valid MUTF-8 (bad lead/continuation byte, raw
     /// NUL, overlong form other than `0xC0 0x80`, or a four-byte sequence).
     Invalid,
-    /// A surrogate code unit has no matching partner, so the string cannot
-    /// be represented as a Rust `String`.
-    UnpairedSurrogate,
 }
 
 impl fmt::Display for Mutf8Error {
@@ -29,7 +26,6 @@ impl fmt::Display for Mutf8Error {
         match self {
             Mutf8Error::Truncated => write!(f, "truncated MUTF-8 sequence"),
             Mutf8Error::Invalid => write!(f, "invalid MUTF-8 sequence"),
-            Mutf8Error::UnpairedSurrogate => write!(f, "unpaired UTF-16 surrogate in MUTF-8"),
         }
     }
 }
@@ -131,11 +127,19 @@ pub fn decode_utf16_units(bytes: &[u8]) -> Result<Vec<u16>, Mutf8Error> {
 
 /// Decode MUTF-8 bytes into a Rust `String`.
 ///
-/// Unpaired surrogates are rejected because they have no `char`
-/// representation; use [`decode_utf16_units`] when the raw units matter.
+/// A well-formed surrogate pair combines into its supplementary
+/// character. An unpaired surrogate has no `char` representation, so it
+/// decodes as U+FFFD instead of failing: Java strings are UTF-16 code
+/// unit sequences and real-world DEX files do contain lone surrogates
+/// (for example in obfuscated string constants), which the runtime
+/// tolerates. The raw MUTF-8 bytes remain the source of truth for
+/// round-tripping; this decoded form is only for inspection and
+/// matching. Use [`decode_utf16_units`] when the raw units matter.
 pub fn decode_mutf8(bytes: &[u8]) -> Result<String, Mutf8Error> {
     let units = decode_utf16_units(bytes)?;
-    String::from_utf16(&units).map_err(|_| Mutf8Error::UnpairedSurrogate)
+    Ok(char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect())
 }
 
 /// Number of UTF-16 code units in a MUTF-8 byte string (the `utf16_size`
@@ -231,14 +235,27 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_unpaired_surrogate() {
-        // Lone high surrogate D83D.
-        assert_eq!(
-            decode_mutf8(&[0xed, 0xa0, 0xbd]),
-            Err(Mutf8Error::UnpairedSurrogate)
-        );
-        // The raw units remain available.
+    fn decode_tolerates_unpaired_surrogates() {
+        // Lone high surrogate D83D and lone low surrogate DE00 each
+        // decode as U+FFFD; the raw units remain available.
+        assert_eq!(decode_mutf8(&[0xed, 0xa0, 0xbd]).unwrap(), "\u{fffd}");
+        assert_eq!(decode_mutf8(&[0xed, 0xb8, 0x80]).unwrap(), "\u{fffd}");
         assert_eq!(decode_utf16_units(&[0xed, 0xa0, 0xbd]).unwrap(), [0xd83d]);
+        assert_eq!(utf16_len(&[0xed, 0xa0, 0xbd]).unwrap(), 1);
+
+        // Unpaired surrogates inside otherwise valid text, including a
+        // high surrogate followed by a non-surrogate and a reversed pair.
+        let mut bytes = encode_mutf8("a");
+        bytes.extend_from_slice(&[0xed, 0xa0, 0xbd]); // lone D83D
+        bytes.extend_from_slice(&encode_mutf8("b"));
+        bytes.extend_from_slice(&[0xed, 0xb8, 0x80, 0xed, 0xa0, 0xbd]); // DE00 D83D
+        assert_eq!(decode_mutf8(&bytes).unwrap(), "a\u{fffd}b\u{fffd}\u{fffd}");
+
+        // A well-formed pair still combines into the supplementary
+        // character, even next to an unpaired surrogate.
+        let mut bytes = encode_mutf8("\u{1f600}");
+        bytes.extend_from_slice(&[0xed, 0xa0, 0xbd]);
+        assert_eq!(decode_mutf8(&bytes).unwrap(), "\u{1f600}\u{fffd}");
     }
 
     #[test]

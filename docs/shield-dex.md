@@ -38,6 +38,7 @@ crates/shield-dex/src/
 | :--- | :--- | :--- |
 | **Header 校验值** | `checksum` = Adler-32(`bytes[12..]`)；`signature` = SHA-1(`bytes[32..]`) | 序列化收尾阶段先算 SHA-1 再算 Adler-32 回填 |
 | **`string_ids` 排序** | 按解码后的 **UTF-16 码元序**升序排列（非标准 UTF-8 字节序；`U+0000` 编码为 `0xC0 0x80`，增补字符按代理对比较） | `mutf8.rs` 实现 `cmp_mutf8_utf16()`，统一用于全部字符串排序 |
+| **未配对代理** | Java 字符串是 UTF-16 码元序列，真实 DEX 中可出现未配对代理（如混淆字符串常量），运行时容忍 | 解码为 Rust `String` 时未配对代理以 U+FFFD 容错、不整包失败；原始 MUTF-8 字节为往返依据，重映射按原始字节去重，避免与真实 U+FFFD 或另一未配对代理合并改写 |
 | **`type_ids` 排序** | 按 `descriptor_idx` 升序，禁止重复 | 重映射后排序去重 |
 | **`proto_ids` 排序** | 按 `(return_type_idx, parameters_type_list)` 字典序（空参数列表排在非空之前） | 显式实现全序比较，自动合并相同 `type_list` |
 | **`field_ids` 排序** | 按 `(class_idx, name_idx, type_idx)` 升序 | 重映射后排序并产出 `field_remap` |

@@ -269,8 +269,11 @@ struct Tables {
 
 fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, RemapError> {
     // Collect descriptor-level identities for every table.
-    let mut string_values: BTreeSet<String> = dex.strings.iter().map(|s| s.value.clone()).collect();
-    string_values.extend(additions.strings.iter().cloned());
+    // Only strings introduced by additions and symbol specs are collected
+    // by value here; existing DEX strings are carried over by their raw
+    // MUTF-8 bytes below, because the decoded value is lossy for unpaired
+    // surrogates and must not merge or rewrite distinct raw strings.
+    let mut string_values: BTreeSet<String> = additions.strings.iter().cloned().collect();
 
     let mut type_descriptors: BTreeSet<String> = dex
         .types
@@ -356,40 +359,52 @@ fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, Re
     }
 
     // Strings sort by UTF-16 code-unit order of their MUTF-8 form.
-    let existing: HashMap<&str, &StringId> =
-        dex.strings.iter().map(|s| (s.value.as_str(), s)).collect();
-    let mut sorted_strings: Vec<String> = string_values.into_iter().collect();
-    let mut encoded: HashMap<String, Vec<u8>> = HashMap::new();
-    for value in &sorted_strings {
-        encoded.insert(
-            value.clone(),
-            existing
-                .get(value.as_str())
-                .map(|s| s.mutf8.clone())
-                .unwrap_or_else(|| encode_mutf8(value)),
-        );
+    // Identity is the raw MUTF-8 bytes: existing strings keep theirs
+    // verbatim (including any unpaired surrogates, whose decoded value
+    // is lossy), and value-introduced strings enter by their encoding.
+    let mut entries: HashMap<Vec<u8>, StringId> = HashMap::new();
+    for string in &dex.strings {
+        entries
+            .entry(string.mutf8.clone())
+            .or_insert_with(|| StringId {
+                data_offset: 0,
+                utf16_size: string.utf16_size,
+                mutf8: string.mutf8.clone(),
+                value: string.value.clone(),
+            });
     }
-    sorted_strings.sort_by(|a, b| {
-        cmp_mutf8_utf16(&encoded[a], &encoded[b]).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let string_index: HashMap<&str, u32> = sorted_strings
-        .iter()
-        .enumerate()
-        .map(|(i, value)| (value.as_str(), i as u32))
-        .collect();
-    let strings: Vec<StringId> = sorted_strings
-        .iter()
-        .map(|value| StringId {
+    for value in &string_values {
+        let mutf8 = encode_mutf8(value);
+        entries.entry(mutf8.clone()).or_insert_with(|| StringId {
             data_offset: 0,
             utf16_size: value.encode_utf16().count() as u32,
-            mutf8: encoded[value].clone(),
+            mutf8,
             value: value.clone(),
+        });
+    }
+    let mut strings: Vec<StringId> = entries.into_values().collect();
+    strings
+        .sort_by(|a, b| cmp_mutf8_utf16(&a.mutf8, &b.mutf8).unwrap_or(std::cmp::Ordering::Equal));
+    let index_by_mutf8: HashMap<&[u8], u32> = strings
+        .iter()
+        .enumerate()
+        .map(|(i, string)| (string.mutf8.as_slice(), i as u32))
+        .collect();
+    // Value lookups (descriptors, names, shorties) resolve through the
+    // canonical encoding of the value.
+    let string_index: HashMap<String, u32> = string_values
+        .iter()
+        .map(|value| {
+            (
+                value.clone(),
+                index_by_mutf8[encode_mutf8(value).as_slice()],
+            )
         })
         .collect();
     let string_remap: Vec<u32> = dex
         .strings
         .iter()
-        .map(|s| string_index[s.value.as_str()])
+        .map(|s| index_by_mutf8[s.mutf8.as_slice()])
         .collect();
 
     // Types sort by descriptor string index.
@@ -1184,6 +1199,43 @@ mod tests {
             remap_dex(&dex, &additions).unwrap_err(),
             RemapError::DexIndexOverflow
         );
+    }
+
+    #[test]
+    fn unpaired_surrogate_strings_keep_raw_bytes_and_stay_distinct() {
+        // A lone high surrogate, a lone low surrogate, and a genuine
+        // U+FFFD all decode to the same lossy value; remapping must keep
+        // all three raw forms instead of merging them by value.
+        let mut dex = fixture();
+        let raw = |mutf8: Vec<u8>| StringId {
+            data_offset: 0,
+            utf16_size: 1,
+            mutf8,
+            value: "\u{fffd}".to_string(),
+        };
+        dex.strings.push(raw(vec![0xed, 0xa0, 0xbd])); // D83D
+        dex.strings.push(raw(vec![0xed, 0xb8, 0x80])); // DE00
+        dex.strings.push(string_id("\u{fffd}"));
+        let outcome = remap_dex(&dex, &SymbolAdditions::default()).unwrap();
+        let out = &outcome.dex;
+        assert_eq!(out.strings.len(), dex.strings.len());
+        for expected in [
+            vec![0xed, 0xa0, 0xbd],
+            vec![0xed, 0xb8, 0x80],
+            encode_mutf8("\u{fffd}"),
+        ] {
+            let found: Vec<&StringId> =
+                out.strings.iter().filter(|s| s.mutf8 == expected).collect();
+            assert_eq!(found.len(), 1, "raw form {expected:02x?} kept once");
+            assert_eq!(found[0].utf16_size, 1);
+        }
+        // Sort order still holds across the surrogate range.
+        for pair in out.strings.windows(2) {
+            assert_eq!(
+                cmp_mutf8_utf16(&pair[0].mutf8, &pair[1].mutf8).unwrap(),
+                std::cmp::Ordering::Less
+            );
+        }
     }
 
     #[test]
