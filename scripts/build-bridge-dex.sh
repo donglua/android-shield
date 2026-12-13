@@ -9,8 +9,18 @@
 #                      ANDROID_SDK); used to locate
 #                      platforms/android-<api>/android.jar and the
 #                      newest build-tools d8 when not overridden
-#   SHIELD_ANDROID_API Target API level, default 24 (minSdk floor)
-#   ANDROID_JAR        Explicit android.jar path override
+#   SHIELD_ANDROID_API Target API level, default 24 (minSdk floor).
+#                      Used as the d8 --min-api floor. The compile
+#                      android.jar is auto-selected from installed
+#                      platforms (exact match preferred, otherwise
+#                      the lowest installed API >= target, otherwise
+#                      the highest installed). Compiling against a
+#                      higher API is safe here: VmpRuntime only
+#                      references java.lang/java.io basics and no
+#                      android.* types, so no post-minSdk symbols
+#                      can leak in; d8 still emits for --min-api.
+#   ANDROID_JAR        Explicit android.jar path override (wins
+#                      over auto-selection)
 #   D8_BIN             Explicit d8 executable override
 #   SHIELD_OUT_DIR     Output directory, default dist/bridge
 #
@@ -43,13 +53,53 @@ for var in ANDROID_SDK_ROOT ANDROID_HOME ANDROID_SDK; do
 done
 [[ -n "$sdk_root" ]] && echo "note: SDK root from $sdk_source: $sdk_root"
 android_jar="${ANDROID_JAR:-}"
-if [[ -z "$android_jar" && -n "$sdk_root" ]]; then
-    android_jar="$sdk_root/platforms/android-$api/android.jar"
+if [[ -n "$android_jar" ]]; then
+    echo "note: android.jar from ANDROID_JAR: $android_jar"
+elif [[ -n "$sdk_root" ]]; then
+    # Auto-select from installed platforms: exact API preferred,
+    # otherwise lowest installed API >= target, otherwise highest
+    # installed. Non-numeric platform dirs (previews) are skipped.
+    best_ge=""
+    best_ge_api=""
+    best_any=""
+    best_any_api=""
+    for candidate in "$sdk_root"/platforms/android-*/android.jar; do
+        [[ -f "$candidate" ]] || continue
+        platform_dir="${candidate%/android.jar}"
+        platform_api="${platform_dir##*/android-}"
+        case "$platform_api" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if [[ "$platform_api" == "$api" ]]; then
+            best_ge="$candidate"
+            best_ge_api="$platform_api"
+            break
+        fi
+        if [[ "$platform_api" -gt "$api" ]]; then
+            if [[ -z "$best_ge_api" || "$platform_api" -lt "$best_ge_api" ]]; then
+                best_ge="$candidate"
+                best_ge_api="$platform_api"
+            fi
+        fi
+        if [[ -z "$best_any_api" || "$platform_api" -gt "$best_any_api" ]]; then
+            best_any="$candidate"
+            best_any_api="$platform_api"
+        fi
+    done
+    if [[ -n "$best_ge" ]]; then
+        android_jar="$best_ge"
+        echo "note: android.jar API $best_ge_api (target min-api $api): $android_jar"
+    elif [[ -n "$best_any" ]]; then
+        android_jar="$best_any"
+        echo "note: android.jar API $best_any_api below target min-api $api; bridge uses only basic java.* APIs: $android_jar"
+    fi
 fi
 if [[ -z "$android_jar" || ! -f "$android_jar" ]]; then
     echo "error: android.jar not found; searched:" >&2
-    echo "       ANDROID_JAR, and platforms/android-$api/android.jar under" >&2
+    echo "       ANDROID_JAR, and platforms/android-*/android.jar under" >&2
     echo "       ANDROID_SDK_ROOT, ANDROID_HOME, ANDROID_SDK" >&2
+    echo "       install a platform, e.g.:" >&2
+    echo "       sdkmanager \"platforms;android-$api\"" >&2
     exit 1
 fi
 
