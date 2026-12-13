@@ -57,6 +57,11 @@ pub enum ApkError {
     UnsupportedKey { reason: &'static str },
     /// Password source (`env:` / `file:` / `pass:`) could not be read.
     PasswordSource { reason: &'static str },
+    /// A DEFLATE stream is malformed or size-inconsistent.
+    BadDeflate { reason: &'static str },
+    /// Repacking input violates a workspace invariant (duplicate or
+    /// missing entry, unsupported compression, size overflow).
+    BadWorkspace { reason: &'static str },
 }
 
 impl fmt::Display for ApkError {
@@ -118,6 +123,12 @@ impl fmt::Display for ApkError {
             ApkError::UnsupportedKey { reason } => write!(f, "unsupported key: {reason}"),
             ApkError::PasswordSource { reason } => {
                 write!(f, "password source error: {reason}")
+            }
+            ApkError::BadDeflate { reason } => {
+                write!(f, "bad deflate stream: {reason}")
+            }
+            ApkError::BadWorkspace { reason } => {
+                write!(f, "bad APK workspace: {reason}")
             }
         }
     }

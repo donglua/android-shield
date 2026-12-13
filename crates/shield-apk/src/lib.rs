@@ -6,14 +6,16 @@
 //! chunked content digests, v2/v3 signing-block parsing and encoding,
 //! v2/v3 signature verification ([`verify_apk`]), PEM and JKS
 //! keystore loading ([`keystore::load_pem`],
-//! [`keystore::load_jks`]), and private-key signing
-//! ([`signer::sign_apk`]). Workspace injection and aligned
-//! repacking land in later work packages.
+//! [`keystore::load_jks`]), private-key signing
+//! ([`signer::sign_apk`]), and a zero-dependency DEFLATE codec with
+//! CRC-32 ([`deflate`]). Workspace injection and aligned repacking
+//! land in later work packages.
 
 #![forbid(unsafe_code)]
 
 pub mod align;
 pub(crate) mod bigint;
+pub mod deflate;
 pub(crate) mod der;
 pub mod digest;
 pub mod elf_audit;
