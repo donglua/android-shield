@@ -39,7 +39,7 @@ impl AbiFilter {
             "auto" => Ok(AbiFilter::Auto),
             "arm64-only" => Ok(AbiFilter::Arm64Only),
             _ => Err(ApkError::BadWorkspace {
-                reason: "abiFilter must be auto or arm64-only",
+                reason: "abiFilter must be auto or arm64-only".to_string(),
             }),
         }
     }
@@ -87,15 +87,18 @@ impl ApkWorkspace {
             let data = match entry.method {
                 CompressionMethod::Stored => raw.to_vec(),
                 CompressionMethod::Deflated => inflate(raw, entry.uncompressed_size as usize)?,
-                CompressionMethod::Other(_) => {
+                CompressionMethod::Other(method) => {
                     return Err(ApkError::BadWorkspace {
-                        reason: "entry uses an unsupported compression method",
+                        reason: format!(
+                            "entry {} uses unsupported compression method {method}",
+                            entry.name
+                        ),
                     })
                 }
             };
             if data.len() != entry.uncompressed_size as usize || crc32(&data) != entry.crc32 {
                 return Err(ApkError::BadWorkspace {
-                    reason: "entry CRC-32 or size mismatch",
+                    reason: format!("entry {} CRC-32 or size mismatch", entry.name),
                 });
             }
             if dex_index(&entry.name) == Some(1) {
@@ -156,7 +159,7 @@ impl ApkWorkspace {
             .iter_mut()
             .find(|entry| entry.name == name)
             .ok_or(ApkError::BadWorkspace {
-                reason: "cannot replace a missing entry",
+                reason: "cannot replace a missing entry".to_string(),
             })?;
         entry.data = data;
         Ok(())
@@ -236,7 +239,7 @@ impl ApkWorkspace {
         let mut injected = Vec::new();
         for abi in &targets {
             let bytes = library_for(abi).ok_or(ApkError::BadWorkspace {
-                reason: "no precompiled libshield.so for a required ABI",
+                reason: format!("no precompiled libshield.so for required ABI {abi}"),
             })?;
             let name = format!("lib/{abi}/{SHIELD_SO_NAME}");
             self.upsert_entry(&name, CompressionMethod::Stored, bytes);

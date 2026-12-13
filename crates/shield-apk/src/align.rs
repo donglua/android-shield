@@ -63,6 +63,33 @@ pub fn clean_extra<'a>(name: &str, extra: &'a [u8]) -> Result<&'a [u8], ApkError
     Ok(&extra[..offset])
 }
 
+/// ZIP64 extended information extra field ID.
+pub const EXTRA_ZIP64: u16 = 0x0001;
+
+/// Return `extra` with any ZIP64 TLV records removed. Repacking
+/// rewrites sizes and offsets in classic fields, so a retained ZIP64
+/// record would carry stale values that ZIP64-aware readers prefer
+/// over the corrected classic fields. Malformed tails are preserved
+/// here; [`clean_extra`] reports them on the local-header path.
+pub fn strip_zip64_extra(extra: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(extra.len());
+    let mut offset = 0;
+    while offset + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[offset], extra[offset + 1]]);
+        let size = u16::from_le_bytes([extra[offset + 2], extra[offset + 3]]) as usize;
+        let record_end = offset + 4 + size;
+        if record_end > extra.len() {
+            break;
+        }
+        if id != EXTRA_ZIP64 {
+            out.extend_from_slice(&extra[offset..record_end]);
+        }
+        offset = record_end;
+    }
+    out.extend_from_slice(&extra[offset..]);
+    out
+}
+
 /// Zero padding bytes to append to the local `extra` field so entry data
 /// starts at an `alignment` boundary:
 /// `pad = (A - (raw_data_offset % A)) % A`.
@@ -152,6 +179,19 @@ mod tests {
             clean_extra("a.so", &[0x55, 0x54, 0x09, 0x00, 0xAA]),
             Err(ApkError::BadExtraField { .. })
         ));
+    }
+
+    #[test]
+    fn strip_zip64_extra_removes_only_zip64_records() {
+        // ZIP64 record (id 0x0001, stale 8-byte size) + timestamp TLV.
+        let mut extra = vec![0x01, 0x00, 0x08, 0x00];
+        extra.extend_from_slice(&12345u64.to_le_bytes());
+        extra.extend_from_slice(&[0x55, 0x54, 0x01, 0x00, 0xAA]);
+        assert_eq!(
+            strip_zip64_extra(&extra),
+            vec![0x55, 0x54, 0x01, 0x00, 0xAA]
+        );
+        assert_eq!(strip_zip64_extra(&[]), Vec::<u8>::new());
     }
 
     #[test]

@@ -61,7 +61,7 @@ pub enum ApkError {
     BadDeflate { reason: &'static str },
     /// Repacking input violates a workspace invariant (duplicate or
     /// missing entry, unsupported compression, size overflow).
-    BadWorkspace { reason: &'static str },
+    BadWorkspace { reason: String },
 }
 
 impl fmt::Display for ApkError {

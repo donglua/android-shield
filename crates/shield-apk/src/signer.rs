@@ -193,8 +193,13 @@ pub fn sign_apk(
     out.extend_from_slice(&block);
     out.extend_from_slice(&unsigned[cd_offset..]);
     let new_eocd = eocd_offset + block.len();
-    out[new_eocd + 16..new_eocd + 20]
-        .copy_from_slice(&((cd_offset + block.len()) as u32).to_le_bytes());
+    let new_cd_offset = u32::try_from(cd_offset + block.len())
+        .ok()
+        .filter(|value| *value != u32::MAX)
+        .ok_or(ApkError::BadWorkspace {
+            reason: "signed archive exceeds classic ZIP limits".to_string(),
+        })?;
+    out[new_eocd + 16..new_eocd + 20].copy_from_slice(&new_cd_offset.to_le_bytes());
     Ok(out)
 }
 

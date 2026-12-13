@@ -9,11 +9,12 @@
 //! Signing Block is not written here; signing inserts it afterwards
 //! without moving any entry.
 
-use crate::align::{clean_extra, padding_needed, required_alignment};
+use crate::align::{clean_extra, padding_needed, required_alignment, strip_zip64_extra};
 use crate::deflate::{crc32, deflate};
 use crate::error::ApkError;
 use crate::zip_reader::{
-    CompressionMethod, CENTRAL_DIRECTORY_SIGNATURE, EOCD_SIGNATURE, LOCAL_FILE_HEADER_SIGNATURE,
+    dex_index, CompressionMethod, CENTRAL_DIRECTORY_SIGNATURE, EOCD_SIGNATURE,
+    LOCAL_FILE_HEADER_SIGNATURE,
 };
 
 /// Fixed DOS date/time: 1980-01-01 00:00:00, the ZIP epoch. Entry
@@ -61,9 +62,14 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
 }
 
 fn checked_u32(value: usize) -> Result<u32, ApkError> {
-    u32::try_from(value).map_err(|_| ApkError::BadWorkspace {
-        reason: "entry or archive size exceeds classic ZIP limits",
-    })
+    // 0xFFFF_FFFF is the ZIP64 sentinel, never a valid classic value:
+    // emitting it would produce an archive our own reader rejects.
+    if value >= u32::MAX as usize {
+        return Err(ApkError::BadWorkspace {
+            reason: "entry or archive size exceeds classic ZIP limits".to_string(),
+        });
+    }
+    Ok(value as u32)
 }
 
 /// Serialize entries into a complete unsigned ZIP/APK byte stream.
@@ -73,21 +79,21 @@ fn checked_u32(value: usize) -> Result<u32, ApkError> {
 /// and `DEFLATED`. Duplicate names and directory entries with
 /// payloads are workspace invariant violations.
 pub fn write_zip(entries: &[WriteEntry]) -> Result<Vec<u8>, ApkError> {
-    if entries.len() > u16::MAX as usize {
+    if entries.len() >= u16::MAX as usize {
         return Err(ApkError::BadWorkspace {
-            reason: "entry count exceeds classic ZIP limits",
+            reason: "entry count exceeds classic ZIP limits".to_string(),
         });
     }
     let mut seen = std::collections::HashSet::new();
     for entry in entries {
         if entry.name.is_empty() || !seen.insert(entry.name.as_str()) {
             return Err(ApkError::BadWorkspace {
-                reason: "empty or duplicate entry name",
+                reason: "empty or duplicate entry name".to_string(),
             });
         }
         if entry.name.ends_with('/') && !entry.data.is_empty() {
             return Err(ApkError::BadWorkspace {
-                reason: "directory entry carries a payload",
+                reason: "directory entry carries a payload".to_string(),
             });
         }
         if !matches!(
@@ -95,7 +101,7 @@ pub fn write_zip(entries: &[WriteEntry]) -> Result<Vec<u8>, ApkError> {
             CompressionMethod::Stored | CompressionMethod::Deflated
         ) {
             return Err(ApkError::BadWorkspace {
-                reason: "unsupported compression method for repacking",
+                reason: "unsupported compression method for repacking".to_string(),
             });
         }
         if entry.central_extra.len() > u16::MAX as usize
@@ -103,32 +109,47 @@ pub fn write_zip(entries: &[WriteEntry]) -> Result<Vec<u8>, ApkError> {
             || entry.name.len() > u16::MAX as usize
         {
             return Err(ApkError::BadWorkspace {
-                reason: "entry name or extra field exceeds classic ZIP limits",
+                reason: "entry name or extra field exceeds classic ZIP limits".to_string(),
             });
         }
     }
 
     let mut out = Vec::new();
     // (entry, crc, compressed size, local header offset)
-    let mut central: Vec<(&WriteEntry, u32, u32, u32)> = Vec::with_capacity(entries.len());
+    // (entry, effective method, crc, compressed size, local offset)
+    let mut central: Vec<(&WriteEntry, CompressionMethod, u32, u32, u32)> =
+        Vec::with_capacity(entries.len());
 
     for entry in entries {
-        let compressed = match entry.method {
-            CompressionMethod::Stored => entry.data.clone(),
-            CompressionMethod::Deflated => deflate(&entry.data),
+        // Incompressible payloads (already-compressed assets, media)
+        // fall back to STORED instead of growing under DEFLATE.
+        let (method, compressed) = match entry.method {
+            CompressionMethod::Stored => (CompressionMethod::Stored, entry.data.clone()),
+            CompressionMethod::Deflated => {
+                let compressed = deflate(&entry.data);
+                if compressed.len() >= entry.data.len()
+                    && !entry.data.is_empty()
+                    && dex_index(&entry.name).is_none()
+                {
+                    (CompressionMethod::Stored, entry.data.clone())
+                } else {
+                    (CompressionMethod::Deflated, compressed)
+                }
+            }
             CompressionMethod::Other(_) => unreachable!("checked above"),
         };
         let crc = crc32(&entry.data);
         let local_offset = checked_u32(out.len())?;
 
-        let clean_local = clean_extra(&entry.name, &entry.local_extra)?;
-        let alignment = required_alignment(&entry.name, entry.method);
+        let stripped_local = strip_zip64_extra(&entry.local_extra);
+        let clean_local = clean_extra(&entry.name, &stripped_local)?;
+        let alignment = required_alignment(&entry.name, method);
         let pad = padding_needed(&entry.name, out.len(), clean_local.len(), alignment)?;
 
         push_u32(&mut out, LOCAL_FILE_HEADER_SIGNATURE);
-        push_u16(&mut out, version_needed(entry.method));
+        push_u16(&mut out, version_needed(method));
         push_u16(&mut out, FLAG_UTF8);
-        push_u16(&mut out, entry.method.raw());
+        push_u16(&mut out, method.raw());
         push_u16(&mut out, DOS_TIME);
         push_u16(&mut out, DOS_DATE);
         push_u32(&mut out, crc);
@@ -142,30 +163,37 @@ pub fn write_zip(entries: &[WriteEntry]) -> Result<Vec<u8>, ApkError> {
         debug_assert!(alignment <= 1 || out.len() % alignment == 0);
         out.extend_from_slice(&compressed);
 
-        central.push((entry, crc, checked_u32(compressed.len())?, local_offset));
+        central.push((
+            entry,
+            method,
+            crc,
+            checked_u32(compressed.len())?,
+            local_offset,
+        ));
     }
 
     let cd_offset = checked_u32(out.len())?;
-    for (entry, crc, compressed_size, local_offset) in &central {
+    for (entry, method, crc, compressed_size, local_offset) in &central {
+        let central_extra = strip_zip64_extra(&entry.central_extra);
         push_u32(&mut out, CENTRAL_DIRECTORY_SIGNATURE);
-        push_u16(&mut out, version_needed(entry.method)); // version made by
-        push_u16(&mut out, version_needed(entry.method)); // version needed
+        push_u16(&mut out, version_needed(*method)); // version made by
+        push_u16(&mut out, version_needed(*method)); // version needed
         push_u16(&mut out, FLAG_UTF8);
-        push_u16(&mut out, entry.method.raw());
+        push_u16(&mut out, method.raw());
         push_u16(&mut out, DOS_TIME);
         push_u16(&mut out, DOS_DATE);
         push_u32(&mut out, *crc);
         push_u32(&mut out, *compressed_size);
         push_u32(&mut out, checked_u32(entry.data.len())?);
         push_u16(&mut out, entry.name.len() as u16);
-        push_u16(&mut out, entry.central_extra.len() as u16);
+        push_u16(&mut out, central_extra.len() as u16);
         push_u16(&mut out, 0); // comment length
         push_u16(&mut out, 0); // disk number start
         push_u16(&mut out, 0); // internal attributes
         push_u32(&mut out, 0); // external attributes
         push_u32(&mut out, *local_offset);
         out.extend_from_slice(entry.name.as_bytes());
-        out.extend_from_slice(&entry.central_extra);
+        out.extend_from_slice(&central_extra);
     }
     let cd_size = checked_u32(out.len())? - cd_offset;
 
