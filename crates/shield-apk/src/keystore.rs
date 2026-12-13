@@ -604,43 +604,54 @@ fn decode_modified_utf8(bytes: &[u8]) -> Result<String, ApkError> {
 }
 
 /// Parse a JKS v2 container and verify the trailing integrity
-/// digest `SHA-1(password || "Mighty Aphrodite" || body)` with
-/// password and phrase in Java `char[]` (UTF-16BE) encoding, per
-/// spec section 5. A wrong store password and a tampered body are
-/// indistinguishable and both fail here. Private keys stay
-/// SunKeyProtector-encrypted in the returned entries.
+/// digest, per spec section 5 and the OpenJDK `JavaKeyStore`
+/// algorithm: `SHA-1(password_utf16be || "Mighty Aphrodite" ||
+/// body)`, where the password uses Java `char[]` encoding (each
+/// UTF-16 code unit as two big-endian bytes) but the phrase is
+/// plain UTF-8 bytes. The digest covers the whole body (magic,
+/// version, count, entries) and is stored as the last 20 bytes.
+/// A wrong store password and a tampered body are
+/// indistinguishable and both fail the integrity check; format
+/// problems (magic, version) are reported separately before it.
+/// Private keys stay SunKeyProtector-encrypted in the returned
+/// entries.
 pub fn parse_jks(bytes: &[u8], store_password: &[u8]) -> Result<Vec<JksEntry>, ApkError> {
     if bytes.len() < 12 + 20 {
         return Err(ApkError::BadKeystore {
-            reason: "JKS file too short",
+            reason: "JKS file too short (not a JKS keystore)",
         });
     }
     let (body, stored_digest) = bytes.split_at(bytes.len() - 20);
-    let mut password = password_utf16be(store_password)?;
-    let mut preimage = password.clone();
-    preimage.extend_from_slice(&password_utf16be(JKS_INTEGRITY_PHRASE.as_bytes())?);
-    preimage.extend_from_slice(body);
-    let computed = sha1(&preimage);
-    zeroize(&mut password);
-    zeroize(&mut preimage);
-    if computed != stored_digest {
-        return Err(ApkError::BadKeystore {
-            reason: "JKS integrity check failed (wrong store password or corrupted file)",
-        });
-    }
 
+    // Format checks first, so an unsupported or non-JKS file is
+    // not misreported as a password problem.
     let mut reader = JksReader {
         bytes: body,
         offset: 0,
     };
     if reader.u32_be()? != JKS_MAGIC {
         return Err(ApkError::BadKeystore {
-            reason: "bad JKS magic",
+            reason: "bad JKS magic (not a JKS keystore)",
         });
     }
     if reader.u32_be()? != JKS_VERSION {
         return Err(ApkError::UnsupportedKey {
             reason: "only JKS version 2 is supported",
+        });
+    }
+
+    let mut password = password_utf16be(store_password)?;
+    let mut preimage = password.clone();
+    preimage.extend_from_slice(JKS_INTEGRITY_PHRASE.as_bytes());
+    preimage.extend_from_slice(body);
+    let computed = sha1(&preimage);
+    zeroize(&mut password);
+    zeroize(&mut preimage);
+    if computed != stored_digest {
+        return Err(ApkError::BadKeystore {
+            reason: "JKS integrity check failed: wrong store password \
+                     (or the file is corrupted); verify the password \
+                     with keytool -list",
         });
     }
     let count = reader.u32_be()?;
@@ -799,9 +810,14 @@ pub(crate) mod test_support {
     // snapshot pushes are text-only). Store password
     // `shield-store-pass`, key password `shield-key-pass`, private
     // key alias `shield-test`, trusted cert alias `shield-ca`.
-    // Generated with an independent JKS writer around the PEM
-    // fixtures above. Never use for real signing.
+    // Generated with an independent JKS writer following the
+    // OpenJDK JavaKeyStore algorithm around the PEM fixtures
+    // above (integrity digest: password in UTF-16BE, phrase in
+    // UTF-8). Never use for real signing.
     pub const TEST_JKS_B64: &str = include_str!("test_fixtures/test.jks.b64.txt");
+    // Same store with a non-ASCII (CJK) private key alias, as
+    // produced by keytool when the alias is not ASCII.
+    pub const TEST_JKS_CN_B64: &str = include_str!("test_fixtures/test-cn.jks.b64.txt");
     // Test-only PKCS#12 stores (base64 text; `*.p12` is gitignored
     // and snapshot pushes are text-only), generated with OpenSSL
     // around the PEM fixtures above. Store/key password
@@ -823,6 +839,10 @@ pub(crate) mod test_support {
 
     pub fn test_jks_bytes() -> Vec<u8> {
         super::base64_decode(TEST_JKS_B64).unwrap()
+    }
+
+    pub fn test_jks_cn_bytes() -> Vec<u8> {
+        super::base64_decode(TEST_JKS_CN_B64).unwrap()
     }
 }
 
@@ -914,6 +934,26 @@ mod tests {
         assert_eq!(key.certificates, pem_key.certificates);
 
         // No alias: exactly one private key entry, so it is selected.
+        let key = load_jks(&bytes, b"shield-store-pass", Some(b"shield-key-pass"), None).unwrap();
+        assert_eq!(key.private_key.modulus.len(), 256);
+    }
+
+    #[test]
+    fn loads_jks_with_non_ascii_alias() {
+        // keytool stores non-ASCII aliases as modified UTF-8; the
+        // integrity digest covers them as raw body bytes.
+        let bytes = test_jks_cn_bytes();
+        let entries = parse_jks(&bytes, b"shield-store-pass").unwrap();
+        assert_eq!(entries[0].alias(), "测试密钥");
+        let key = load_jks(
+            &bytes,
+            b"shield-store-pass",
+            Some(b"shield-key-pass"),
+            Some("测试密钥"),
+        )
+        .unwrap();
+        assert_eq!(key.private_key.modulus.len(), 256);
+        // No alias: the single private key entry is selected.
         let key = load_jks(&bytes, b"shield-store-pass", Some(b"shield-key-pass"), None).unwrap();
         assert_eq!(key.private_key.modulus.len(), 256);
     }
