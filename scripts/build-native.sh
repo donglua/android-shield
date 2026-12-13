@@ -4,6 +4,13 @@
 # page size so LOAD segments stay loadable on 16 KB page devices;
 # 32-bit output keeps the conventional 4 KB alignment.
 #
+# The runtime uses the C++ standard library (containers, string,
+# mutex), so the build selects ANDROID_STL=c++_static: libc++ is
+# linked statically and the injected .so carries no runtime
+# dependency on a libc++_shared.so the host app may not bundle.
+# ANDROID_STL=none/system provide no (or only minimal) STL headers
+# and fail on standard includes such as <array>.
+#
 # Environment:
 #   ANDROID_NDK_HOME   NDK root (or ANDROID_NDK_ROOT / NDK_HOME)
 #   SHIELD_ANDROID_API Target API level, default 24 (minSdk floor)
@@ -39,6 +46,19 @@ if [[ ! -f "$toolchain" ]]; then
     exit 1
 fi
 command -v cmake >/dev/null || { echo "error: cmake not on PATH" >&2; exit 1; }
+# Preflight: the NDK must ship libc++ headers (c++_static). NDK r19+
+# keeps them under the LLVM sysroot; older layouts used sources/.
+stl_header=""
+for candidate in \
+    "$ndk_home"/toolchains/llvm/prebuilt/*/sysroot/usr/include/c++/v1/array \
+    "$ndk_home/sources/cxx-stl/llvm-libc++/include/array"; do
+    [[ -f "$candidate" ]] && stl_header="$candidate" && break
+done
+if [[ -z "$stl_header" ]]; then
+    echo "error: libc++ headers not found under NDK: $ndk_home" >&2
+    echo "       ANDROID_NDK_HOME must point at a complete NDK (r21+ recommended)" >&2
+    exit 1
+fi
 
 build_abi() {
     local abi="$1" page_size="$2"
@@ -50,7 +70,7 @@ build_abi() {
         -DCMAKE_TOOLCHAIN_FILE="$toolchain"
         -DANDROID_ABI="$abi"
         -DANDROID_PLATFORM="android-$api"
-        -DANDROID_STL=none
+        -DANDROID_STL=c++_static
         -DCMAKE_BUILD_TYPE=Release
         "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=$page_size"
     )
@@ -66,6 +86,14 @@ build_abi() {
         printf '\ncmake --build %q --target shield\n' "$build_dir"
         printf 'install %q %q\n' "$build_dir/libshield.so" "$dest_dir/libshield.so"
         return
+    fi
+    # A build dir configured with a different STL keeps the old
+    # choice in CMakeCache.txt and ignores the new -D value;
+    # drop the cache so the toolchain reconfigures cleanly.
+    if [[ -f "$build_dir/CMakeCache.txt" ]] && \
+       ! grep -q '^ANDROID_STL[^=]*=c++_static$' "$build_dir/CMakeCache.txt"; then
+        echo "note: clearing stale CMake cache in $build_dir (STL changed)"
+        rm -rf "$build_dir/CMakeCache.txt" "$build_dir/CMakeFiles"
     fi
     cmake "${cmake_args[@]}"
     cmake --build "$build_dir" --target shield
