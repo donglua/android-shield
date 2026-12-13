@@ -1,0 +1,1198 @@
+//! The `protect` pipeline and the `inspect` / `verify` reports
+//! (`docs/architecture.md` sections 3-5, `docs/shield-apk.md`
+//! section 7).
+//!
+//! `protect` runs, in order: workspace load, per-DEX rule matching
+//! and eligibility, VMP lowering, SHLD container emission, stub
+//! replacement through index remapping, DEX serialization, payload
+//! injection, aligned repacking, v2/v3 signing, and self-verification
+//! of the signed output.
+//!
+//! Runtime injection points are explicit options: the precompiled
+//! bridge DEX and per-ABI `libshield.so` are supplied by the caller
+//! (`--bridge-dex`, `--native-lib-dir`). When they are absent the
+//! pipeline still produces a signed APK with stubs and payload, and
+//! the report records that the runtime pieces were not injected;
+//! such an APK is a pipeline artifact, not a runnable product.
+
+use std::fmt;
+
+use shield_apk::align::audit_alignment;
+use shield_apk::digest::{sha256, to_hex};
+use shield_apk::elf_audit::audit_elf64;
+use shield_apk::keystore::SigningKey;
+use shield_apk::signer::{sign_apk, SignOptions};
+use shield_apk::verify::verify_apk;
+use shield_apk::workspace::SHIELD_DAT_PATH;
+use shield_apk::{ApkError, ApkWorkspace, CompressionMethod, ZipArchive};
+use shield_core::shld::container::ShldHeader;
+use shield_core::shld::isa;
+use shield_core::shld::perm::OpcodePermutation;
+use shield_dex::extractor::{
+    lower_method, ExtractError, ExtractedMethod, FieldSig, IrOp, MethodSig, Signature, Symbols,
+};
+use shield_dex::model::DexFile;
+use shield_dex::remap::{bridge_symbol_additions, bridge_symbols, remap_dex};
+use shield_dex::rules::{
+    check_dex_features, check_eligibility, check_invoke_super_interface, estimate_stub_additions,
+    select_methods, IndexCapacity, R8Mapping, SelectedMethod, SkipReason,
+};
+use shield_dex::shld_emit::emit_container;
+use shield_dex::stub::{generate_stub, StubSpec};
+use shield_dex::writer::write_dex;
+
+use crate::config::Config;
+
+const ACC_STATIC: u32 = 0x0008;
+
+/// Pipeline failure. Messages never contain passwords or key material.
+#[derive(Debug)]
+pub enum PipelineError {
+    Apk(ApkError),
+    Message(String),
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PipelineError::Apk(e) => write!(f, "{e}"),
+            PipelineError::Message(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {}
+
+impl From<ApkError> for PipelineError {
+    fn from(e: ApkError) -> Self {
+        PipelineError::Apk(e)
+    }
+}
+
+fn message(text: impl Into<String>) -> PipelineError {
+    PipelineError::Message(text.into())
+}
+
+/// One protected method, as recorded in `report.json` and
+/// `vmp-mapping.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedMethod {
+    /// Global VMP method identifier (stub argument, method table index).
+    pub method_id: u32,
+    pub dex_entry: String,
+    pub class_name: String,
+    pub method_name: String,
+    pub params: String,
+    pub return_type: String,
+}
+
+/// One rule-matched method that was not virtualized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedMethod {
+    pub dex_entry: String,
+    pub class_name: String,
+    pub method_name: String,
+    pub params: String,
+    pub return_type: String,
+    pub reason: SkipReason,
+}
+
+/// Outcome of a `protect` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectReport {
+    pub protected: Vec<ProtectedMethod>,
+    pub skipped: Vec<SkippedMethod>,
+    /// Entry name the bridge DEX was appended as, when supplied.
+    pub bridge_dex_entry: Option<String>,
+    /// Injected `libshield.so` entry names (empty when no native
+    /// library directory was supplied).
+    pub injected_native_libraries: Vec<String>,
+    /// Whether `assets/shield.dat` was written (only when at least
+    /// one method was virtualized).
+    pub payload_injected: bool,
+    /// Leaf certificate SHA-256 of the signing identity.
+    pub signer_certificate_sha256: String,
+    /// Non-fatal observations (missing runtime pieces, ELF audit
+    /// findings on pre-existing libraries, ...).
+    pub warnings: Vec<String>,
+}
+
+/// Inputs to [`protect`].
+pub struct ProtectOptions<'a> {
+    pub config: &'a Config,
+    pub r8_mapping: Option<&'a R8Mapping>,
+    pub signing_key: &'a SigningKey,
+    /// Precompiled `vmp-bridge.dex` bytes, when available.
+    pub bridge_dex: Option<Vec<u8>>,
+    /// Precompiled `libshield.so` bytes by ABI name.
+    pub native_libraries: Vec<(String, Vec<u8>)>,
+    /// Deterministic seed for the opcode permutation, container
+    /// nonce/salt, and payload key derivation. `None` draws from the
+    /// operating system; tests pin a seed for reproducibility.
+    pub seed: Option<u64>,
+}
+
+/// A method that survived eligibility and lowering, awaiting stub
+/// replacement in its DEX.
+struct PendingMethod {
+    selected: SelectedMethod,
+    extracted: ExtractedMethod,
+    method_id: u32,
+}
+
+/// Symbol view over several DEX files with per-DEX index offsets, so
+/// methods from every DEX emit into one SHLD container. IR indices
+/// are shifted by the owning DEX offset before emission.
+struct MergedSymbols<'a> {
+    dexes: Vec<&'a DexFile>,
+    string_offsets: Vec<u32>,
+    type_offsets: Vec<u32>,
+    field_offsets: Vec<u32>,
+    method_offsets: Vec<u32>,
+}
+
+impl<'a> MergedSymbols<'a> {
+    fn new(dexes: Vec<&'a DexFile>) -> Self {
+        let offsets = |sizes: Vec<usize>| {
+            let mut out = Vec::with_capacity(sizes.len());
+            let mut total = 0u32;
+            for size in sizes {
+                out.push(total);
+                total += size as u32;
+            }
+            out
+        };
+        MergedSymbols {
+            string_offsets: offsets(dexes.iter().map(|d| d.strings.len()).collect()),
+            type_offsets: offsets(dexes.iter().map(|d| d.types.len()).collect()),
+            field_offsets: offsets(dexes.iter().map(|d| d.fields.len()).collect()),
+            method_offsets: offsets(dexes.iter().map(|d| d.methods.len()).collect()),
+            dexes,
+        }
+    }
+
+    fn locate<'b, T>(
+        &'b self,
+        offsets: &[u32],
+        index: u32,
+        pick: impl Fn(&'a DexFile, u32) -> Option<T>,
+    ) -> Option<T> {
+        // The owning DEX is the last one whose offset is <= index and
+        // whose table actually contains the shifted index.
+        for (i, dex) in self.dexes.iter().enumerate().rev() {
+            if index >= offsets[i] {
+                if let Some(value) = pick(dex, index - offsets[i]) {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Symbols for MergedSymbols<'_> {
+    fn method(&self, method_idx: u32) -> Option<MethodSig> {
+        self.locate(&self.method_offsets, method_idx, |dex, idx| {
+            Symbols::method(dex, idx)
+        })
+    }
+    fn type_descriptor(&self, type_idx: u32) -> Option<String> {
+        self.locate(&self.type_offsets, type_idx, |dex, idx| {
+            Symbols::type_descriptor(dex, idx)
+        })
+    }
+    fn field_descriptor(&self, field_idx: u32) -> Option<String> {
+        self.locate(&self.field_offsets, field_idx, |dex, idx| {
+            Symbols::field_descriptor(dex, idx)
+        })
+    }
+    fn field(&self, field_idx: u32) -> Option<FieldSig> {
+        self.locate(&self.field_offsets, field_idx, |dex, idx| {
+            Symbols::field(dex, idx)
+        })
+    }
+    fn string_value(&self, string_idx: u32) -> Option<String> {
+        self.locate(&self.string_offsets, string_idx, |dex, idx| {
+            Symbols::string_value(dex, idx)
+        })
+    }
+}
+
+/// Shift every DEX index inside a lowered method by its DEX offsets.
+fn shift_indices(method: &mut ExtractedMethod, symbols: &MergedSymbols, dex_index: usize) {
+    let (s, t, f, m) = (
+        symbols.string_offsets[dex_index],
+        symbols.type_offsets[dex_index],
+        symbols.field_offsets[dex_index],
+        symbols.method_offsets[dex_index],
+    );
+    for instr in &mut method.instrs {
+        match &mut instr.op {
+            IrOp::ConstString { string_idx, .. } => *string_idx += s,
+            IrOp::ConstClass { type_idx, .. }
+            | IrOp::NewInstance { type_idx, .. }
+            | IrOp::CheckCast { type_idx, .. }
+            | IrOp::InstanceOf { type_idx, .. }
+            | IrOp::NewArray { type_idx, .. }
+            | IrOp::FilledNewArray { type_idx, .. } => *type_idx += t,
+            IrOp::NewObject {
+                type_idx,
+                method_idx,
+                ..
+            } => {
+                *type_idx += t;
+                *method_idx += m;
+            }
+            IrOp::FieldGet { field_idx, .. } | IrOp::FieldPut { field_idx, .. } => {
+                *field_idx += f;
+            }
+            IrOp::Invoke { method_idx, .. } => *method_idx += m,
+            _ => {}
+        }
+    }
+    for try_item in &mut method.tries {
+        if let Some(type_idx) = &mut try_item.catch_type_idx {
+            *type_idx += t;
+        }
+    }
+}
+
+/// Split a parameter descriptor list `(ILjava/lang/String;[B)` into
+/// individual descriptors.
+fn split_params(params: &str) -> Vec<String> {
+    let inner = params.trim_start_matches('(').trim_end_matches(')');
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while !rest.is_empty() {
+        let mut end = 0;
+        let bytes = rest.as_bytes();
+        while end < bytes.len() && bytes[end] == b'[' {
+            end += 1;
+        }
+        if end < bytes.len() && bytes[end] == b'L' {
+            match rest[end..].find(';') {
+                Some(semi) => end += semi + 1,
+                None => break,
+            }
+        } else {
+            end += 1;
+        }
+        out.push(rest[..end].to_string());
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn random_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if file.read_exact(&mut buf).is_ok() {
+            return u64::from_le_bytes(buf);
+        }
+    }
+    // Fallback: time and pid. Only reached where /dev/urandom is
+    // unavailable; the permutation/nonce are not key material.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15
+}
+
+/// SplitMix64 stream for deterministic derivation from one seed.
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Payload key derivation for fast mode. The architecture derives the
+/// session key from a root key embedded in the precompiled
+/// `libshield.so`, the container salt, and the signing certificate
+/// digest. The runtime library is not built yet, so the root-key
+/// input is a fixed domain separator: this keeps the container
+/// format and derivation shape stable for the runtime work package,
+/// and the report states plainly that the payload is not yet bound
+/// to a runtime-held secret.
+fn derive_payload_key(salt: &[u8; 4], certificate_sha256: &[u8; 32]) -> [u8; 32] {
+    let mut material = Vec::new();
+    material.extend_from_slice(b"android-shield/fast-mode/v1");
+    material.extend_from_slice(salt);
+    material.extend_from_slice(certificate_sha256);
+    sha256(&material)
+}
+
+/// Run the full protection pipeline over `input` APK bytes and
+/// return the signed output plus its report.
+pub fn protect(
+    input: &[u8],
+    options: &ProtectOptions,
+) -> Result<(Vec<u8>, ProtectReport), PipelineError> {
+    let config = options.config;
+    let mut workspace = ApkWorkspace::load(input)?;
+    let mut report = ProtectReport {
+        protected: Vec::new(),
+        skipped: Vec::new(),
+        bridge_dex_entry: None,
+        injected_native_libraries: Vec::new(),
+        payload_injected: false,
+        signer_certificate_sha256: options
+            .signing_key
+            .certificates
+            .first()
+            .map(|cert| to_hex(&sha256(cert)))
+            .unwrap_or_default(),
+        warnings: Vec::new(),
+    };
+
+    // Pass 1+2 per DEX: select, check eligibility, lower.
+    let dex_names = workspace.dex_entry_names();
+    let mut dex_files: Vec<DexFile> = Vec::new();
+    for name in &dex_names {
+        let entry = workspace
+            .entry(name)
+            .expect("dex entry listed by workspace");
+        let dex = DexFile::parse(&entry.data)
+            .map_err(|e| message(format!("{name}: cannot parse DEX: {e}")))?;
+        dex_files.push(dex);
+    }
+
+    let mut pending: Vec<Vec<PendingMethod>> = Vec::new();
+    let mut next_method_id: u32 = 0;
+    if config.vmp_enabled {
+        for (dex_index, dex) in dex_files.iter().enumerate() {
+            let dex_entry = &dex_names[dex_index];
+            let selected = select_methods(dex, &config.rules, options.r8_mapping);
+            let mut dex_pending = Vec::new();
+            // Whole-DEX gates: unsupported features and 64K capacity
+            // skip every selected method in this DEX (§4.3).
+            let dex_gate = check_dex_features(dex).and_then(|()| {
+                if selected.is_empty() {
+                    Ok(())
+                } else {
+                    IndexCapacity::of(dex, estimate_stub_additions(dex)).check()
+                }
+            });
+            for method in selected {
+                let skip = |report: &mut ProtectReport, reason: SkipReason| {
+                    report.skipped.push(SkippedMethod {
+                        dex_entry: dex_entry.clone(),
+                        class_name: method.class_name.clone(),
+                        method_name: method.method_name.clone(),
+                        params: method.params.clone(),
+                        return_type: method.return_type.clone(),
+                        reason,
+                    });
+                };
+                if let Err(reason) = dex_gate {
+                    skip(&mut report, reason);
+                    continue;
+                }
+                let code = dex
+                    .class_data
+                    .get(method.class_def_index)
+                    .and_then(|data| data.as_ref())
+                    .and_then(|data| {
+                        let list = if method.is_direct {
+                            &data.direct_methods
+                        } else {
+                            &data.virtual_methods
+                        };
+                        list.iter().find(|m| m.method_idx == method.method_idx)
+                    })
+                    .and_then(|m| m.code.as_ref());
+                let eligibility = check_eligibility(&method.method_name, method.access_flags, code)
+                    .and_then(|()| {
+                        code.map(|code| check_invoke_super_interface(dex, code))
+                            .unwrap_or(Ok(()))
+                    });
+                if let Err(reason) = eligibility {
+                    skip(&mut report, reason);
+                    continue;
+                }
+                let code = code.expect("eligible methods have code");
+                let signature = Signature {
+                    is_static: method.access_flags & ACC_STATIC != 0,
+                    this_descriptor: Some(format!("L{};", method.class_name.replace('.', "/"))),
+                    params: split_params(&method.params),
+                    return_descriptor: method.return_type.clone(),
+                };
+                match lower_method(code, &signature, dex) {
+                    Ok(mut extracted) => {
+                        extracted.declaring_class_descriptor =
+                            Some(format!("L{};", method.class_name.replace('.', "/")));
+                        let method_id = next_method_id;
+                        next_method_id += 1;
+                        report.protected.push(ProtectedMethod {
+                            method_id,
+                            dex_entry: dex_entry.clone(),
+                            class_name: method.class_name.clone(),
+                            method_name: method.method_name.clone(),
+                            params: method.params.clone(),
+                            return_type: method.return_type.clone(),
+                        });
+                        dex_pending.push(PendingMethod {
+                            selected: method,
+                            extracted,
+                            method_id,
+                        });
+                    }
+                    Err(ExtractError::Skip(reason)) => {
+                        if config.skip_unsupported {
+                            skip(&mut report, reason);
+                        } else {
+                            return Err(message(format!(
+                                "{dex_entry}: {}.{}{} cannot be virtualized: {}",
+                                method.class_name,
+                                method.method_name,
+                                method.params,
+                                reason.as_str()
+                            )));
+                        }
+                    }
+                    Err(e) => {
+                        if config.skip_unsupported {
+                            skip(&mut report, SkipReason::UnsupportedOpcode);
+                            report.warnings.push(format!(
+                                "{dex_entry}: {}.{}{} skipped after extraction failure: {e}",
+                                method.class_name, method.method_name, method.params
+                            ));
+                        } else {
+                            return Err(message(format!(
+                                "{dex_entry}: extraction failed for {}.{}{}: {e}",
+                                method.class_name, method.method_name, method.params
+                            )));
+                        }
+                    }
+                }
+            }
+            pending.push(dex_pending);
+        }
+    } else {
+        pending = dex_files.iter().map(|_| Vec::new()).collect();
+        report
+            .warnings
+            .push("vmp.enabled is false; no methods were virtualized".to_string());
+    }
+
+    // Emit the SHLD container over all DEX files, then stub-replace
+    // each DEX that contributed methods.
+    if !report.protected.is_empty() {
+        let symbols = MergedSymbols::new(dex_files.iter().collect());
+        let mut extracted_all: Vec<ExtractedMethod> = Vec::new();
+        for (dex_index, dex_pending) in pending.iter().enumerate() {
+            for item in dex_pending {
+                let mut extracted = item.extracted.clone();
+                shift_indices(&mut extracted, &symbols, dex_index);
+                extracted_all.push(extracted);
+            }
+        }
+
+        let seed = options.seed.unwrap_or_else(random_u64);
+        let mut stream = seed;
+        let perm = OpcodePermutation::from_seed(splitmix(&mut stream));
+        let mut base_nonce = [0u8; 12];
+        base_nonce[..8].copy_from_slice(&splitmix(&mut stream).to_le_bytes());
+        base_nonce[8..].copy_from_slice(&splitmix(&mut stream).to_le_bytes()[..4]);
+        let salt = splitmix(&mut stream).to_le_bytes()[..4]
+            .try_into()
+            .expect("4-byte salt");
+        let certificate_sha256 = options
+            .signing_key
+            .certificates
+            .first()
+            .map(|cert| sha256(cert))
+            .unwrap_or([0u8; 32]);
+        let key = derive_payload_key(&salt, &certificate_sha256);
+        let header = ShldHeader::new(base_nonce, salt, 0, 0);
+        let container = emit_container(&extracted_all, &symbols, &perm, header, &key)
+            .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
+        workspace.inject_payload(container);
+        report.payload_injected = true;
+        report.warnings.push(
+            "payload key derivation is not yet bound to a runtime-held secret; \
+             see the runtime work package"
+                .to_string(),
+        );
+
+        for (dex_index, dex_pending) in pending.iter().enumerate() {
+            if dex_pending.is_empty() {
+                continue;
+            }
+            let dex_entry = &dex_names[dex_index];
+            let outcome = remap_dex(
+                &dex_files[dex_index],
+                &bridge_symbol_additions(isa::bridge::CLASS_DESCRIPTOR),
+            )
+            .map_err(|e| message(format!("{dex_entry}: index remapping failed: {e}")))?;
+            let mut dex = outcome.dex;
+            let symbols = bridge_symbols(&dex, isa::bridge::CLASS_DESCRIPTOR).ok_or_else(|| {
+                message(format!(
+                    "{dex_entry}: bridge symbols missing after remapping"
+                ))
+            })?;
+            for item in dex_pending {
+                let mapped_method_idx = outcome.table.methods[item.selected.method_idx as usize];
+                let return_type_idx = dex
+                    .types
+                    .iter()
+                    .position(|t| {
+                        dex.string(t.descriptor_idx) == Some(item.selected.return_type.as_str())
+                    })
+                    .map(|i| i as u32);
+                let stub = generate_stub(
+                    &StubSpec {
+                        method_id: item.method_id,
+                        is_static: item.selected.access_flags & ACC_STATIC != 0,
+                        parameters: split_params(&item.selected.params),
+                        return_descriptor: item.selected.return_type.clone(),
+                        return_type_idx,
+                    },
+                    &symbols,
+                )
+                .map_err(|e| {
+                    message(format!(
+                        "{dex_entry}: stub generation failed for {}.{}: {e}",
+                        item.selected.class_name, item.selected.method_name
+                    ))
+                })?;
+                let class_data = dex
+                    .class_data
+                    .get_mut(item.selected.class_def_index)
+                    .and_then(|data| data.as_mut())
+                    .ok_or_else(|| message(format!("{dex_entry}: class data missing")))?;
+                let list = if item.selected.is_direct {
+                    &mut class_data.direct_methods
+                } else {
+                    &mut class_data.virtual_methods
+                };
+                let encoded = list
+                    .iter_mut()
+                    .find(|m| m.method_idx == mapped_method_idx)
+                    .ok_or_else(|| {
+                        message(format!(
+                            "{dex_entry}: method {}.{} missing after remapping",
+                            item.selected.class_name, item.selected.method_name
+                        ))
+                    })?;
+                encoded.code = Some(stub);
+            }
+            let rewritten = write_dex(&dex)
+                .map_err(|e| message(format!("{dex_entry}: DEX serialization failed: {e}")))?;
+            workspace.replace_entry(dex_entry, rewritten)?;
+        }
+    }
+
+    // Runtime injection points. Absent pieces are reported, never
+    // silently assumed.
+    if let Some(bridge_dex) = &options.bridge_dex {
+        report.bridge_dex_entry = Some(workspace.append_bridge_dex(bridge_dex.clone()));
+    } else if report.payload_injected {
+        report.warnings.push(
+            "bridge DEX not supplied (--bridge-dex); stubs reference a runtime class \
+             that is not in the APK yet"
+                .to_string(),
+        );
+    }
+    if !options.native_libraries.is_empty() {
+        let libraries = &options.native_libraries;
+        report.injected_native_libraries =
+            workspace.inject_native_libraries(config.abi_filter, &|abi| {
+                libraries
+                    .iter()
+                    .find(|(name, _)| name == abi)
+                    .map(|(_, bytes)| bytes.clone())
+            })?;
+    } else if report.payload_injected {
+        report.warnings.push(
+            "libshield.so not supplied (--native-lib-dir); no native runtime was injected"
+                .to_string(),
+        );
+    }
+
+    // ELF audit of pre-existing 64-bit libraries: warn by default,
+    // per the graded gate in docs/shield-apk.md section 6.2.
+    for entry in workspace.entries() {
+        if let Some(abi) = shield_apk::zip_reader::native_lib_abi(&entry.name) {
+            if shield_apk::align::is_64bit_abi(abi) {
+                match audit_elf64(&entry.data, entry.name.ends_with("/libshield.so")) {
+                    Ok(violations) if !violations.is_empty() => {
+                        report.warnings.push(format!(
+                            "{}: {} ELF 16 KB audit finding(s): {:?}",
+                            entry.name,
+                            violations.len(),
+                            violations
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        report
+                            .warnings
+                            .push(format!("{}: ELF audit could not run: {e}", entry.name));
+                    }
+                }
+            }
+        }
+    }
+
+    let unsigned = workspace.repack()?;
+    let signed = sign_apk(&unsigned, options.signing_key, &SignOptions::default())?;
+    // Self-verify before handing the artifact back.
+    verify_apk(&signed, Some(&report.signer_certificate_sha256))?;
+    Ok((signed, report))
+}
+
+/// JSON string escaping for report generation.
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render `report.json` for a protect run.
+pub fn report_json(report: &ProtectReport) -> String {
+    let mut out = String::from("{\n  \"protected\": [");
+    for (i, method) in report.protected.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "\n    {{\"method_id\": {}, \"dex\": \"{}\", \"class\": \"{}\", \"method\": \"{}\", \"params\": \"{}\", \"return\": \"{}\"}}",
+            method.method_id,
+            json_escape(&method.dex_entry),
+            json_escape(&method.class_name),
+            json_escape(&method.method_name),
+            json_escape(&method.params),
+            json_escape(&method.return_type),
+        ));
+    }
+    out.push_str("\n  ],\n  \"skipped\": [");
+    for (i, method) in report.skipped.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "\n    {{\"dex\": \"{}\", \"class\": \"{}\", \"method\": \"{}\", \"params\": \"{}\", \"return\": \"{}\", \"skip_reason\": \"{}\"}}",
+            json_escape(&method.dex_entry),
+            json_escape(&method.class_name),
+            json_escape(&method.method_name),
+            json_escape(&method.params),
+            json_escape(&method.return_type),
+            method.reason.as_str(),
+        ));
+    }
+    out.push_str("\n  ],\n");
+    out.push_str(&format!(
+        "  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"warnings\": [{}]\n}}\n",
+        report.payload_injected,
+        report
+            .bridge_dex_entry
+            .as_ref()
+            .map(|name| format!("\"{}\"", json_escape(name)))
+            .unwrap_or_else(|| "null".to_string()),
+        report
+            .injected_native_libraries
+            .iter()
+            .map(|name| format!("\"{}\"", json_escape(name)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        json_escape(&report.signer_certificate_sha256),
+        report
+            .warnings
+            .iter()
+            .map(|warning| format!("\"{}\"", json_escape(warning)))
+            .collect::<Vec<_>>()
+            .join(", "),
+    ));
+    out
+}
+
+/// Render `vmp-mapping.txt`: one `method_id class#method(params)return`
+/// line per protected method.
+pub fn mapping_text(report: &ProtectReport) -> String {
+    let mut out = String::new();
+    for method in &report.protected {
+        out.push_str(&format!(
+            "{} {}#{}{}{}\n",
+            method.method_id,
+            method.class_name,
+            method.method_name,
+            method.params,
+            method.return_type
+        ));
+    }
+    out
+}
+
+/// `inspect` output for an APK (section 7): structure, alignment,
+/// payload, and signing summary as plain text.
+pub fn inspect(bytes: &[u8]) -> Result<String, PipelineError> {
+    let archive = ZipArchive::parse(bytes)?;
+    let mut out = String::new();
+    out.push_str(&format!("entries: {}\n", archive.entries.len()));
+    let dex: Vec<&str> = archive
+        .dex_entries()
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    out.push_str(&format!("dex: {}\n", dex.join(", ")));
+    let abis = archive.native_abis();
+    out.push_str(&format!(
+        "abis: {}\n",
+        if abis.is_empty() {
+            "(none)".to_string()
+        } else {
+            abis.join(", ")
+        }
+    ));
+    out.push_str(&format!(
+        "signing_block: {}\n",
+        if archive.signing_block.is_some() {
+            "present"
+        } else {
+            "absent"
+        }
+    ));
+    let violations = audit_alignment(&archive.entries);
+    if violations.is_empty() {
+        out.push_str("alignment: ok\n");
+    } else {
+        for violation in &violations {
+            out.push_str(&format!(
+                "alignment: {} data offset {} is not {}-byte aligned\n",
+                violation.name, violation.data_offset, violation.required_alignment
+            ));
+        }
+    }
+    match archive.entry(SHIELD_DAT_PATH) {
+        Some(entry) => {
+            out.push_str(&format!(
+                "payload: {} ({} bytes, {:?})\n",
+                SHIELD_DAT_PATH, entry.uncompressed_size, entry.method
+            ));
+            if entry.method != CompressionMethod::Stored {
+                out.push_str("warning: payload is not STORED; native mmap loading will fail\n");
+            }
+            let raw = &bytes[entry.data_range()];
+            if entry.method == CompressionMethod::Stored {
+                out.push_str(&inspect_shld_header(raw));
+            }
+        }
+        None => out.push_str("payload: absent\n"),
+    }
+    for entry in &archive.entries {
+        if let Some(abi) = shield_apk::zip_reader::native_lib_abi(&entry.name) {
+            if shield_apk::align::is_64bit_abi(abi) && entry.method == CompressionMethod::Stored {
+                let raw = &bytes[entry.data_range()];
+                match audit_elf64(raw, entry.name.ends_with("/libshield.so")) {
+                    Ok(findings) if findings.is_empty() => {
+                        out.push_str(&format!("elf: {} ok\n", entry.name));
+                    }
+                    Ok(findings) => {
+                        out.push_str(&format!(
+                            "elf: {} {} finding(s): {:?}\n",
+                            entry.name,
+                            findings.len(),
+                            findings
+                        ));
+                    }
+                    Err(e) => out.push_str(&format!("elf: {} audit failed: {e}\n", entry.name)),
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Summarize the plaintext SHLD header and section directory without
+/// decrypting (inspect contract, section 7).
+fn inspect_shld_header(raw: &[u8]) -> String {
+    let mut out = String::new();
+    if raw.len() < 32 || &raw[..4] != b"SHLD" {
+        out.push_str("payload: not a SHLD container\n");
+        return out;
+    }
+    let u16_at = |offset: usize| u16::from_le_bytes([raw[offset], raw[offset + 1]]);
+    let u32_at = |offset: usize| {
+        u32::from_le_bytes([
+            raw[offset],
+            raw[offset + 1],
+            raw[offset + 2],
+            raw[offset + 3],
+        ])
+    };
+    let version = u16_at(4);
+    let section_count = u16_at(8) as usize;
+    out.push_str(&format!(
+        "shld: version {version}, {section_count} section(s)\n"
+    ));
+    for i in 0..section_count {
+        let offset = 32 + i * 32;
+        if offset + 32 > raw.len() {
+            out.push_str("shld: section directory truncated\n");
+            break;
+        }
+        out.push_str(&format!(
+            "shld: section type {:#06x} crypto {} offset {} raw_size {} enc_size {}\n",
+            u16_at(offset),
+            raw[offset + 2],
+            u32_at(offset + 4),
+            u32_at(offset + 8),
+            u32_at(offset + 12),
+        ));
+    }
+    out
+}
+
+/// `verify` output: signature and alignment verification summary.
+pub fn verify(
+    bytes: &[u8],
+    expect_certificate_sha256: Option<&str>,
+    strict_16kb: bool,
+) -> Result<String, PipelineError> {
+    let report = verify_apk(bytes, expect_certificate_sha256)?;
+    let mut out = String::new();
+    out.push_str(&format!("v2 signers: {}\n", report.v2_signers));
+    out.push_str(&format!("v3 signers: {}\n", report.v3_signers));
+    for digest in &report.leaf_certificate_sha256 {
+        out.push_str(&format!("leaf certificate sha256: {digest}\n"));
+    }
+    if report.alignment_violations.is_empty() {
+        out.push_str("alignment: ok\n");
+    } else {
+        for violation in &report.alignment_violations {
+            out.push_str(&format!(
+                "alignment: {} data offset {} is not {}-byte aligned\n",
+                violation.name, violation.data_offset, violation.required_alignment
+            ));
+        }
+        if strict_16kb {
+            return Err(message(format!(
+                "{} alignment violation(s) under --strict-16kb",
+                report.alignment_violations.len()
+            )));
+        }
+    }
+    if strict_16kb {
+        let archive = ZipArchive::parse(bytes)?;
+        for entry in &archive.entries {
+            if let Some(abi) = shield_apk::zip_reader::native_lib_abi(&entry.name) {
+                if shield_apk::align::is_64bit_abi(abi) && entry.method == CompressionMethod::Stored
+                {
+                    let findings = audit_elf64(
+                        &bytes[entry.data_range()],
+                        entry.name.ends_with("/libshield.so"),
+                    )?;
+                    if !findings.is_empty() {
+                        return Err(message(format!(
+                            "{}: {} ELF 16 KB finding(s) under --strict-16kb: {:?}",
+                            entry.name,
+                            findings.len(),
+                            findings
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    out.push_str("verify: ok\n");
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shield_apk::keystore::load_pem;
+    use shield_apk::zip_writer::{write_zip, WriteEntry};
+
+    // Test-only signing fixtures shared with shield-apk. Never use
+    // for real signing.
+    const TEST_CERT_PEM: &str = include_str!("../../shield-apk/src/test_fixtures/cert.pem.txt");
+    const TEST_KEY_PEM: &str = include_str!("../../shield-apk/src/test_fixtures/key_pkcs8.pem.txt");
+
+    fn uleb(out: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    /// Hand-built minimal DEX: `com.example.Calc` with static
+    /// `add(II)I` and instance `twice(I)I`. Constructed byte-wise
+    /// because the model constructor is crate-private to shield-dex;
+    /// the pipeline parses it exactly like a real input.
+    fn fixture_dex() -> Vec<u8> {
+        // Sorted strings: I, II, III, Lcom/example/Calc;, add, twice.
+        let strings = ["I", "II", "III", "Lcom/example/Calc;", "add", "twice"];
+        let header_size = 0x70usize;
+        let string_ids_off = header_size;
+        let type_ids_off = string_ids_off + strings.len() * 4;
+        let proto_ids_off = type_ids_off + 2 * 4;
+        let method_ids_off = proto_ids_off + 2 * 12;
+        let class_defs_off = method_ids_off + 2 * 8;
+        let data_off = class_defs_off + 32;
+
+        let mut data: Vec<u8> = Vec::new();
+        let mut string_data_offsets = Vec::new();
+        for value in strings {
+            string_data_offsets.push(data_off + data.len());
+            uleb(&mut data, value.len() as u32);
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+        }
+        // type_list for (I) then (II), 4-byte aligned.
+        let align4 = |data: &mut Vec<u8>| {
+            while !(data_off + data.len()).is_multiple_of(4) {
+                data.push(0);
+            }
+        };
+        align4(&mut data);
+        let params_i_off = data_off + data.len();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        let params_ii_off = data_off + data.len();
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+
+        // code_item: registers, ins, outs, tries, debug_off, insns_size, insns.
+        let code_item = |registers: u16, ins: u16, insns: &[u16]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&registers.to_le_bytes());
+            out.extend_from_slice(&ins.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(insns.len() as u32).to_le_bytes());
+            for unit in insns {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        };
+        align4(&mut data);
+        let add_code_off = data_off + data.len();
+        // add-int v0, v2, v3 ; return v0
+        data.extend_from_slice(&code_item(4, 2, &[0x0090, 0x0302, 0x000f]));
+        align4(&mut data);
+        let twice_code_off = data_off + data.len();
+        // add-int v0, v1, v1 ; return v0
+        data.extend_from_slice(&code_item(2, 2, &[0x0090, 0x0101, 0x000f]));
+
+        // class_data: 0 static fields, 0 instance fields,
+        // 1 direct method (add, public static), 1 virtual (twice).
+        let class_data_off = data_off + data.len();
+        uleb(&mut data, 0);
+        uleb(&mut data, 0);
+        uleb(&mut data, 1);
+        uleb(&mut data, 1);
+        uleb(&mut data, 0); // method_idx diff: add = 0
+        uleb(&mut data, 0x9);
+        uleb(&mut data, add_code_off as u32);
+        uleb(&mut data, 1); // method_idx diff: twice = 1
+        uleb(&mut data, 0x1);
+        uleb(&mut data, twice_code_off as u32);
+
+        align4(&mut data);
+        let map_off = data_off + data.len();
+        let map_entries: [(u16, u32, u32); 8] = [
+            (0x0000, 1, 0),
+            (0x0001, strings.len() as u32, string_ids_off as u32),
+            (0x0002, 2, type_ids_off as u32),
+            (0x0003, 2, proto_ids_off as u32),
+            (0x0005, 2, method_ids_off as u32),
+            (0x0006, 1, class_defs_off as u32),
+            (0x1001, 2, params_i_off as u32),
+            (0x2002, strings.len() as u32, string_data_offsets[0] as u32),
+        ];
+        data.extend_from_slice(&(map_entries.len() as u32).to_le_bytes());
+        for (type_code, size, offset) in map_entries {
+            data.extend_from_slice(&type_code.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+
+        let file_size = data_off + data.len();
+        let mut out = vec![0u8; header_size];
+        out[..8].copy_from_slice(b"dex\n035\0");
+        let put_u32 = |out: &mut Vec<u8>, offset: usize, value: u32| {
+            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put_u32(&mut out, 32, file_size as u32);
+        put_u32(&mut out, 36, header_size as u32);
+        put_u32(&mut out, 40, 0x1234_5678);
+        put_u32(&mut out, 52, map_off as u32);
+        put_u32(&mut out, 56, strings.len() as u32);
+        put_u32(&mut out, 60, string_ids_off as u32);
+        put_u32(&mut out, 64, 2);
+        put_u32(&mut out, 68, type_ids_off as u32);
+        put_u32(&mut out, 72, 2);
+        put_u32(&mut out, 76, proto_ids_off as u32);
+        put_u32(&mut out, 80, 0);
+        put_u32(&mut out, 84, 0);
+        put_u32(&mut out, 88, 2);
+        put_u32(&mut out, 92, method_ids_off as u32);
+        put_u32(&mut out, 96, 1);
+        put_u32(&mut out, 100, class_defs_off as u32);
+        put_u32(&mut out, 104, data.len() as u32);
+        put_u32(&mut out, 108, data_off as u32);
+
+        for offset in &string_data_offsets {
+            out.extend_from_slice(&(*offset as u32).to_le_bytes());
+        }
+        // type_ids: I (string 0), Lcom/example/Calc; (string 3).
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        // proto_ids sorted: (I)I shorty II, then (II)I shorty III.
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(params_i_off as u32).to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(params_ii_off as u32).to_le_bytes());
+        // method_ids sorted by name: add (proto 1), twice (proto 0).
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&5u32.to_le_bytes());
+        // class_def: Calc, public, no superclass/interfaces/annotations.
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(class_data_off as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&data);
+        assert_eq!(out.len(), file_size);
+
+        let signature = shield_dex::header::sha1(&out[32..]);
+        out[12..32].copy_from_slice(&signature);
+        let checksum = shield_dex::header::adler32(&out[12..]);
+        out[8..12].copy_from_slice(&checksum.to_le_bytes());
+        out
+    }
+
+    fn fixture_apk() -> Vec<u8> {
+        write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                [3, 0, 8, 0].repeat(16),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new(
+                "resources.arsc",
+                CompressionMethod::Stored,
+                [2, 0, 12, 0].repeat(16),
+            ),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn protect_end_to_end() {
+        let config = Config::parse(
+            "version: 1\nmode: fast\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+        )
+        .unwrap();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: Vec::new(),
+            seed: Some(42),
+        };
+        let (signed, report) = protect(&fixture_apk(), &options).unwrap();
+        assert_eq!(report.protected.len(), 2);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert!(report.payload_injected);
+        assert_eq!(report.protected[0].method_name, "add");
+        assert_eq!(report.protected[1].method_name, "twice");
+
+        // Signed output verifies and inspects with a payload.
+        let verify_text = verify(&signed, Some(&report.signer_certificate_sha256), false).unwrap();
+        assert!(verify_text.contains("verify: ok"));
+        let inspect_text = inspect(&signed).unwrap();
+        assert!(
+            inspect_text.contains("payload: assets/shield.dat"),
+            "{inspect_text}"
+        );
+        assert!(inspect_text.contains("shld: version"), "{inspect_text}");
+
+        // The rewritten DEX parses and both methods now carry stubs
+        // (longer than the original 3-unit bodies).
+        let workspace = ApkWorkspace::load(&signed).unwrap();
+        let dex = DexFile::parse(&workspace.entry("classes.dex").unwrap().data).unwrap();
+        let class_data = dex.class_data[0].as_ref().unwrap();
+        for method in class_data
+            .direct_methods
+            .iter()
+            .chain(class_data.virtual_methods.iter())
+        {
+            let code = method.code.as_ref().unwrap();
+            assert!(code.insns.len() > 3, "stub expected, got {:?}", code.insns);
+        }
+
+        // Report and mapping render the protected methods.
+        assert!(report_json(&report).contains("\"method_id\": 0"));
+        assert!(mapping_text(&report).contains("com.example.Calc#add(II)I"));
+
+        // Same seed, same input: byte-identical output.
+        let (signed_again, _) = protect(&fixture_apk(), &options).unwrap();
+        assert_eq!(signed, signed_again);
+    }
+
+    #[test]
+    fn protect_without_matches_still_signs() {
+        let config =
+            Config::parse("vmp:\n  rules:\n    include:\n      - com.example.Missing#*\n").unwrap();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: Vec::new(),
+            seed: Some(7),
+        };
+        let (signed, report) = protect(&fixture_apk(), &options).unwrap();
+        assert!(report.protected.is_empty());
+        assert!(!report.payload_injected);
+        assert!(verify(&signed, None, false).unwrap().contains("verify: ok"));
+    }
+
+    #[test]
+    fn split_params_handles_references_and_arrays() {
+        assert_eq!(split_params("()"), Vec::<String>::new());
+        assert_eq!(split_params("(II)"), vec!["I", "I"]);
+        assert_eq!(
+            split_params("(ILjava/lang/String;[B[[I)"),
+            vec!["I", "Ljava/lang/String;", "[B", "[[I"]
+        );
+    }
+}
