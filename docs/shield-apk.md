@@ -175,7 +175,7 @@ v3_value = LP( signers )
 | 格式 | CLI 参数形式 | 实现要点 |
 | :--- | :--- | :--- |
 | **PEM** | `--cert cert.pem --key key.pem` | 解析 PKCS#8 私钥与 X.509 证书链，适合自动化流水线密钥管理 |
-| **PKCS#12**（`.p12` / `.pfx`） | `--keystore release.p12 --ks-pass env:SHIELD_KS_PASS --ks-key-alias ...` | 现代 `keytool` 默认格式，按 alias 提取私钥与证书链 |
+| **PKCS#12**（`.p12` / `.pfx`） | `--keystore release.p12 --ks-pass env:SHIELD_KS_PASS --ks-key-alias ...` | 现代 `keytool` 默认格式，按 friendlyName alias 提取私钥与证书链（localKeyId 匹配叶子证书）；MAC 校验支持 SHA-1/256/512，保护方案支持 PBES2/PBKDF2（HMAC-SHA1/256/512）+ AES-CBC/3DES-CBC 与 legacy `pbeWithSHA1And*`（3DES/2DES/RC2/RC4，PKCS#12 KDF），不支持的算法明确报错 |
 | **JKS**（`.jks`） | `--keystore debug.jks --ks-pass env:SHIELD_KS_PASS --ks-key-alias ... --key-pass file:/path/to/key.pass` | 实现 Java KeyStore v2（Magic `0xfeedfeed`）读取器：校验尾部 `SHA-1(password \|\| "Mighty Aphrodite" \|\| body)`，并用 `SunKeyProtector` SHA-1 密钥流解密 PKCS#8 `EncryptedPrivateKeyInfo` |
 
 ## 6. 16 KB ELF 巡检与自研壳体硬门禁（`elf_audit.rs`）

@@ -14,7 +14,9 @@ mod pipeline;
 use std::collections::HashMap;
 use std::process::ExitCode;
 
-use shield_apk::keystore::{load_jks, load_pem, PasswordSource, SigningKey};
+use shield_apk::keystore::{
+    load_jks, load_pem_with_password, load_pkcs12, PasswordSource, SigningKey,
+};
 use shield_dex::rules::R8Mapping;
 
 use config::Config;
@@ -33,7 +35,7 @@ protect options:
   --output <apk>           Output APK (required)
   --config <yaml>          shield-config.yaml (default: no rules)
   --r8-mapping <txt>       R8 mapping.txt for original-name rule matching
-  --keystore <path>        JKS keystore (PKCS#12 not implemented yet)
+  --keystore <path>        JKS or PKCS#12 keystore (detected by content)
   --ks-pass <source>       Keystore password: env:VAR | file:PATH | pass:VALUE
   --ks-key-alias <alias>   Key entry alias
   --key-pass <source>      Key password source (default: keystore password)
@@ -157,25 +159,18 @@ fn load_signing_key(options: &HashMap<String, String>) -> Result<SigningKey, Str
     if let Some(keystore_path) = options.get("keystore") {
         let bytes = read_file(keystore_path)?;
         let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
-        if !is_jks {
-            return Err(
-                "keystore is not JKS; PKCS#12 loading is not implemented yet \
-                 (use a JKS keystore or PEM --cert/--key)"
-                    .to_string(),
-            );
-        }
         let ks_pass_spec = required(options, "ks-pass")?;
         let mut store_password = resolve_password(ks_pass_spec, "keystore password")?;
         let mut key_password = match options.get("key-pass") {
             Some(spec) => Some(resolve_password(spec, "key password")?),
             None => None,
         };
-        let result = load_jks(
-            &bytes,
-            &store_password,
-            key_password.as_deref(),
-            options.get("ks-key-alias").map(String::as_str),
-        );
+        let alias = options.get("ks-key-alias").map(String::as_str);
+        let result = if is_jks {
+            load_jks(&bytes, &store_password, key_password.as_deref(), alias)
+        } else {
+            load_pkcs12(&bytes, &store_password, key_password.as_deref(), alias)
+        };
         store_password.fill(0);
         if let Some(password) = &mut key_password {
             password.fill(0);
@@ -185,7 +180,15 @@ fn load_signing_key(options: &HashMap<String, String>) -> Result<SigningKey, Str
     if let (Some(cert), Some(key)) = (options.get("cert"), options.get("key")) {
         let cert_pem = read_text(cert)?;
         let key_pem = read_text(key)?;
-        return load_pem(&cert_pem, &key_pem).map_err(|e| e.to_string());
+        let mut key_password = match options.get("key-pass") {
+            Some(spec) => Some(resolve_password(spec, "key password")?),
+            None => None,
+        };
+        let result = load_pem_with_password(&cert_pem, &key_pem, key_password.as_deref());
+        if let Some(password) = &mut key_password {
+            password.fill(0);
+        }
+        return result.map_err(|e| e.to_string());
     }
     Err("signing material required: --keystore with --ks-pass, or --cert with --key".to_string())
 }
