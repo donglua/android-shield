@@ -85,6 +85,7 @@ crates/shield-dex/src/
 - **R8 映射反查**：若传入 `--r8-mapping`，将 ProGuard/R8 映射解析为「原始类名 / 方法签名 → 混淆后 DEX 描述符」索引表；`include` / `exclude` 规则优先按原始名匹配并自动翻译为混淆后条目，同时兼容直接写混淆后名称。
 - **注解匹配**：若配置 `rules.annotations`，解析 `annotations_directory_item` 中的方法级与类级 `RuntimeVisibleAnnotations`（类级注解默认覆盖该类下全部非合成成员方法）。
 - **集合求值**：`(annotations ∪ include) \ exclude`。
+- **Compose 内置排除**：默认规则 `exclude` 含 `androidx.compose.*`（CLI `--exclude` 覆盖后自动补回，与运行时桥接包相同）；业务 `@Composable` 不在该包内，按方法描述符中的 `Landroidx/compose/runtime/Composer;` 参数、`@Composable` 注解（BINARY 保留，DEX 中为 build 可见性）与 `ComposableSingletons` 合成类名识别，命中 include/注解规则也保持明文 DEX，与规则来源（默认/配置/CLI）无关。普通 Kotlin lambda 类（如 `HomeKt$Home$1`）类名无 Compose 标记，其 composable 本体由 `Composer` 参数识别；无 `Composer` 参数的纯 UI 辅助方法不自动识别，需用 `--exclude` 按业务 UI 包手动排除。命中规则但被此排除的方法数记入 `coverage.compose_excluded_methods`（含按 DEX 分项，控制台 coverage 行同步打印）。
 
 ### 4.2 伪指令 Payload 长度规则（`opcode.rs`）
 
@@ -358,7 +359,7 @@ return-object v0
 1 -> com.example.risk.Engine#eval(II)Z | dex=classes2.dex | vmp_bytes=92 | tries=0
 ```
 
-`report.json` 记录各 DEX 槽位增量、受保护方法数与每个被跳过方法的精确 `skip_reason` 与定位详情，供 CI 审计与告警。其中 `coverage` 字段给出虚拟化覆盖率：总定义方法数、规则选中数、已虚拟化数及占总数/选中数的百分比、跳过数、未选中数（规则排除或不在 include 范围内，保持明文 DEX），以及按 DEX 分项与跳过原因计数（降序，含最多 5 个定位示例签名）。`protect` 控制台只打印一行 coverage 摘要（计数与 Top 跳过原因），被跳过方法签名只写 `report.json`。
+`report.json` 记录各 DEX 槽位增量、受保护方法数与每个被跳过方法的精确 `skip_reason` 与定位详情，供 CI 审计与告警。其中 `coverage` 字段给出虚拟化覆盖率：总定义方法数、规则选中数、已虚拟化数及占总数/选中数的百分比、跳过数、未选中数（规则排除或不在 include 范围内，保持明文 DEX）、Compose 排除数（`compose_excluded_methods`，命中规则但被内置 Compose 排除，未选中数的子集），以及按 DEX 分项与跳过原因计数（降序，含最多 5 个定位示例签名）。`protect` 控制台只打印一行 coverage 摘要（计数与 Top 跳过原因），被跳过方法签名只写 `report.json`。
 
 ### 8.2 五级自动化验证门禁
 

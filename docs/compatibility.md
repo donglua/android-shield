@@ -37,6 +37,7 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 | 类别 | 兼容状态 | 边界说明与处理建议 |
 | :--- | :--- | :--- |
 | **Kotlin 特性（协程、inline、data class）** | 完全支持 | 作用于最终 DEX 层，兼容协程状态机及各类合成方法 |
+| **Jetpack Compose UI** | 默认排除，不虚拟化 | 默认规则排除 `androidx.compose.*`；业务 `@Composable` 按 `Composer` 参数、`@Composable` 注解（BINARY 保留）与 `ComposableSingletons` 合成类内置识别排除，与规则来源无关。restartable 函数与 slot table 状态读写留在明文 DEX；普通 Kotlin lambda 类名无 Compose 标记，其 composable 本体由 `Composer` 参数识别。`report.json` 的 `coverage.compose_excluded_methods` 记录命中规则但被此排除的方法数。业务 UI 包仍可用 `--exclude` 进一步收窄 |
 | **R8 / ProGuard 混淆产物** | 完全支持 | 传入 `--r8-mapping` 可将 `include/exclude` 中的原始类/方法名解析为混淆后符号；若使用 `rules.annotations`，R8 需保留注解类与 `-keepattributes RuntimeVisibleAnnotations`；同时注意为目标受保护方法保留防内联规则，避免被 R8 直接内联进调用方导致方法消失 |
 | **反射与注解框架（Retrofit、Room、Dagger、Gson）** | 完全支持 | 原类名、方法签名、修饰符与运行时注解均保留在 DEX 中，外部反射与注解读取无感知 |
 | **多进程与后台线程** | 完全支持 | 初始化阶段已缓存应用 `ClassLoader`，子线程与 Native 附着线程均可正常解析业务类 |
