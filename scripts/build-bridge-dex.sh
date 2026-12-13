@@ -5,7 +5,8 @@
 # references; it has no other platform dependencies.
 #
 # Environment:
-#   ANDROID_SDK_ROOT   SDK root (or ANDROID_HOME); used to locate
+#   ANDROID_SDK_ROOT   SDK root (fallbacks: ANDROID_HOME,
+#                      ANDROID_SDK); used to locate
 #                      platforms/android-<api>/android.jar and the
 #                      newest build-tools d8 when not overridden
 #   SHIELD_ANDROID_API Target API level, default 24 (minSdk floor)
@@ -30,13 +31,25 @@ elif [[ $# -gt 0 ]]; then
     exit 2
 fi
 
-sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+sdk_root=""
+sdk_source=""
+for var in ANDROID_SDK_ROOT ANDROID_HOME ANDROID_SDK; do
+    value="${!var:-}"
+    if [[ -n "$value" ]]; then
+        sdk_root="$value"
+        sdk_source="$var"
+        break
+    fi
+done
+[[ -n "$sdk_root" ]] && echo "note: SDK root from $sdk_source: $sdk_root"
 android_jar="${ANDROID_JAR:-}"
 if [[ -z "$android_jar" && -n "$sdk_root" ]]; then
     android_jar="$sdk_root/platforms/android-$api/android.jar"
 fi
 if [[ -z "$android_jar" || ! -f "$android_jar" ]]; then
-    echo "error: android.jar not found; set ANDROID_SDK_ROOT or ANDROID_JAR" >&2
+    echo "error: android.jar not found; searched:" >&2
+    echo "       ANDROID_JAR, and platforms/android-$api/android.jar under" >&2
+    echo "       ANDROID_SDK_ROOT, ANDROID_HOME, ANDROID_SDK" >&2
     exit 1
 fi
 
@@ -48,7 +61,9 @@ if [[ -z "$d8_bin" && -n "$sdk_root" ]]; then
     done
 fi
 if [[ -z "$d8_bin" || ! -x "$d8_bin" ]]; then
-    echo "error: d8 not found; set ANDROID_SDK_ROOT or D8_BIN" >&2
+    echo "error: d8 not found; searched:" >&2
+    echo "       D8_BIN, and build-tools/*/d8 under" >&2
+    echo "       ANDROID_SDK_ROOT, ANDROID_HOME, ANDROID_SDK" >&2
     exit 1
 fi
 command -v javac >/dev/null || { echo "error: javac not on PATH (JDK required)" >&2; exit 1; }

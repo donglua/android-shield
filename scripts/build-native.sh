@@ -12,7 +12,11 @@
 # and fail on standard includes such as <array>.
 #
 # Environment:
-#   ANDROID_NDK_HOME   NDK root (or ANDROID_NDK_ROOT / NDK_HOME)
+#   ANDROID_NDK_HOME   NDK root. Fallbacks, in order: ANDROID_NDK,
+#                      ANDROID_NDK_ROOT, NDK_HOME, then the newest
+#                      version directory under $SDK/ndk, where the
+#                      SDK root comes from ANDROID_SDK_ROOT,
+#                      ANDROID_HOME, or ANDROID_SDK.
 #   SHIELD_ANDROID_API Target API level, default 24 (minSdk floor)
 #   SHIELD_OUT_DIR     Output root, default dist/native
 #   SHIELD_CLANG_BIN   Optional OLLVM-compatible Clang, forwarded
@@ -35,11 +39,31 @@ elif [[ $# -gt 0 ]]; then
     exit 2
 fi
 
-ndk_home="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${NDK_HOME:-}}}"
+sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-${ANDROID_SDK:-}}}"
+ndk_home=""
+ndk_source=""
+for var in ANDROID_NDK_HOME ANDROID_NDK ANDROID_NDK_ROOT NDK_HOME; do
+    value="${!var:-}"
+    if [[ -n "$value" ]]; then
+        ndk_home="$value"
+        ndk_source="$var"
+        break
+    fi
+done
+if [[ -z "$ndk_home" && -n "$sdk_root" && -d "$sdk_root/ndk" ]]; then
+    # Newest version directory wins (lexicographic on version dirs).
+    for candidate in "$sdk_root"/ndk/*/; do
+        [[ -d "$candidate" ]] && ndk_home="${candidate%/}"
+    done
+    [[ -n "$ndk_home" ]] && ndk_source="$sdk_root/ndk (newest)"
+fi
 if [[ -z "$ndk_home" ]]; then
-    echo "error: set ANDROID_NDK_HOME to the Android NDK root" >&2
+    echo "error: Android NDK not found; searched:" >&2
+    echo "       ANDROID_NDK_HOME, ANDROID_NDK, ANDROID_NDK_ROOT, NDK_HOME" >&2
+    echo "       \$SDK/ndk/* with SDK from ANDROID_SDK_ROOT, ANDROID_HOME, ANDROID_SDK" >&2
     exit 1
 fi
+echo "note: NDK root from $ndk_source: $ndk_home"
 toolchain="$ndk_home/build/cmake/android.toolchain.cmake"
 if [[ ! -f "$toolchain" ]]; then
     # Some installers nest the NDK one level deeper, e.g.
