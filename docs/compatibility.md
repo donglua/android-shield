@@ -41,7 +41,7 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 | **R8 / ProGuard 混淆产物** | 完全支持 | 传入 `--r8-mapping` 可将 `include/exclude` 中的原始类/方法名解析为混淆后符号；若使用 `rules.annotations`，R8 需保留注解类与 `-keepattributes RuntimeVisibleAnnotations`；同时注意为目标受保护方法保留防内联规则，避免被 R8 直接内联进调用方导致方法消失 |
 | **反射与注解框架（Retrofit、Room、Dagger、Gson）** | 完全支持 | 原类名、方法签名、修饰符与运行时注解均保留在 DEX 中，外部反射与注解读取无感知 |
 | **多进程与后台线程** | 完全支持 | 初始化阶段已缓存应用 `ClassLoader`，子线程与 Native 附着线程均可正常解析业务类 |
-| **同步方法与同步块（`synchronized`）** | 当前均自动跳过 | dx/D8 把 synchronized 方法编译为 `monitor-enter`/`monitor-exit` 块并清除 `ACC_SYNCHRONIZED` 标志，方法级与块级在 DEX 中不可区分；含 monitor 指令的方法由资格校验整方法跳过并记入 report（行为有锁定测试）。若 DEX 中保留 `ACC_SYNCHRONIZED` 标志（其他生产者），stub 不改 access flags，由 ART 进出 Stub 自动管理锁 |
+| **同步方法与同步块（`synchronized`）** | 支持虚拟化 | dx/D8 把 synchronized 方法编译为 `monitor-enter`/`monitor-exit` 块并清除 `ACC_SYNCHRONIZED` 标志，方法级与块级在 DEX 中不可区分；含 monitor 指令的方法可虚拟化，解释器以 MonitorEnter/MonitorExit 执行并在帧退出时兜底释放（等价回归覆盖四种同步形态）。若 DEX 中保留 `ACC_SYNCHRONIZED` 标志（其他生产者），stub 不改 access flags，由 ART 进出 Stub 自动管理锁 |
 | **构造函数（`<init>`）** | 自动跳过 | ART 字节码校验器强制要求 `<init>` 内直接执行 `invoke-direct` 调用父类或同类构造，Phase 1 由资格校验自动跳过并记入报告 |
 | **`invoke-custom` / `invoke-polymorphic`** | 自动跳过 | 高 `minSdk` 下部分 Java 8+ 动态调用指令，遇到时自动跳过该方法，避免运行时异常 |
 | **强依赖调用栈深度的方法** | 不建议纳入规则 | 进入 VMP 后 Java 调用栈会多出一层 `VmpRuntime.exec*`，且目标方法行号信息已擦除；依赖固定 `getStackTrace()[N]` 索引的逻辑应通过 `exclude` 排除 |
@@ -149,7 +149,7 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `protected_percent_of_total` | `protected / total`：整包代码的虚拟化占比，评估保护面时看这个 |
 | `protected_percent_of_selected` | `protected / selected`：选中方法的成功率，低说明规则选到了大量不可虚拟化方法 |
 | `skipped_methods` | 选中但被资格校验/lowering 跳过的方法数，仍为明文 DEX |
-| `skip_reasons[]` | 按原因聚合的跳过计数与示例签名；`CONSTRUCTOR_OR_CLINIT` 与 `NATIVE_OR_ABSTRACT` 是结构性跳过，`UNSUPPORTED_OPCODE`（含 monitor、invoke-custom 等）是覆盖率损失的主要来源 |
+| `skip_reasons[]` | 按原因聚合的跳过计数与示例签名；`CONSTRUCTOR_OR_CLINIT` 与 `NATIVE_OR_ABSTRACT` 是结构性跳过，`UNSUPPORTED_OPCODE`（含 invoke-custom 等）是覆盖率损失的主要来源 |
 | `not_selected_methods` | 未被规则选中的方法数（规则外或被 exclude） |
 | `compose_excluded_methods` | 命中规则但被内置 Compose 排除的方法数（`not_selected_methods` 的子集） |
 | `per_dex[]` | 按 DEX 条目拆分的同一组计数，定位某个 DEX 覆盖异常时看这个 |

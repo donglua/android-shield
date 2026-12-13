@@ -2941,9 +2941,67 @@ mod tests {
     }
 
     #[test]
+    fn equivalence_ui_patterns_fixture2() {
+        // UI-shaped patterns whose silent misbehavior (no crash,
+        // wrong state) is the failure mode that matters on
+        // device: listener/interface callbacks, synchronized
+        // state updates, switch state machines with fault
+        // routing, and string identity keys. Expected values are
+        // JVM runs of the fixture source.
+        let (mut world, failed) = build_world(include_str!("test_fixtures/vmp_fixture2.b64.txt"));
+        assert!(
+            failed.is_empty(),
+            "all fixture2 methods must lower: {failed:?}"
+        );
+        // Interface callback dispatch (virtual + default method).
+        assert_eq!(
+            call(&mut world, "Ly/Fixture2;", "invokes", "()I", &[]),
+            RefValue::I32(1337)
+        );
+        // Synchronized method/block, instance and static.
+        let f = world.construct("Ly/Fixture2;").unwrap();
+        assert_eq!(
+            call(&mut world, "Ly/Fixture2;", "syncMethod", "()I", &[f]),
+            RefValue::I32(6)
+        );
+        assert_eq!(
+            call(&mut world, "Ly/Fixture2;", "syncBlock", "()I", &[f]),
+            RefValue::I32(7)
+        );
+        assert_eq!(
+            call(&mut world, "Ly/Fixture2;", "syncStatic", "()I", &[]),
+            RefValue::I32(12)
+        );
+        assert_eq!(
+            call(&mut world, "Ly/Fixture2;", "syncBlockStatic", "()I", &[]),
+            RefValue::I32(13)
+        );
+        // Switch state machine: every fault kind routes to its
+        // handler, default falls through.
+        for (which, expected) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)] {
+            assert_eq!(
+                call(
+                    &mut world,
+                    "Ly/Fixture2;",
+                    "faultRouting",
+                    "(I)I",
+                    &[RefValue::I32(which)]
+                ),
+                RefValue::I32(expected),
+                "faultRouting({which})"
+            );
+        }
+        // String identity as a state/key comparison.
+        assert_eq!(
+            call(&mut world, "Ly/Fixture2;", "stringIdentity", "()I", &[]),
+            RefValue::I32(7)
+        );
+    }
+
+    #[test]
     fn sync_eligibility_lock_fixture2() {
         use crate::model::DexFile;
-        use crate::rules::{check_eligibility, SkipReason};
+        use crate::rules::check_eligibility;
         let bytes = decode_b64(include_str!("test_fixtures/vmp_fixture2.b64.txt"));
         let dex = DexFile::parse(&bytes).unwrap();
         let mut seen = std::collections::HashMap::new();

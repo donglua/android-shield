@@ -287,3 +287,20 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
 一句话：**VMP 内核的指令完整性已达标，缺的是语义细节对齐、解析缓存、
 对象语义回归门禁与抽取层补位；按上述顺序推进，核心层可先行交付，
 全包默认虚拟化应在 P0 缓存与等价门禁落地后再对外承诺。**
+
+## 6. 修订记录
+
+- const-string 驻留缓存与原始 MUTF-8 字节池已落地（§2.6 两项关闭）：
+  身份比较与孤代理常量与 ART 等价，等价回归期望值回到 JVM 结果。
+  Native ABI 标记升至 `shield-native-abi-5`，旧预编译库被 protect 拒绝。
+- monitor-enter/exit 已启用（§2.2 覆盖项关闭）：资格白名单、IR、
+  lowering、emit、校验与参考执行器全链路，四种同步形态等价回归覆盖。
+  指令覆盖升至 218/224，剩余跳过为 invoke-custom/polymorphic 与
+  const-method-handle/type。
+- 数组 JNI 类型匹配已修（§2.5）：float/double 用类型化 region，
+  fill-array-data 走 primitive-array critical section；合成异常消息
+  对齐 ART 形态（§2.1）；boolean 读规范化。
+- 步数上限由 1 亿升至 10 亿（§2.8）：仍为防跑飞护栏，合法大循环
+  不再误伤；递归深度与访问控制（§2.4）仍为未关闭项。
+- UI 典型模式等价回归已补：接口回调分派、同步状态更新、switch
+  状态机故障路由、字符串身份键，期望值来自 JVM 实跑。

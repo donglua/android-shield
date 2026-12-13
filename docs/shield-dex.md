@@ -82,12 +82,11 @@ crates/shield-dex/src/
 
 ### 4.1 规则匹配优先级与 R8 反查
 
-- **规则语法**：每条规则形如 `类名通配[#方法名通配[(参数描述符)返回值描述符]]`。`*` 匹配任意长度字符（包括 `.` 与 `$`，故 `com.example.app.*` 覆盖子包与内部类），`?` 匹配恰好一个字符，其余字符按字面匹配且大小写敏感；类名点分、斜杠、描述符三种形式归一化后比较，内部类用 `$` 连接。无 `#` 后缀选该类全部方法；`#sign` 与 `#sign(*)` 选任意参数重载，`#sign()` 只选无参；写具体参数时必须与 DEX 参数描述符列表逐字相等（Dalvik 描述符，不是 Java 类型名），返回值描述符可省略、写了必须相等。完整写法表见 `docs/architecture.md` §5.2。
-- **R8 映射反查**：若传入 `--r8-mapping`，将 ProGuard/R8 映射解析为「原始类名 / 方法签名 → 混淆后 DEX 描述符」索引表；`include` / `exclude` 规则优先按原始名匹配并自动翻译为混淆后条目，同时兼容直接写混淆后名称。未传映射时以 DEX 中实际（混淆后）名称为准。
-- **注解匹配**：若配置 `rules.annotations`（注解类型全限定名，支持通配），解析 `annotations_directory_item` 中的方法级与类级 `RuntimeVisibleAnnotations`；只认运行时可见注解，方法级注解选中该方法，类级注解覆盖该类下全部非 synthetic 方法。
-- **集合求值与优先级**：`(annotations ∪ include) \ exclude`。exclude 永远优先，命中任一 exclude 即不选，哪怕 include 更具体；规则无先后顺序，也没有「更具体者胜」。annotations 与 include 取并集，同样受 exclude 约束。
-- **默认规则（无 `--config`、无 `--include`）**：include 为 manifest 应用包 `<包名>.*`，只覆盖核心业务包——三方库在自有包名下天然不入选（shade/relocate 进应用包的库需显式 `--exclude`）；exclude 含运行时包、Jetpack Compose、UI 层（包名段 `ui`/`compose`/`activity`/`activities`/`fragment`/`fragments`/`view`/`views`/`widget`/`widgets`/`screen`/`screens` 与 `*Activity` / `*Fragment` 类名）及生成代码（`databinding`、`R`、`BR`、`BuildConfig`）。UI 层是热路径且合成代码密集，解释偏差时最难定位，默认保持明文。传 `--config` 时规则按文件原文生效、完全替换默认清单，不叠加默认 UI/生成代码排除（示例文件 `shield-config.example.yaml` 的 exclude 已按默认清单写全，删行即放行；空配置文件不选任何方法）。命令行 `--include` / `--exclude` 逐字段整体替换对应列表，未传字段保留原值，`annotations` 无命令行对应项；无配置文件时传 `--include` 则默认规则不再生成，任一命令行覆盖后运行时包与 Compose 排除自动补回，`--exclude` 单独使用（无配置、无 `--include`）只在默认清单上追加收窄。protect 控制台打印生效 include/exclude 清单与 coverage，`report.json` 记录 `rules_source` 与生效列表。
-- **Compose 内置排除**：默认规则 `exclude` 含 `androidx.compose.*`（CLI `--exclude` 覆盖后自动补回，与运行时桥接包相同）；业务 `@Composable` 不在该包内，按方法描述符中的 `Landroidx/compose/runtime/Composer;` 参数、`@Composable` 注解（BINARY 保留，DEX 中为 build 可见性）与 `ComposableSingletons` 合成类名识别，命中 include/注解规则也保持明文 DEX，与规则来源（默认/配置/CLI）无关。普通 Kotlin lambda 类（如 `HomeKt$Home$1`）类名无 Compose 标记，其 composable 本体由 `Composer` 参数识别；无 `Composer` 参数的纯 UI 辅助方法不自动识别，需用 `--exclude` 按业务 UI 包手动排除。命中规则但被此排除的方法数记入 `coverage.compose_excluded_methods`（含按 DEX 分项，控制台 coverage 行同步打印）。注意强制排除只覆盖 Compose 本身；UI 层其余代码（`ui`/`view`/`widget` 等包、Activity/Fragment）没有内置强制排除，靠默认或示例 exclude 清单，配置文件中删掉对应行即会被 include 选中。
+- **R8 映射反查**：若传入 `--r8-mapping`，将 ProGuard/R8 映射解析为「原始类名 / 方法签名 → 混淆后 DEX 描述符」索引表；`include` / `exclude` 规则优先按原始名匹配并自动翻译为混淆后条目，同时兼容直接写混淆后名称。
+- **注解匹配**：若配置 `rules.annotations`，解析 `annotations_directory_item` 中的方法级与类级 `RuntimeVisibleAnnotations`（类级注解默认覆盖该类下全部非合成成员方法）。
+- **集合求值**：`(annotations ∪ include) \ exclude`。
+- **默认规则（无 `--config`、无 `--include`）**：include 为 manifest 应用包 `<包名>.*`，只覆盖核心业务包——三方库在自有包名下天然不入选（shade/relocate 进应用包的库需显式 `--exclude`）；exclude 含运行时包、Jetpack Compose、UI 层（包名段 `ui`/`compose`/`activity`/`activities`/`fragment`/`fragments`/`view`/`views`/`widget`/`widgets`/`screen`/`screens` 与 `*Activity` / `*Fragment` 类名）及生成代码（`databinding`、`R`、`BR`、`BuildConfig`）。UI 层是热路径且合成代码密集，解释偏差时最难定位，默认保持明文。显式 `--include` 以用户为准（默认 exclude 不叠加，运行时包与 Compose 强制排除除外）；`--exclude` 单独使用在默认清单上继续收窄。protect 控制台打印生效 include/exclude 清单与 coverage。
+- **Compose 内置排除**：默认规则 `exclude` 含 `androidx.compose.*`（CLI `--exclude` 覆盖后自动补回，与运行时桥接包相同）；业务 `@Composable` 不在该包内，按方法描述符中的 `Landroidx/compose/runtime/Composer;` 参数、`@Composable` 注解（BINARY 保留，DEX 中为 build 可见性）与 `ComposableSingletons` 合成类名识别，命中 include/注解规则也保持明文 DEX，与规则来源（默认/配置/CLI）无关。普通 Kotlin lambda 类（如 `HomeKt$Home$1`）类名无 Compose 标记，其 composable 本体由 `Composer` 参数识别；无 `Composer` 参数的纯 UI 辅助方法不自动识别，需用 `--exclude` 按业务 UI 包手动排除。命中规则但被此排除的方法数记入 `coverage.compose_excluded_methods`（含按 DEX 分项，控制台 coverage 行同步打印）。
 
 ### 4.2 伪指令 Payload 长度规则（`opcode.rs`）
 
@@ -100,14 +99,14 @@ crates/shield-dex/src/
 
 ### 4.3 方法资格校验与安全降级枚举
 
-命中规则的方法进入 `check_eligibility()`，不满足下表条件时保留原字节码，并在 `report.json` 记录对应 `skip_reason`。`skipUnsupported` 只控制 Pass 2 降级阶段的失败处理：`true`（默认）时降级失败同样跳过记录，`false` 时降级失败整单报错；下表资格校验跳过与整 DEX 跳过（`DEX_INDEX_OVERFLOW`、`UNSUPPORTED_DEX_FEATURE`）在两种取值下都只跳过记录，不让整单失败：
+命中规则的方法进入 `check_eligibility()`，不满足条件且 `skipUnsupported: true` 时保留原字节码，并在 `report.json` 记录对应 `skip_reason`：
 
 | `skip_reason` 枚举 | 触发条件 | 原因与约束 |
 | :--- | :--- | :--- |
 | `CONSTRUCTOR_OR_CLINIT` | 方法名为 `<init>` 或 `<clinit>` | ART 校验器禁止 `<init>` 外部转发；`<clinit>` 虚拟化易引发类初始化环路死锁与 CheckJNI `static final` 风险 |
 | `NATIVE_OR_ABSTRACT` | 含 `ACC_NATIVE`、`ACC_ABSTRACT` 或无 `code_item` | 无 Dalvik 字节码体 |
 | `REGISTER_LIMIT_EXCEEDED` | `registers_size` 大于 `240` | VMP 寄存器操作数为 `u8`，且 Stub 需预留 6 个低区工作槽位（`6 + ins_size` 不超过 `246`） |
-| `UNSUPPORTED_OPCODE` | 含 `invoke-custom*`、`invoke-polymorphic*`、`const-method-handle`、`const-method-type`，或一期未启用块级锁时的 `monitor-enter` / `monitor-exit` | 防止运行时语义缺失 |
+| `UNSUPPORTED_OPCODE` | 含 `invoke-custom*`、`invoke-polymorphic*`、`const-method-handle`、`const-method-type` | 防止运行时语义缺失 |
 | `INVOKE_SUPER_INTERFACE_DEFAULT` | `invoke-super` 目标声明类为接口 | 规避 Java 8 接口默认方法分派边界 |
 | `STRING_INIT_UNPAIRABLE` | `new-instance Ljava/lang/String;` 与构造调用跨分支合并，无法静态确定唯一配对路径 | 防止 ART 6.0+ 对 `String` 调用 `AllocObject` 异常 |
 | `AMBIGUOUS_ZERO_TYPE` | 极少数混淆手写字节码中 `const/4 0` 槽位在标量与引用语义间无法唯一消歧 | 防止 JNI `IsSameObject` / `DeleteLocalRef` 误操作标量 |
