@@ -339,7 +339,7 @@ return-object v0
 ### 7.4 设备端解释器对接不变量（C++17 侧边界）
 
 - **并发懒缓存**：`TypePool`（`jclass` GlobalRef）、`FieldPool`（`jfieldID`）与 `MethodRefPool`（`jmethodID`）按数组下标懒加载，采用原子槽位与一次性解析锁保证多线程安全；类查找统一经由 `nativeInit` 缓存的 `appClassLoader`，规避原生后台线程 `FindClass` 失败。
-- **`INVOKE_SUPER` 定义类锚定**：必须按 `MethodMeta.declaring_class_idx` 取定义类再调用 `JNI->GetSuperclass` 获得目标父类 `jclass`，严禁调用 `JNI->GetObjectClass(this)`，防止子类多态调用陷入无限递归。
+- **invoke 解析类**：五种 invoke 一律按 method ref 的 owner 类解析（`GetMethodID`/`GetStaticMethodID`），`invoke-direct`/`invoke-super` 再以 owner 类 `CallNonvirtual*MethodA`。`invoke-super` 的 owner 是引用命名的父类，或接口默认方法调用（`Interface.super.m()`）的接口；严禁用定义类的 `GetSuperclass` 推导（接口默认方法会解析到 `java/lang/Object` 并抛 `NoSuchMethodError`），也严禁 `GetObjectClass(this)` 虚分派。字段解析同理按 field ref owner 类，`const-class`/`check-cast`/`instanceof` 按 type 索引解析。
 - **显式空指针保护与异常流**：对字段、数组与实例调用前必须显式判空并主动抛 `NullPointerException`（防止 CheckJNI abort）；每次可能抛异常的 JNI 调用后统一执行 `ExceptionCheck` → `ExceptionOccurred` → `ExceptionClear` 并按 `TryEntry` 声明顺序线性匹配。
 - **LocalRef 确定性回收**：每个引用槽维护别名计数，在槽位覆写、指令临时对象销毁及帧退出时精准 `DeleteLocalRef`，防止长循环触发 JNI LocalRef 表溢出。
 
