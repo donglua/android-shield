@@ -654,10 +654,28 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
             first,
         ));
     }
+    // Map-list sections must each occupy one contiguous run: the ART
+    // verifier walks a section's items sequentially from its map
+    // offset, so ref lists and directories are emitted as two
+    // separate runs rather than interleaved per class.
     let mut ref_lists: HashMap<Vec<u8>, u32> = HashMap::new();
-    let mut directory_offsets: Vec<u32> = Vec::with_capacity(dex.class_defs.len());
+    let mut parameter_entries: Vec<Option<Vec<(u32, u32)>>> =
+        Vec::with_capacity(dex.class_defs.len());
     for directory in &dex.annotations {
         let Some(directory) = directory else {
+            parameter_entries.push(None);
+            continue;
+        };
+        parameter_entries.push(Some(resolve_parameter_entries(
+            &mut layout,
+            directory,
+            &resolved_sets,
+            &mut ref_lists,
+        )?));
+    }
+    let mut directory_offsets: Vec<u32> = Vec::with_capacity(dex.class_defs.len());
+    for (directory, entries) in dex.annotations.iter().zip(&parameter_entries) {
+        let (Some(directory), Some(entries)) = (directory, entries) else {
             directory_offsets.push(0);
             continue;
         };
@@ -665,7 +683,7 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
             &mut layout,
             directory,
             &resolved_sets,
-            &mut ref_lists,
+            entries,
         )?);
     }
     if !ref_lists.is_empty() {
@@ -701,27 +719,36 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
         .enumerate()
         .map(|(i, method)| (*method as *const _ as usize, i))
         .collect();
+    // Debug items form their own contiguous map section, emitted
+    // before the code items that reference them.
     let mut debug_items: HashMap<Vec<u8>, u32> = HashMap::new();
+    let mut debug_offsets: HashMap<usize, u32> = HashMap::new();
+    for (position, method) in methods_in_order.iter().enumerate() {
+        let Some(debug) = method
+            .code
+            .as_ref()
+            .and_then(|code| code.debug_info.as_ref())
+        else {
+            continue;
+        };
+        let bytes = debug_info_bytes(debug);
+        let offset = if let Some(offset) = debug_items.get(&bytes) {
+            *offset
+        } else {
+            let offset = layout.offset();
+            layout.bytes.extend_from_slice(&bytes);
+            debug_items.insert(bytes, offset);
+            offset
+        };
+        debug_offsets.insert(position, offset);
+    }
     let mut code_items: HashMap<Vec<u8>, u32> = HashMap::new();
     let mut code_offsets: HashMap<usize, u32> = HashMap::new();
     for (position, method) in methods_in_order.iter().enumerate() {
         let Some(code) = &method.code else {
             continue;
         };
-        let debug_off = match &code.debug_info {
-            None => 0,
-            Some(debug) => {
-                let bytes = debug_info_bytes(debug);
-                if let Some(offset) = debug_items.get(&bytes) {
-                    *offset
-                } else {
-                    let offset = layout.offset();
-                    layout.bytes.extend_from_slice(&bytes);
-                    debug_items.insert(bytes, offset);
-                    offset
-                }
-            }
-        };
+        let debug_off = debug_offsets.get(&position).copied().unwrap_or(0);
         let bytes = code_item_bytes(code, debug_off)?;
         let offset = if let Some(offset) = code_items.get(&bytes) {
             *offset
@@ -904,20 +931,18 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
     Ok(layout.bytes)
 }
 
-fn write_directory(
+fn resolve_parameter_entries(
     layout: &mut Layout,
     directory: &AnnotationsDirectory,
     resolved_sets: &HashMap<usize, u32>,
     ref_lists: &mut HashMap<Vec<u8>, u32>,
-) -> Result<u32, WriterError> {
+) -> Result<Vec<(u32, u32)>, WriterError> {
     let set_off = |set: &AnnotationSet| -> Result<u32, WriterError> {
         resolved_sets
             .get(&(set as *const _ as usize))
             .copied()
             .ok_or(WriterError::Malformed { what: "annotation" })
     };
-    // Parameter ref lists are emitted before the directory that
-    // references them.
     let mut parameter_entries: Vec<(u32, u32)> = Vec::new();
     let mut parameters: Vec<_> = directory.parameter_annotations.iter().collect();
     parameters.sort_by_key(|(idx, _)| *idx);
@@ -942,7 +967,21 @@ fn write_directory(
         };
         parameter_entries.push((*method_idx, offset));
     }
+    Ok(parameter_entries)
+}
 
+fn write_directory(
+    layout: &mut Layout,
+    directory: &AnnotationsDirectory,
+    resolved_sets: &HashMap<usize, u32>,
+    parameter_entries: &[(u32, u32)],
+) -> Result<u32, WriterError> {
+    let set_off = |set: &AnnotationSet| -> Result<u32, WriterError> {
+        resolved_sets
+            .get(&(set as *const _ as usize))
+            .copied()
+            .ok_or(WriterError::Malformed { what: "annotation" })
+    };
     let mut fields: Vec<_> = directory.field_annotations.iter().collect();
     fields.sort_by_key(|(idx, _)| *idx);
     let mut methods: Vec<_> = directory.method_annotations.iter().collect();
@@ -1100,6 +1139,89 @@ mod tests {
         // 16-byte header + 3 insns + 2-byte pad + 8-byte try + handler list.
         assert_eq!(&bytes[22..24], &[0, 0]);
         assert_eq!(bytes.len(), 16 + 6 + 2 + 8 + 3);
+    }
+
+    #[test]
+    fn map_sections_are_contiguous_for_annotated_dex() {
+        // Real dx-produced fixture: several classes carrying class,
+        // field, method, and parameter annotations plus debug info.
+        // The ART verifier walks each map section's items
+        // sequentially from the section offset, so interleaving
+        // ref lists with directories (or debug items with code
+        // items) makes it misread the following item.
+        let encoded = include_str!("test_fixtures/annotated.b64.txt");
+        let mut bytes = Vec::new();
+        let mut acc = 0u32;
+        let mut nbits = 0;
+        for c in encoded.bytes().filter(|b| !b.is_ascii_whitespace()) {
+            let v = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                _ => panic!("bad base64"),
+            };
+            acc = (acc << 6) | u32::from(v);
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                bytes.push((acc >> nbits) as u8);
+            }
+        }
+        let dex = DexFile::parse(&bytes).unwrap();
+        let outcome =
+            remap_dex(&dex, &bridge_symbol_additions("Lcom/shield/rt/VmpRuntime;")).unwrap();
+        let out = write_dex(&outcome.dex).unwrap();
+        let reparsed = DexFile::parse(&out).unwrap();
+        let u32_at = |off: usize| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+        // Walk annotations_directory_item section sequentially.
+        let dir_entry = reparsed
+            .map_list
+            .iter()
+            .find(|e| e.type_code == 0x2006)
+            .unwrap();
+        let mut pos = dir_entry.offset as usize;
+        let mut walked = 0;
+        while walked < dir_entry.size {
+            let fields = u32_at(pos + 4) as usize;
+            let methods = u32_at(pos + 8) as usize;
+            let params = u32_at(pos + 12) as usize;
+            assert!(fields < 1024 && methods < 1024 && params < 1024);
+            for i in 0..params {
+                let method_idx = u32_at(pos + 16 + (fields + methods + i) * 8);
+                assert!((method_idx as usize) < reparsed.methods.len());
+            }
+            pos += 16 + (fields + methods + params) * 8;
+            walked += 1;
+        }
+        assert_eq!(walked, 9);
+        // Ref lists likewise form one run with no directory bytes
+        // inside: every list size is a plausible parameter count.
+        let ref_entry = reparsed
+            .map_list
+            .iter()
+            .find(|e| e.type_code == 0x1002)
+            .unwrap();
+        let mut pos = ref_entry.offset as usize;
+        for _ in 0..ref_entry.size {
+            let size = u32_at(pos) as usize;
+            assert!(size < 1024);
+            pos += 4 + size * 4;
+        }
+        // Debug and code sections do not interleave.
+        let debug_entry = reparsed
+            .map_list
+            .iter()
+            .find(|e| e.type_code == 0x2003)
+            .unwrap();
+        let code_entry = reparsed
+            .map_list
+            .iter()
+            .find(|e| e.type_code == map_type::CODE_ITEM)
+            .unwrap();
+        assert!(debug_entry.offset < code_entry.offset);
     }
 
     #[test]
