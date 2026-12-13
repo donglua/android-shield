@@ -10,14 +10,16 @@
 
 mod config;
 mod pipeline;
+mod prompt;
 
 use std::collections::HashMap;
 use std::process::ExitCode;
 
 use shield_apk::axml::manifest_package_name;
 use shield_apk::keystore::{
-    load_jks, load_pem_with_password, load_pkcs12, PasswordSource, SigningKey,
+    load_jks, load_pem_with_password, load_pkcs12, parse_jks, JksEntry, PasswordSource, SigningKey,
 };
+use shield_apk::pkcs12::parse_pkcs12;
 use shield_apk::ApkWorkspace;
 use shield_dex::rules::R8Mapping;
 
@@ -52,6 +54,11 @@ protect options:
   --native-lib-dir <dir>   Directory with <abi>/libshield.so prebuilts
   --mapping-out <txt>      vmp-mapping.txt path (default: next to output)
   --report <json>          report.json path (default: next to output)
+  --no-interactive         Never prompt for missing values
+
+When stdin is a terminal, missing protect values (input, keystore,
+password, alias) are asked interactively; prebuilts under dist/ are
+offered for confirmation. Non-terminal stdin never prompts.
 
 inspect options:
   --input <apk>            Input APK (required)
@@ -119,7 +126,7 @@ fn opt<'a>(options: &'a Options, name: &str) -> Option<&'a str> {
 
 /// Parse `--name value` and boolean `--flag` options.
 fn parse_options(args: &[String]) -> Result<Options, String> {
-    const BOOLEAN: &[&str] = &["strict-16kb"];
+    const BOOLEAN: &[&str] = &["strict-16kb", "no-interactive"];
     let mut options: Options = HashMap::new();
     let mut i = 0;
     while i < args.len() {
@@ -177,17 +184,22 @@ fn resolve_password(spec: &str, what: &str) -> Result<Vec<u8>, String> {
     source.resolve().map_err(|e| e.to_string())
 }
 
-fn load_signing_key(options: &Options) -> Result<SigningKey, String> {
-    if let Some(keystore_path) = opt(options, "keystore") {
+fn load_signing_key(
+    options: &Options,
+    keystore_path: Option<&str>,
+    mut store_password: Option<Vec<u8>>,
+    alias: Option<&str>,
+) -> Result<SigningKey, String> {
+    if let Some(keystore_path) = keystore_path {
         let bytes = read_file(keystore_path)?;
         let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
-        let ks_pass_spec = required(options, "ks-pass")?;
-        let mut store_password = resolve_password(ks_pass_spec, "keystore password")?;
+        let mut store_password = store_password
+            .take()
+            .ok_or_else(|| "--ks-pass is required".to_string())?;
         let mut key_password = match opt(options, "key-pass") {
             Some(spec) => Some(resolve_password(spec, "key password")?),
             None => None,
         };
-        let alias = opt(options, "ks-key-alias");
         let result = if is_jks {
             load_jks(&bytes, &store_password, key_password.as_deref(), alias)
         } else {
@@ -232,8 +244,77 @@ fn load_native_libraries(dir: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(libraries)
 }
 
+/// Private-key aliases in a keystore, for interactive selection.
+fn list_key_aliases(
+    keystore_path: &str,
+    store_password: &[u8],
+    key_password: Option<&[u8]>,
+) -> Result<Vec<String>, String> {
+    let bytes = read_file(keystore_path)?;
+    let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
+    if is_jks {
+        let entries = parse_jks(&bytes, store_password).map_err(|e| e.to_string())?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| match entry {
+                JksEntry::PrivateKey(private) => Some(private.alias.clone()),
+                JksEntry::TrustedCert(_) => None,
+            })
+            .collect())
+    } else {
+        let contents =
+            parse_pkcs12(&bytes, store_password, key_password).map_err(|e| e.to_string())?;
+        Ok(contents
+            .key_bags
+            .iter()
+            .filter_map(|bag| bag.alias.clone())
+            .collect())
+    }
+}
+
 fn cmd_protect(options: &Options) -> Result<String, String> {
-    let input_path = required(options, "input")?;
+    // Resolve an explicit --ks-pass first: it wins over prompting
+    // and lets alias listing run before any question is asked.
+    let mut store_password = match opt(options, "ks-pass") {
+        Some(spec) => Some(resolve_password(spec, "keystore password")?),
+        None => None,
+    };
+    let mut filled = prompt::Filled::default();
+    if prompt::interactive_allowed(options.contains_key("no-interactive")) {
+        let current = prompt::Current {
+            input: opt(options, "input"),
+            keystore: opt(options, "keystore"),
+            pem_signing: opt(options, "cert").is_some() && opt(options, "key").is_some(),
+            store_password: store_password.clone(),
+            alias: opt(options, "ks-key-alias"),
+            bridge_dex: opt(options, "bridge-dex"),
+            native_lib_dir: opt(options, "native-lib-dir"),
+        };
+        let key_password = match opt(options, "key-pass") {
+            Some(spec) => Some(resolve_password(spec, "key password")?),
+            None => None,
+        };
+        filled = prompt::fill_missing(
+            &current,
+            &mut prompt::TerminalPrompter,
+            &|keystore, password| list_key_aliases(keystore, password, key_password.as_deref()),
+            &|path| std::path::Path::new(path).exists(),
+        )?;
+        if store_password.is_none() {
+            store_password = filled.store_password.take();
+        }
+    }
+    let input_path_owned;
+    let input_path = match opt(options, "input") {
+        Some(path) => path,
+        None => {
+            input_path_owned = filled
+                .input
+                .clone()
+                .ok_or_else(|| "--input is required".to_string())?;
+            &input_path_owned
+        }
+    };
     let output_path = opt(options, "output")
         .map(str::to_string)
         .unwrap_or_else(|| default_output_path(input_path));
@@ -266,12 +347,18 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         Some(path) => Some(R8Mapping::parse(&read_text(path)?).map_err(|e| e.to_string())?),
         None => None,
     };
-    let signing_key = load_signing_key(options)?;
-    let bridge_dex = match opt(options, "bridge-dex") {
+    let signing_key = load_signing_key(
+        options,
+        opt(options, "keystore").or(filled.keystore.as_deref()),
+        store_password,
+        opt(options, "ks-key-alias").or(filled.alias.as_deref()),
+    )?;
+    let bridge_dex = match opt(options, "bridge-dex").or(filled.bridge_dex.as_deref()) {
         Some(path) => Some(read_file(path)?),
         None => None,
     };
-    let native_libraries = match opt(options, "native-lib-dir") {
+    let native_libraries = match opt(options, "native-lib-dir").or(filled.native_lib_dir.as_deref())
+    {
         Some(dir) => load_native_libraries(dir)?,
         None => Vec::new(),
     };
