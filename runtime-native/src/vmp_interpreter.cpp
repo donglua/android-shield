@@ -1,3 +1,4 @@
+#include <shield/runtime_state.hpp>
 #include <shield/vmp_interpreter.hpp>
 
 #include <cmath>
@@ -454,10 +455,46 @@ private:
         }
         jclass cls = env_->FindClass(name);
         if (cls == nullptr) {
-            return nullptr;  // exception left pending for caller
+            // FindClass only sees the system loader on native
+            // threads; fall back to the cached application loader.
+            env_->ExceptionClear();
+            cls = load_via_app_loader(name);
+            if (cls == nullptr) {
+                return nullptr;  // exception left pending for caller
+            }
         }
         class_cache_[type_idx] = cls;
         return cls;
+    }
+
+    jclass load_via_app_loader(const char* findclass_name) noexcept {
+        jobject loader = runtime::app_class_loader();
+        if (loader == nullptr || findclass_name[0] == '[') {
+            return nullptr;
+        }
+        jclass loader_cls = env_->GetObjectClass(loader);
+        if (loader_cls == nullptr) {
+            return nullptr;
+        }
+        jmethodID load_class = env_->GetMethodID(
+            loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        env_->DeleteLocalRef(loader_cls);
+        if (load_class == nullptr) {
+            return nullptr;
+        }
+        std::string dotted(findclass_name);
+        for (char& ch : dotted) {
+            if (ch == '/') ch = '.';
+        }
+        jstring name_str = env_->NewStringUTF(dotted.c_str());
+        if (name_str == nullptr) {
+            return nullptr;
+        }
+        jvalue arg{};
+        arg.l = name_str;
+        jobject cls = env_->CallObjectMethodA(loader, load_class, &arg);
+        env_->DeleteLocalRef(name_str);
+        return static_cast<jclass>(cls);
     }
 
     const char* type_descriptor(std::uint32_t type_idx) noexcept {

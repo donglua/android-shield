@@ -32,7 +32,10 @@ endif()
 
 add_library(shield_runtime STATIC
     src/crypto/chacha20_poly1305.cpp
+    src/crypto/sha256.cpp
     src/container/shld_container.cpp
+    src/root_key.cpp
+    src/runtime_state.cpp
     src/vmp_interpreter.cpp
 )
 target_include_directories(shield_runtime PUBLIC
@@ -81,6 +84,12 @@ else()
         )
         target_link_libraries(shield_vmp_interpreter_test PRIVATE shield_runtime)
         add_test(NAME shield_vmp_interpreter_test COMMAND shield_vmp_interpreter_test)
+
+        add_executable(shield_root_key_test
+            tests/root_key_test.cpp
+        )
+        target_link_libraries(shield_root_key_test PRIVATE shield_runtime)
+        add_test(NAME shield_root_key_test COMMAND shield_root_key_test)
 
         add_executable(shield_mock_jni_test
             tests/mock_jni_test.cpp

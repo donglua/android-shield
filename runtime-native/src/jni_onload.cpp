@@ -1,9 +1,179 @@
 #include <jni.h>
 
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
-    (void)vm;
-    (void)reserved;
+#include <cstdint>
+#include <vector>
 
-    // RegisterNatives is wired to VmpRuntime when the bridge is introduced.
-    return JNI_VERSION_1_6;
+#include <shield/runtime_state.hpp>
+#include <shield/vmp_interpreter.hpp>
+#include <shld_isa.h>
+
+namespace {
+
+// VmpRuntime.nativeInit(ClassLoader): cache the application loader
+// and load the payload through the bridge fallback channel
+// (ClassLoader resource stream). The native mmap channel that
+// locates base.apk directly is not implemented yet; when the
+// fallback yields no bytes the program stays unloaded and exec*
+// entry points throw with the recorded load status.
+void native_init(JNIEnv* env, jclass clazz, jobject loader) {
+    shield::runtime::set_app_class_loader(env, loader);
+    jmethodID fallback =
+        env->GetStaticMethodID(clazz, "readPayloadFallback", "()[B");
+    if (fallback == nullptr) {
+        env->ExceptionClear();
+        return;
+    }
+    auto bytes = static_cast<jbyteArray>(
+        env->CallStaticObjectMethodA(clazz, fallback, nullptr));
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+        if (bytes != nullptr) env->DeleteLocalRef(bytes);
+        return;
+    }
+    if (bytes == nullptr) {
+        return;
+    }
+    const jsize length = env->GetArrayLength(bytes);
+    if (length > 0) {
+        std::vector<std::uint8_t> payload(static_cast<std::size_t>(length));
+        env->GetByteArrayRegion(bytes, 0, length,
+                                reinterpret_cast<jbyte*>(payload.data()));
+        if (env->ExceptionCheck() != JNI_TRUE) {
+            shield::runtime::load_payload(payload.data(), payload.size());
+        } else {
+            env->ExceptionClear();
+        }
+    }
+    env->DeleteLocalRef(bytes);
+}
+
+bool run_method(JNIEnv* env,
+                jint method_id,
+                jobject thiz,
+                jobjectArray args,
+                shield::ExecuteResult& result) {
+    const shield::container::VmpProgram* program =
+        shield::runtime::loaded_program();
+    if (program == nullptr) {
+        jclass exc = env->FindClass("java/lang/RuntimeException");
+        if (exc != nullptr) {
+            env->ThrowNew(exc, shield::status_to_string(
+                                   shield::runtime::load_status()));
+            env->DeleteLocalRef(exc);
+        }
+        return false;
+    }
+    shield::VmpInterpreter interpreter;
+    const shield::Status status = interpreter.execute_jni(
+        env, *program, static_cast<std::uint32_t>(method_id), thiz, args,
+        result);
+    return status == shield::Status::kOk;
+}
+
+void exec_void(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    run_method(env, method_id, thiz, args, result);
+}
+jboolean exec_boolean(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    return run_method(env, method_id, thiz, args, result)
+               ? static_cast<jboolean>(result.i32_value & 1)
+               : JNI_FALSE;
+}
+jbyte exec_byte(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    return run_method(env, method_id, thiz, args, result)
+               ? static_cast<jbyte>(result.i32_value)
+               : 0;
+}
+jchar exec_char(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    return run_method(env, method_id, thiz, args, result)
+               ? static_cast<jchar>(result.i32_value)
+               : 0;
+}
+jshort exec_short(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    return run_method(env, method_id, thiz, args, result)
+               ? static_cast<jshort>(result.i32_value)
+               : 0;
+}
+jint exec_int(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    return run_method(env, method_id, thiz, args, result) ? result.i32_value : 0;
+}
+jlong exec_long(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    return run_method(env, method_id, thiz, args, result)
+               ? static_cast<jlong>(result.i64_value)
+               : 0;
+}
+jfloat exec_float(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    if (!run_method(env, method_id, thiz, args, result)) return 0.0f;
+    const std::uint32_t bits = static_cast<std::uint32_t>(result.i64_value);
+    jfloat value;
+    __builtin_memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+jdouble exec_double(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    if (!run_method(env, method_id, thiz, args, result)) return 0.0;
+    jdouble value;
+    __builtin_memcpy(&value, &result.i64_value, sizeof(value));
+    return value;
+}
+jobject exec_object(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+    shield::ExecuteResult result;
+    // obj_value is a local reference owned by the caller frame.
+    return run_method(env, method_id, thiz, args, result) ? result.obj_value
+                                                          : nullptr;
+}
+
+}  // namespace
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
+    (void)reserved;
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK ||
+        env == nullptr) {
+        return JNI_ERR;
+    }
+    // Bridge class name comes from the shared protocol definition
+    // (com.shield.rt.VmpRuntime); FindClass wants the slash form.
+    jclass bridge = env->FindClass("com/shield/rt/VmpRuntime");
+    if (bridge == nullptr) {
+        env->ExceptionClear();
+        return JNI_ERR;
+    }
+    static const JNINativeMethod kMethods[] = {
+        {"nativeInit", "(Ljava/lang/ClassLoader;)V",
+         reinterpret_cast<void*>(&native_init)},
+        {"execVoid", "(ILjava/lang/Object;[Ljava/lang/Object;)V",
+         reinterpret_cast<void*>(&exec_void)},
+        {"execBoolean", "(ILjava/lang/Object;[Ljava/lang/Object;)Z",
+         reinterpret_cast<void*>(&exec_boolean)},
+        {"execByte", "(ILjava/lang/Object;[Ljava/lang/Object;)B",
+         reinterpret_cast<void*>(&exec_byte)},
+        {"execChar", "(ILjava/lang/Object;[Ljava/lang/Object;)C",
+         reinterpret_cast<void*>(&exec_char)},
+        {"execShort", "(ILjava/lang/Object;[Ljava/lang/Object;)S",
+         reinterpret_cast<void*>(&exec_short)},
+        {"execInt", "(ILjava/lang/Object;[Ljava/lang/Object;)I",
+         reinterpret_cast<void*>(&exec_int)},
+        {"execLong", "(ILjava/lang/Object;[Ljava/lang/Object;)J",
+         reinterpret_cast<void*>(&exec_long)},
+        {"execFloat", "(ILjava/lang/Object;[Ljava/lang/Object;)F",
+         reinterpret_cast<void*>(&exec_float)},
+        {"execDouble", "(ILjava/lang/Object;[Ljava/lang/Object;)D",
+         reinterpret_cast<void*>(&exec_double)},
+        {"execObject",
+         "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+         reinterpret_cast<void*>(&exec_object)},
+    };
+    const jint registered = env->RegisterNatives(
+        bridge, kMethods,
+        static_cast<jint>(sizeof(kMethods) / sizeof(kMethods[0])));
+    env->DeleteLocalRef(bridge);
+    return registered == JNI_OK ? JNI_VERSION_1_6 : JNI_ERR;
 }
