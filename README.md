@@ -85,6 +85,25 @@ cargo run --release -p shield-cli -- protect \
 配置文件对应字段；`report.json` 的 `rules_source` 记录生效规则来源
 （`default` / `config` / `cli`）。完整配置见 `docs/architecture.md` §5。
 
+## 配置文件
+
+需要自定义保护范围时，生成带逐项注释的示例配置后改包名即可：
+
+```bash
+# 在当前目录生成 shield-config.yaml（已存在时拒绝覆盖）
+cargo run --release -p shield-cli -- protect --init-config
+
+# 编辑 shield-config.yaml：把 com.example.app 换成目标应用包名，
+# 按需调整 include / exclude（建议先只选核心业务包）
+cargo run --release -p shield-cli -- protect \
+  --config shield-config.yaml --input app.apk ...
+```
+
+示例源文件为仓库根目录 `shield-config.example.yaml`（入仓）；
+生成的 `shield-config.yaml` 已加入 `.gitignore`，不会污染工作区。
+传入配置文件后规则按文件原文生效，不再叠加默认 UI 排除，
+示例中已写明常用排除项。
+
 终端交互运行时，缺失的必填项会逐项提示输入（输入 APK、keystore、
 隐藏输入的库口令与私钥口令——私钥口令提前询问，留空表示与库口令
 相同——以及从 keystore 列出的 alias 中选择），`dist/` 下已有
