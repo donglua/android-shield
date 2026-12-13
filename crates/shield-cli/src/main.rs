@@ -189,6 +189,7 @@ fn load_signing_key(
     keystore_path: Option<&str>,
     mut store_password: Option<Vec<u8>>,
     alias: Option<&str>,
+    interactive: bool,
 ) -> Result<SigningKey, String> {
     if let Some(keystore_path) = keystore_path {
         let bytes = read_file(keystore_path)?;
@@ -200,11 +201,32 @@ fn load_signing_key(
             Some(spec) => Some(resolve_password(spec, "key password")?),
             None => None,
         };
-        let result = if is_jks {
-            load_jks(&bytes, &store_password, key_password.as_deref(), alias)
-        } else {
-            load_pkcs12(&bytes, &store_password, key_password.as_deref(), alias)
+        let load = |key_password: Option<&[u8]>| {
+            if is_jks {
+                load_jks(&bytes, &store_password, key_password, alias)
+            } else {
+                load_pkcs12(&bytes, &store_password, key_password, alias)
+            }
         };
+        let mut result = load(key_password.as_deref());
+        // The store password passed integrity/MAC but private key
+        // decryption failed and no separate key password was
+        // given: the key password likely differs from the store
+        // password. In interactive mode ask for it (hidden input)
+        // and retry once instead of failing.
+        if interactive
+            && key_password.is_none()
+            && matches!(&result, Err(error) if error.to_string().contains("private key decryption failed"))
+        {
+            eprintln!(
+                "note: private key decryption failed with the store password; \
+                 the key password may differ"
+            );
+            let mut prompted =
+                prompt::Prompter::ask_secret(&mut prompt::TerminalPrompter, "Key password")?;
+            result = load(Some(&prompted));
+            prompted.fill(0);
+        }
         store_password.fill(0);
         if let Some(password) = &mut key_password {
             password.fill(0);
@@ -280,7 +302,8 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         None => None,
     };
     let mut filled = prompt::Filled::default();
-    if prompt::interactive_allowed(options.contains_key("no-interactive")) {
+    let interactive = prompt::interactive_allowed(options.contains_key("no-interactive"));
+    if interactive {
         let current = prompt::Current {
             input: opt(options, "input"),
             keystore: opt(options, "keystore"),
@@ -352,6 +375,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         opt(options, "keystore").or(filled.keystore.as_deref()),
         store_password,
         opt(options, "ks-key-alias").or(filled.alias.as_deref()),
+        interactive,
     )?;
     let bridge_dex = match opt(options, "bridge-dex").or(filled.bridge_dex.as_deref()) {
         Some(path) => Some(read_file(path)?),
