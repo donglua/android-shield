@@ -7,9 +7,10 @@
 //! v2/v3 signature verification ([`verify_apk`]), PEM and JKS
 //! keystore loading ([`keystore::load_pem`],
 //! [`keystore::load_jks`]), private-key signing
-//! ([`signer::sign_apk`]), and a zero-dependency DEFLATE codec with
-//! CRC-32 ([`deflate`]). Workspace injection and aligned repacking
-//! land in later work packages.
+//! ([`signer::sign_apk`]), a zero-dependency DEFLATE codec with
+//! CRC-32 ([`deflate`]), and the workspace model with deterministic
+//! aligned repacking and runtime injection points
+//! ([`workspace::ApkWorkspace`], [`zip_writer::write_zip`]).
 
 #![forbid(unsafe_code)]
 
@@ -24,8 +25,11 @@ pub mod keystore;
 pub mod signer;
 pub mod signing_block;
 pub mod verify;
+pub mod workspace;
 pub mod zip_reader;
+pub mod zip_writer;
 
 pub use error::ApkError;
 pub use verify::{verify_apk, VerifyReport};
+pub use workspace::{AbiFilter, ApkWorkspace, WorkspaceEntry};
 pub use zip_reader::{CompressionMethod, ZipArchive, ZipEntry};
