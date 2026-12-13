@@ -1,6 +1,8 @@
 # android-shield 配置示例
 #
 # 生成可编辑副本：shield-cli protect --init-config
+# 按 APK 生成（包名与子包结构自动填好）：
+#   shield-cli protect --init-config --input app.apk
 # （在当前目录生成 shield-config.yaml，已存在时拒绝覆盖）
 # 使用：shield-cli protect --config shield-config.yaml --input app.apk ...
 #

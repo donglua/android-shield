@@ -85,6 +85,8 @@ pub fn default_exclude_patterns(package: &str) -> Vec<String> {
 pub const EXAMPLE_CONFIG: &str = r#"# android-shield 配置示例
 #
 # 生成可编辑副本：shield-cli protect --init-config
+# 按 APK 生成（包名与子包结构自动填好）：
+#   shield-cli protect --init-config --input app.apk
 # （在当前目录生成 shield-config.yaml，已存在时拒绝覆盖）
 # 使用：shield-cli protect --config shield-config.yaml --input app.apk ...
 #
@@ -275,6 +277,49 @@ vmp:
   # 记录，不会让整单失败。
   skipUnsupported: true
 "#;
+
+/// Configuration text generated for one concrete APK by
+/// `protect --init-config --input <apk>`: the example template
+/// with the placeholder package replaced by the APK manifest
+/// package, preceded by a comment block describing the package
+/// structure found in the APK dex files. `subpackages` holds
+/// `(first segment below the application package, class count)`
+/// pairs, largest first; the empty segment counts classes
+/// directly in the application package. The rules are exactly
+/// the default core-package rules for `package`, written out so
+/// they can be narrowed by editing instead of starting from the
+/// placeholder example.
+pub fn generated_config(package: &str, subpackages: &[(String, usize)]) -> String {
+    let mut out = String::new();
+    out.push_str("# android-shield 配置（按 APK 生成）\n");
+    out.push_str("#\n");
+    out.push_str(&format!("# 应用包名（manifest）：{package}\n"));
+    if subpackages.is_empty() {
+        out.push_str("# dex 中未发现该包名下的类，规则仍按默认核心包生成。\n");
+    } else {
+        out.push_str("# dex 中该包名下的子包结构（类数，UI 段已被下方 exclude 排除）：\n");
+        for (segment, count) in subpackages {
+            if segment.is_empty() {
+                out.push_str(&format!("#   {package}（包根类）：{count}\n"));
+            } else {
+                let ui = if DEFAULT_UI_SEGMENTS.contains(&segment.as_str()) {
+                    "（UI 层，已排除）"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("#   {package}.{segment}.*：{count}{ui}\n"));
+            }
+        }
+    }
+    out.push_str("#\n");
+    out.push_str("# 下方 include/exclude 即默认核心包规则写全：include 覆盖整个\n");
+    out.push_str("# 应用包，exclude 排除运行时包、Compose、UI 层与生成代码。\n");
+    out.push_str("# 建议先收窄到核心业务包（改 include），验证通过后再逐步扩大；\n");
+    out.push_str("# 规则语义见下方注释与 shield-config.example.yaml。\n");
+    out.push_str("#\n");
+    out.push_str(&EXAMPLE_CONFIG.replace("com.example.app", package));
+    out
+}
 
 /// Where the effective VMP rules came from, recorded in
 /// `report.json` as `rules_source`.
@@ -761,6 +806,32 @@ vmp:
             example_excludes,
             default_exclude_patterns("com.example.app")
         );
+    }
+
+    #[test]
+    fn generated_config_uses_apk_package_and_structure() {
+        let text = generated_config(
+            "com.acme.shop",
+            &[
+                ("biz".to_string(), 120),
+                ("ui".to_string(), 45),
+                (String::new(), 3),
+            ],
+        );
+        assert!(text.contains("# 应用包名（manifest）：com.acme.shop"));
+        assert!(text.contains("#   com.acme.shop.biz.*：120"));
+        assert!(text.contains("#   com.acme.shop.ui.*：45（UI 层，已排除）"));
+        assert!(!text.contains("com.example.app"));
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.rules.include.len(), 1);
+        assert_eq!(config.rules.include[0].class_pattern, "com.acme.shop.*");
+        let excludes: Vec<&str> = config
+            .rules
+            .exclude
+            .iter()
+            .map(|rule| rule.class_pattern.as_str())
+            .collect();
+        assert_eq!(excludes, default_exclude_patterns("com.acme.shop"));
     }
 
     #[test]

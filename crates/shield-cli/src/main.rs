@@ -23,7 +23,7 @@ use shield_apk::pkcs12::parse_pkcs12;
 use shield_apk::ApkWorkspace;
 use shield_dex::rules::R8Mapping;
 
-use config::{Config, EXAMPLE_CONFIG};
+use config::{generated_config, Config, EXAMPLE_CONFIG};
 use pipeline::{
     coverage_summary, inspect, mapping_text, protect, report_json, rules_summary, size_summary,
     verify, ProtectOptions,
@@ -43,9 +43,12 @@ protect options:
                            next to the input)
   --config <yaml>          shield-config.yaml (optional; without it,
                            rules default to the manifest package)
-  --init-config            Write an example shield-config.yaml to the
-                           current directory and exit (refuses to
-                           overwrite an existing file)
+  --init-config            Write shield-config.yaml to the current
+                           directory and exit (refuses to overwrite
+                           an existing file). With --input <apk>,
+                           generate rules for that APK (manifest
+                           package and dex package structure);
+                           without it, write the generic example
   --include <glob>         Include rule, repeatable (overrides config)
   --exclude <glob>         Exclude rule, repeatable (overrides config)
   --mode <mode>            Protection mode (overrides config)
@@ -377,9 +380,11 @@ fn list_key_aliases(
 /// `shield-config.example.yaml`.
 const INIT_CONFIG_NAME: &str = "shield-config.yaml";
 
-/// Write the example configuration into `dir`, refusing to
-/// overwrite an existing file so local edits are never lost.
-fn init_config(dir: &std::path::Path) -> Result<String, String> {
+/// Write the configuration into `dir`, refusing to overwrite an
+/// existing file so local edits are never lost. With `input`,
+/// the text is generated for that APK; without it, the generic
+/// example is written.
+fn init_config(dir: &std::path::Path, input: Option<&str>) -> Result<String, String> {
     let path = dir.join(INIT_CONFIG_NAME);
     if path.exists() {
         return Err(format!(
@@ -387,18 +392,72 @@ fn init_config(dir: &std::path::Path) -> Result<String, String> {
             path.display()
         ));
     }
-    std::fs::write(&path, EXAMPLE_CONFIG)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let (text, hint) = match input {
+        Some(apk) => (
+            config_text_for_apk(&read_file(apk)?)?,
+            "review include/exclude, then run",
+        ),
+        None => (
+            EXAMPLE_CONFIG.to_string(),
+            "edit the package names, then run",
+        ),
+    };
+    std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(format!(
-        "wrote {}\nedit the package names, then run: shield-cli protect --config {} --input <apk> ...\n",
+        "wrote {}\n{hint}: shield-cli protect --config {} --input <apk> ...\n",
         path.display(),
         INIT_CONFIG_NAME
     ))
 }
 
+/// Configuration text for one APK: manifest package name plus
+/// the subpackage structure under it, scanned from every
+/// `classes*.dex` class table. Dex files that fail to parse are
+/// skipped for the structure summary; the rules only need the
+/// package name.
+fn config_text_for_apk(bytes: &[u8]) -> Result<String, String> {
+    let workspace = ApkWorkspace::load(bytes).map_err(|e| e.to_string())?;
+    let package = workspace
+        .entry("AndroidManifest.xml")
+        .and_then(|entry| manifest_package_name(&entry.data))
+        .ok_or_else(|| {
+            "cannot read the package name from AndroidManifest.xml; \
+             not a standalone APK or unsupported manifest"
+                .to_string()
+        })?;
+    let prefix = format!("L{}/", package.replace('.', "/"));
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for entry in workspace.entries() {
+        let name = entry.name.rsplit('/').next().unwrap_or(&entry.name);
+        if !(name.starts_with("classes") && name.ends_with(".dex")) {
+            continue;
+        }
+        let Ok(dex) = shield_dex::model::DexFile::parse(&entry.data) else {
+            continue;
+        };
+        for class_def in &dex.class_defs {
+            let Some(descriptor) = dex.type_descriptor(class_def.class_idx) else {
+                continue;
+            };
+            let Some(rest) = descriptor.strip_prefix(&prefix) else {
+                continue;
+            };
+            let segment = match rest.split_once('/') {
+                Some((segment, _)) => segment.to_string(),
+                None => String::new(),
+            };
+            *counts.entry(segment).or_default() += 1;
+        }
+    }
+    let mut subpackages: Vec<(String, usize)> = counts.into_iter().collect();
+    subpackages.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    subpackages.truncate(30);
+    Ok(generated_config(&package, &subpackages))
+}
+
 fn cmd_protect(options: &Options) -> Result<String, String> {
     if options.contains_key("init-config") {
-        return init_config(std::path::Path::new("."));
+        return init_config(std::path::Path::new("."), opt(options, "input"));
     }
     // Resolve an explicit --ks-pass first: it wins over prompting
     // and lets alias listing run before any question is asked.
@@ -616,18 +675,36 @@ mod tests {
             std::env::temp_dir().join(format!("shield-init-config-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let message = init_config(&dir).unwrap();
+        let message = init_config(&dir, None).unwrap();
         assert!(message.contains(INIT_CONFIG_NAME));
         let written = std::fs::read_to_string(dir.join(INIT_CONFIG_NAME)).unwrap();
         assert_eq!(written, EXAMPLE_CONFIG);
         // The generated file must parse as a valid config.
         Config::parse(&written).unwrap();
-        let error = init_config(&dir).unwrap_err();
+        let error = init_config(&dir, None).unwrap_err();
         assert!(error.contains("already exists"));
         std::fs::remove_dir_all(&dir).unwrap();
         // The flag parses as a boolean protect option.
         let options = parse_options(&["--init-config".to_string()]).unwrap();
         assert!(options.contains_key("init-config"));
+    }
+
+    #[test]
+    fn init_config_for_apk_rejects_non_apk_input() {
+        let error = config_text_for_apk(b"not an apk").unwrap_err();
+        assert!(!error.is_empty());
+        // A zip without a manifest cannot yield a package name.
+        let dir = std::env::temp_dir().join(format!(
+            "shield-init-config-apk-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk = dir.join("app.apk");
+        std::fs::write(&apk, b"not an apk").unwrap();
+        let error = init_config(&dir, Some(apk.to_str().unwrap())).unwrap_err();
+        assert!(!dir.join(INIT_CONFIG_NAME).exists(), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
