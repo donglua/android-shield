@@ -230,6 +230,9 @@ fn parse_type_list(bytes: &[u8], offset: u32, type_count: usize) -> Result<Vec<u
     }
     let base = offset as usize;
     let size = read_u32(bytes, base).map_err(|_| DexError::BadTypeList { offset: base })?;
+    if size as usize > bytes.len().saturating_sub(base + 4) / 2 {
+        return Err(DexError::BadTypeList { offset: base });
+    }
     let mut list = Vec::with_capacity(size as usize);
     for i in 0..size as usize {
         let type_idx = read_u16(bytes, base + 4 + i * 2)

@@ -243,6 +243,11 @@ pub fn parse_map_list(bytes: &[u8], map_off: u32) -> Result<Vec<MapItem>, DexErr
     }
     let base = map_off as usize;
     let size = read_u32(bytes, base)? as usize;
+    // Bound the allocation by what the file can actually contain:
+    // a corrupt size must not trigger a huge allocation.
+    if size > bytes.len().saturating_sub(base + 4) / 12 {
+        return Err(DexError::TableOutOfBounds { table: "map_list" });
+    }
     let mut items = Vec::with_capacity(size);
     for i in 0..size {
         let offset = base + 4 + i * 12;
