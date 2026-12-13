@@ -433,6 +433,13 @@ pub fn protect(
         }
     }
     let mut workspace = ApkWorkspace::load(input)?;
+    if workspace.entry("assets/shield.dat").is_some() {
+        return Err(message(
+            "input APK is already protected (contains assets/shield.dat); \
+             protect the original APK instead"
+                .to_string(),
+        ));
+    }
     let manifest = workspace.entry("AndroidManifest.xml").ok_or_else(|| {
         message(
             "input has no AndroidManifest.xml; not a standalone APK \

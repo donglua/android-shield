@@ -176,11 +176,16 @@ pub fn fill_missing(
     prompter: &mut dyn Prompter,
     list_aliases: AliasLister<'_>,
     probe: &dyn Fn(&str) -> bool,
+    validate_input: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<Filled, String> {
     let mut filled = Filled::default();
 
     if current.input.is_none() {
-        filled.input = Some(ask_non_empty(prompter, "Input APK path")?);
+        let input = ask_non_empty(prompter, "Input APK path")?;
+        // Validate before asking for passwords, so an unusable
+        // input (for example an already-protected APK) fails fast.
+        validate_input(&input)?;
+        filled.input = Some(input);
     }
 
     if current.pem_signing {
@@ -368,6 +373,7 @@ mod tests {
                 Ok(vec!["debug".to_string(), "release".to_string()])
             },
             &|_| true,
+            &|_| Ok(()),
         )
         .unwrap();
         assert_eq!(filled.input.as_deref(), Some("app.apk"));
@@ -399,9 +405,13 @@ mod tests {
             native_lib_dir: Some("custom-native"),
         };
         let mut prompter = Scripted::new(&[]);
-        let filled = fill_missing(&current, &mut prompter, &|_, _, _| unreachable!(), &|_| {
-            true
-        })
+        let filled = fill_missing(
+            &current,
+            &mut prompter,
+            &|_, _, _| unreachable!(),
+            &|_| true,
+            &|_| Ok(()),
+        )
         .unwrap();
         assert!(prompter.asked.is_empty());
         assert!(filled.input.is_none() && filled.alias.is_none());
@@ -415,9 +425,13 @@ mod tests {
             ..current()
         };
         let mut prompter = Scripted::new(&[""]);
-        let filled = fill_missing(&current, &mut prompter, &|_, _, _| unreachable!(), &|_| {
-            false
-        })
+        let filled = fill_missing(
+            &current,
+            &mut prompter,
+            &|_, _, _| unreachable!(),
+            &|_| false,
+            &|_| Ok(()),
+        )
         .unwrap();
         assert_eq!(prompter.asked.len(), 1);
         assert!(prompter.asked[0].starts_with("Key password"));
@@ -433,6 +447,7 @@ mod tests {
             &mut prompter,
             &|_, _, _| Ok(vec!["only".to_string()]),
             &|_| false,
+            &|_| Ok(()),
         )
         .unwrap();
         assert_eq!(filled.input.as_deref(), Some("app.apk"));
@@ -450,10 +465,26 @@ mod tests {
             &mut prompter,
             &|_, _, _| Err("cannot read".to_string()),
             &|_| false,
+            &|_| Ok(()),
         )
         .unwrap();
         // Empty free-text alias keeps loader auto-selection.
         assert_eq!(filled.alias, None);
+    }
+
+    #[test]
+    fn invalid_input_fails_before_password_prompts() {
+        let mut prompter = Scripted::new(&["protected.apk"]);
+        let error = fill_missing(
+            &current(),
+            &mut prompter,
+            &|_, _, _| unreachable!(),
+            &|_| false,
+            &|_| Err("already protected".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(error, "already protected");
+        assert_eq!(prompter.asked.len(), 1);
     }
 
     #[test]

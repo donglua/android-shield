@@ -196,12 +196,45 @@ fn key_password_option(options: &Options) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// Reject an input that is already a protect output, so a second
+/// protection pass never stacks payloads. Unreadable or non-APK
+/// inputs pass through; later stages report those errors.
+fn reject_already_protected(input_path: &str) -> Result<(), String> {
+    let Ok(bytes) = read_file(input_path) else {
+        return Ok(());
+    };
+    if let Ok(workspace) = ApkWorkspace::load(&bytes) {
+        if workspace.entry("assets/shield.dat").is_some() {
+            return Err(
+                "input APK is already protected (contains assets/shield.dat); \
+                 protect the original APK instead"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// In interactive runs the key password is asked at a prompt, so
+/// error text must not direct the user to `--key-pass`.
+fn signing_error(message: String, interactive: bool) -> String {
+    if interactive {
+        message.replace(
+            "provide it separately (--key-pass)",
+            "enter it at the Key password prompt",
+        )
+    } else {
+        message
+    }
+}
+
 fn load_signing_key(
     options: &Options,
     keystore_path: Option<&str>,
     mut store_password: Option<Vec<u8>>,
     alias: Option<&str>,
     prompted_key_password: Option<Vec<u8>>,
+    interactive: bool,
 ) -> Result<SigningKey, String> {
     if let Some(keystore_path) = keystore_path {
         let bytes = read_file(keystore_path)?;
@@ -225,7 +258,7 @@ fn load_signing_key(
         if let Some(password) = &mut key_password {
             password.fill(0);
         }
-        return result.map_err(|e| e.to_string());
+        return result.map_err(|e| signing_error(e.to_string(), interactive));
     }
     if let (Some(cert), Some(key)) = (opt(options, "cert"), opt(options, "key")) {
         let cert_pem = read_text(cert)?;
@@ -238,7 +271,7 @@ fn load_signing_key(
         if let Some(password) = &mut key_password {
             password.fill(0);
         }
-        return result.map_err(|e| e.to_string());
+        return result.map_err(|e| signing_error(e.to_string(), interactive));
     }
     Err("signing material required: --keystore with --ks-pass, or --cert with --key".to_string())
 }
@@ -295,6 +328,9 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         Some(spec) => Some(resolve_password(spec, "keystore password")?),
         None => None,
     };
+    if let Some(input) = opt(options, "input") {
+        reject_already_protected(input)?;
+    }
     let mut filled = prompt::Filled::default();
     let interactive = prompt::interactive_allowed(options.contains_key("no-interactive"));
     if interactive {
@@ -313,6 +349,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
             &mut prompt::TerminalPrompter,
             &|keystore, password, key| list_key_aliases(keystore, password, key),
             &|path| std::path::Path::new(path).exists(),
+            &|path| reject_already_protected(path),
         )?;
         if store_password.is_none() {
             store_password = filled.store_password.take();
@@ -361,13 +398,49 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         Some(path) => Some(R8Mapping::parse(&read_text(path)?).map_err(|e| e.to_string())?),
         None => None,
     };
-    let signing_key = load_signing_key(
-        options,
-        opt(options, "keystore").or(filled.keystore.as_deref()),
-        store_password,
-        opt(options, "ks-key-alias").or(filled.alias.as_deref()),
-        filled.key_password.clone(),
-    )?;
+    // Interactive runs ask for the key password up front; if it
+    // was left empty (or mistyped) and decryption fails, ask once
+    // more with the reason instead of failing the whole run. The
+    // store password is cloned per attempt because loading
+    // zeroizes its copy.
+    let mut signing_key = None;
+    let mut last_error = String::new();
+    for attempt in 0..=2 {
+        match load_signing_key(
+            options,
+            opt(options, "keystore").or(filled.keystore.as_deref()),
+            store_password.clone(),
+            opt(options, "ks-key-alias").or(filled.alias.as_deref()),
+            filled.key_password.clone(),
+            interactive,
+        ) {
+            Ok(key) => {
+                signing_key = Some(key);
+                break;
+            }
+            Err(error) => {
+                let retryable = interactive
+                    && attempt < 2
+                    && key_password_option(options)?.is_none()
+                    && error.contains("private key decryption failed");
+                last_error = error;
+                if !retryable {
+                    break;
+                }
+                eprintln!(
+                    "note: the key password differs from the store password \
+                     (or was mistyped); enter the key password"
+                );
+                let password =
+                    prompt::Prompter::ask_secret(&mut prompt::TerminalPrompter, "Key password")?;
+                filled.key_password = (!password.is_empty()).then_some(password);
+            }
+        }
+    }
+    if let Some(password) = &mut store_password {
+        password.fill(0);
+    }
+    let signing_key = signing_key.ok_or(last_error)?;
     let bridge_dex = match opt(options, "bridge-dex").or(filled.bridge_dex.as_deref()) {
         Some(path) => Some(read_file(path)?),
         None => None,
@@ -483,6 +556,18 @@ mod tests {
         }
         let options = parse_options(&[]).unwrap();
         assert!(key_password_option(&options).unwrap().is_none());
+    }
+
+    #[test]
+    fn interactive_signing_error_names_the_prompt_not_the_flag() {
+        let message = "JKS private key decryption failed: the key password \
+                       likely differs from the store password; provide it \
+                       separately (--key-pass)"
+            .to_string();
+        let interactive = signing_error(message.clone(), true);
+        assert!(interactive.contains("Key password prompt"));
+        assert!(!interactive.contains("--key-pass"));
+        assert_eq!(signing_error(message.clone(), false), message);
     }
 
     #[test]
