@@ -32,10 +32,13 @@ use shield_dex::extractor::{
     lower_method, ExtractError, ExtractedMethod, FieldSig, IrOp, MethodSig, Signature, Symbols,
 };
 use shield_dex::model::DexFile;
-use shield_dex::remap::{bridge_symbol_additions, bridge_symbols, remap_dex};
+use shield_dex::remap::{
+    bridge_symbol_additions_for, bridge_symbols_for, remap_dex, RemapError, RemapOutcome,
+};
 use shield_dex::rules::{
-    check_dex_features, check_eligibility, check_invoke_super_interface, estimate_stub_additions,
-    select_methods, IndexCapacity, R8Mapping, SelectedMethod, SkipReason,
+    check_dex_features, check_eligibility, check_invoke_super_interface,
+    estimate_stub_additions_for, select_methods, IndexCapacity, R8Mapping, SelectedMethod,
+    SkipReason,
 };
 use shield_dex::shld_emit::emit_container;
 use shield_dex::stub::{generate_stub, StubSpec};
@@ -340,6 +343,27 @@ fn derive_payload_key(salt: &[u8; 4]) -> [u8; 32] {
     sha256(&material)
 }
 
+/// Bridge entry points a set of selected methods' stubs reference:
+/// return descriptors (for `exec*` selection) and parameter
+/// descriptors (for boxing `valueOf` selection).
+fn stub_bridge_needs<'a>(
+    methods: impl Iterator<Item = (&'a str, &'a str)>,
+) -> (Vec<String>, Vec<String>) {
+    let mut returns: Vec<String> = Vec::new();
+    let mut params: Vec<String> = Vec::new();
+    for (return_type, params_descriptor) in methods {
+        if !returns.iter().any(|d| d == return_type) {
+            returns.push(return_type.to_string());
+        }
+        for param in split_params(params_descriptor) {
+            if !params.contains(&param) {
+                params.push(param);
+            }
+        }
+    }
+    (returns, params)
+}
+
 /// Run the full protection pipeline over `input` APK bytes and
 /// return the signed output plus its report.
 pub fn protect(
@@ -401,7 +425,23 @@ pub fn protect(
                 if selected.is_empty() {
                     Ok(())
                 } else {
-                    IndexCapacity::of(dex, estimate_stub_additions(dex)).check()
+                    let (returns, params) = stub_bridge_needs(
+                        selected
+                            .iter()
+                            .map(|m| (m.return_type.as_str(), m.params.as_str())),
+                    );
+                    let return_refs: Vec<&str> = returns.iter().map(String::as_str).collect();
+                    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+                    let capacity = IndexCapacity::of(
+                        dex,
+                        estimate_stub_additions_for(dex, &return_refs, &param_refs),
+                    );
+                    if let Some(detail) = capacity.overflow_detail() {
+                        report.warnings.push(format!(
+                            "{dex_entry}: skipped virtualization, DEX index capacity exceeded: {detail}"
+                        ));
+                    }
+                    capacity.check()
                 }
             });
             for method in selected {
@@ -506,6 +546,83 @@ pub fn protect(
             .push("vmp.enabled is false; no methods were virtualized".to_string());
     }
 
+    // Preflight index remapping per DEX before emitting anything:
+    // a DEX whose ID tables (or `const-string` operands) would
+    // overflow after stub-symbol injection is skipped wholesale —
+    // its methods stay unvirtualized and are reported as skipped
+    // with the overflowing table counts — instead of failing the
+    // whole APK. Other DEX files continue. The Pass 1 capacity
+    // gate estimates the same additions, but only remapping sees
+    // the exact post-reorder indices (notably `21c` const-string).
+    let mut remap_outcomes: Vec<Option<RemapOutcome>> = Vec::new();
+    if config.vmp_enabled {
+        for (dex_index, dex_pending) in pending.iter_mut().enumerate() {
+            if dex_pending.is_empty() {
+                remap_outcomes.push(None);
+                continue;
+            }
+            let dex_entry = &dex_names[dex_index];
+            let (returns, params) = stub_bridge_needs(dex_pending.iter().map(|item| {
+                (
+                    item.selected.return_type.as_str(),
+                    item.selected.params.as_str(),
+                )
+            }));
+            let return_refs: Vec<&str> = returns.iter().map(String::as_str).collect();
+            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+            match remap_dex(
+                &dex_files[dex_index],
+                &bridge_symbol_additions_for(
+                    isa::bridge::CLASS_DESCRIPTOR,
+                    &return_refs,
+                    &param_refs,
+                ),
+            ) {
+                Ok(outcome) => remap_outcomes.push(Some(outcome)),
+                Err(error @ RemapError::DexIndexOverflow { .. }) => {
+                    report.warnings.push(format!(
+                        "{dex_entry}: skipped virtualization, index remapping failed: {error}"
+                    ));
+                    for item in dex_pending.drain(..) {
+                        report.skipped.push(SkippedMethod {
+                            dex_entry: dex_entry.clone(),
+                            class_name: item.selected.class_name,
+                            method_name: item.selected.method_name,
+                            params: item.selected.params,
+                            return_type: item.selected.return_type,
+                            reason: SkipReason::DexIndexOverflow,
+                        });
+                    }
+                    remap_outcomes.push(None);
+                }
+                Err(error) => {
+                    return Err(message(format!(
+                        "{dex_entry}: index remapping failed: {error}"
+                    )));
+                }
+            }
+        }
+        // Rebuild the protected list and method ids from what
+        // survived preflight, so ids stay dense and match the
+        // SHLD container method table order.
+        report.protected.clear();
+        let mut next_id: u32 = 0;
+        for (dex_index, dex_pending) in pending.iter_mut().enumerate() {
+            for item in dex_pending.iter_mut() {
+                item.method_id = next_id;
+                next_id += 1;
+                report.protected.push(ProtectedMethod {
+                    method_id: item.method_id,
+                    dex_entry: dex_names[dex_index].clone(),
+                    class_name: item.selected.class_name.clone(),
+                    method_name: item.selected.method_name.clone(),
+                    params: item.selected.params.clone(),
+                    return_type: item.selected.return_type.clone(),
+                });
+            }
+        }
+    }
+
     // Emit the SHLD container over all DEX files, then stub-replace
     // each DEX that contributed methods.
     if !report.protected.is_empty() {
@@ -545,13 +662,25 @@ pub fn protect(
                 continue;
             }
             let dex_entry = &dex_names[dex_index];
-            let outcome = remap_dex(
-                &dex_files[dex_index],
-                &bridge_symbol_additions(isa::bridge::CLASS_DESCRIPTOR),
-            )
-            .map_err(|e| message(format!("{dex_entry}: index remapping failed: {e}")))?;
+            let outcome = remap_outcomes[dex_index]
+                .take()
+                .expect("preflight remapped every DEX with pending methods");
             let mut dex = outcome.dex;
-            let symbols = bridge_symbols(&dex, isa::bridge::CLASS_DESCRIPTOR).ok_or_else(|| {
+            let (returns, params) = stub_bridge_needs(dex_pending.iter().map(|item| {
+                (
+                    item.selected.return_type.as_str(),
+                    item.selected.params.as_str(),
+                )
+            }));
+            let return_refs: Vec<&str> = returns.iter().map(String::as_str).collect();
+            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+            let symbols = bridge_symbols_for(
+                &dex,
+                isa::bridge::CLASS_DESCRIPTOR,
+                &return_refs,
+                &param_refs,
+            )
+            .ok_or_else(|| {
                 message(format!(
                     "{dex_entry}: bridge symbols missing after remapping"
                 ))
@@ -1210,6 +1339,229 @@ mod tests {
         // Same seed, same input: byte-identical output.
         let (signed_again, _) = protect(&fixture_apk(), &options).unwrap();
         assert_eq!(signed, signed_again);
+    }
+
+    /// DEX whose `method_ids` table is already at the 65535 limit:
+    /// same `Calc` class as [`fixture_dex`], plus filler method
+    /// references so stub injection cannot add bridge symbols.
+    fn overflow_dex() -> Vec<u8> {
+        let filler = 65_535 - 2;
+        let mut strings: Vec<String> = vec![
+            "I".into(),
+            "II".into(),
+            "III".into(),
+            "Lcom/example/Calc;".into(),
+            "add".into(),
+            "twice".into(),
+        ];
+        for i in 0..filler {
+            strings.push(format!("f{i:05}"));
+        }
+        strings.sort();
+        let string_positions: std::collections::HashMap<&str, u32> = strings
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), i as u32))
+            .collect();
+        let string_idx = |value: &str| string_positions[value];
+        // Method names in table order: add, f00000.., twice.
+        let mut method_names: Vec<String> = vec!["add".into()];
+        for i in 0..filler {
+            method_names.push(format!("f{i:05}"));
+        }
+        method_names.push("twice".into());
+        let method_count = method_names.len();
+
+        let header_size = 0x70usize;
+        let string_ids_off = header_size;
+        let type_ids_off = string_ids_off + strings.len() * 4;
+        let proto_ids_off = type_ids_off + 2 * 4;
+        let method_ids_off = proto_ids_off + 2 * 12;
+        let class_defs_off = method_ids_off + method_count * 8;
+        let data_off = class_defs_off + 32;
+
+        let mut data: Vec<u8> = Vec::new();
+        let mut string_data_offsets = Vec::new();
+        for value in &strings {
+            string_data_offsets.push(data_off + data.len());
+            uleb(&mut data, value.len() as u32);
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+        }
+        let align4 = |data: &mut Vec<u8>| {
+            while !(data_off + data.len()).is_multiple_of(4) {
+                data.push(0);
+            }
+        };
+        align4(&mut data);
+        let params_i_off = data_off + data.len();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        let params_ii_off = data_off + data.len();
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        let code_item = |registers: u16, ins: u16, insns: &[u16]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&registers.to_le_bytes());
+            out.extend_from_slice(&ins.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(insns.len() as u32).to_le_bytes());
+            for unit in insns {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        };
+        align4(&mut data);
+        let add_code_off = data_off + data.len();
+        data.extend_from_slice(&code_item(4, 2, &[0x0090, 0x0302, 0x000f]));
+        align4(&mut data);
+        let twice_code_off = data_off + data.len();
+        data.extend_from_slice(&code_item(2, 2, &[0x0090, 0x0101, 0x000f]));
+        let class_data_off = data_off + data.len();
+        uleb(&mut data, 0);
+        uleb(&mut data, 0);
+        uleb(&mut data, 1);
+        uleb(&mut data, 1);
+        uleb(&mut data, 0); // add = method 0
+        uleb(&mut data, 0x9);
+        uleb(&mut data, add_code_off as u32);
+        uleb(&mut data, (method_count - 1) as u32); // twice = last method
+        uleb(&mut data, 0x1);
+        uleb(&mut data, twice_code_off as u32);
+        align4(&mut data);
+        let map_off = data_off + data.len();
+        let map_entries: [(u16, u32, u32); 8] = [
+            (0x0000, 1, 0),
+            (0x0001, strings.len() as u32, string_ids_off as u32),
+            (0x0002, 2, type_ids_off as u32),
+            (0x0003, 2, proto_ids_off as u32),
+            (0x0005, method_count as u32, method_ids_off as u32),
+            (0x0006, 1, class_defs_off as u32),
+            (0x1001, 2, params_i_off as u32),
+            (0x2002, strings.len() as u32, string_data_offsets[0] as u32),
+        ];
+        data.extend_from_slice(&(map_entries.len() as u32).to_le_bytes());
+        for (type_code, size, offset) in map_entries {
+            data.extend_from_slice(&type_code.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+        let file_size = data_off + data.len();
+        let mut out = vec![0u8; header_size];
+        out[..8].copy_from_slice(b"dex\n035\0");
+        let put_u32 = |out: &mut Vec<u8>, offset: usize, value: u32| {
+            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put_u32(&mut out, 32, file_size as u32);
+        put_u32(&mut out, 36, header_size as u32);
+        put_u32(&mut out, 40, 0x1234_5678);
+        put_u32(&mut out, 52, map_off as u32);
+        put_u32(&mut out, 56, strings.len() as u32);
+        put_u32(&mut out, 60, string_ids_off as u32);
+        put_u32(&mut out, 64, 2);
+        put_u32(&mut out, 68, type_ids_off as u32);
+        put_u32(&mut out, 72, 2);
+        put_u32(&mut out, 76, proto_ids_off as u32);
+        put_u32(&mut out, 88, method_count as u32);
+        put_u32(&mut out, 92, method_ids_off as u32);
+        put_u32(&mut out, 96, 1);
+        put_u32(&mut out, 100, class_defs_off as u32);
+        put_u32(&mut out, 104, data.len() as u32);
+        put_u32(&mut out, 108, data_off as u32);
+        for offset in &string_data_offsets {
+            out.extend_from_slice(&(*offset as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&string_idx("I").to_le_bytes());
+        out.extend_from_slice(&string_idx("Lcom/example/Calc;").to_le_bytes());
+        out.extend_from_slice(&string_idx("II").to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(params_i_off as u32).to_le_bytes());
+        out.extend_from_slice(&string_idx("III").to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(params_ii_off as u32).to_le_bytes());
+        for (i, name) in method_names.iter().enumerate() {
+            out.extend_from_slice(&1u16.to_le_bytes()); // class Calc
+            let proto_idx: u16 = if name == "add" { 1 } else { 0 };
+            out.extend_from_slice(&proto_idx.to_le_bytes());
+            out.extend_from_slice(&string_idx(name).to_le_bytes());
+            let _ = i;
+        }
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(class_data_off as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&data);
+        assert_eq!(out.len(), file_size);
+        let signature = shield_dex::header::sha1(&out[32..]);
+        out[12..32].copy_from_slice(&signature);
+        let checksum = shield_dex::header::adler32(&out[12..]);
+        out[8..12].copy_from_slice(&checksum.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn protect_skips_overflow_dex_and_continues() {
+        // classes2.dex is at the method_ids limit: it is skipped
+        // wholesale with counts in the report, classes.dex is still
+        // protected, and the APK is produced and verifies.
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                [3, 0, 8, 0].repeat(16),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new("classes2.dex", CompressionMethod::Deflated, overflow_dex()),
+            WriteEntry::new(
+                "resources.arsc",
+                CompressionMethod::Stored,
+                [2, 0, 12, 0].repeat(16),
+            ),
+        ])
+        .unwrap();
+        let config = Config::parse(
+            "version: 1\nmode: fast\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+        )
+        .unwrap();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: Vec::new(),
+            seed: Some(42),
+        };
+        let (signed, report) = protect(&apk, &options).unwrap();
+        assert_eq!(report.protected.len(), 2);
+        assert!(report
+            .protected
+            .iter()
+            .all(|m| m.dex_entry == "classes.dex"));
+        assert_eq!(report.skipped.len(), 2);
+        assert!(report
+            .skipped
+            .iter()
+            .all(|m| m.dex_entry == "classes2.dex" && m.reason == SkipReason::DexIndexOverflow));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("classes2.dex") && w.contains("method_ids has 65535 entries")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(report_json(&report).contains("DEX_INDEX_OVERFLOW"));
+        assert!(verify(&signed, None, false).unwrap().contains("verify: ok"));
     }
 
     #[test]

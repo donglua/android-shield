@@ -48,7 +48,7 @@ crates/shield-dex/src/
 | **注解排序** | `annotations_directory_item` 内 `field_annotations`、`method_annotations`、`parameter_annotations` 分别按 `field_idx` / `method_idx` 升序；`annotation_set_item` 按 `type_idx` 升序；`encoded_annotation` 内元素按 `name_idx` 升序 | 所有注解段写回前强制重排 |
 | **段边界对齐** | `code_item`、`type_list`、`annotation_set_item`、`annotation_set_ref_list`、`annotations_directory_item`、`call_site_ids`、`method_handles` 必须 4 字节对齐；`string_data_item`、`class_data_item`、`debug_info_item`、`annotation_item`、`encoded_array_item` 为 1 字节对齐 | `writer.rs` 按段类型统一补齐 `0x00` 对齐填充 |
 | **`code_item.tries` 对齐** | 当 `tries_size` 大于 `0` 且 `insns_size` 为奇数时，`insns[]` 与 `tries[]` 之间必须插入 2 字节 `0x0000` padding | 根据 `(insns_size & 1) != 0` 自动补齐 |
-| **64K 索引容量与 `21c` 约束** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不超过 `65535`；同时 `string_ids` 重排后不得导致任意未修改方法内 `21c` 格式 `const-string` 的目标索引达到或超过 `65536` | Pass 1 按目标 DEX 实际所需引用执行精确预检，超限时跳过该 DEX 并在 `report.json` 告警 |
+| **64K 索引容量与 `21c` 约束** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不超过 `65535`；同时 `string_ids` 重排后不得导致任意未修改方法内 `21c` 格式 `const-string` 的目标索引达到或超过 `65536` | Pass 1 按目标 DEX 实际待保护方法所需的 `exec*`/装箱入口精确预检（只注入用到的桥接符号，已有引用去重共享），超限时跳过该 DEX 并在 `report.json` 告警中给出溢出表与计数；emit 前再以真实重映射预检兜底（含 `21c` 约束），溢出的 DEX 整包跳过、其余 DEX 继续，不整包失败 |
 | **DEX v39+ 隐藏 API 段** | `TYPE_HIDDENAPI_CLASS_DATA_ITEM (0xF000)` 内部标志位顺序与 `class_data_item` 的字段/方法顺序严格绑定 | `parser.rs` 检测到 `0xF000` 时按新顺序同步重排，或在一期配置下触发安全降级跳过 |
 
 ## 3. 全 DEX 索引重映射清单（`remap.rs`）
