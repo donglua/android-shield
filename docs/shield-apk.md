@@ -40,6 +40,7 @@ crates/shield-apk/src/
    - 过滤原 `META-INF/MANIFEST.MF`、`META-INF/*.SF`、`META-INF/*.RSA`、`META-INF/*.DSA`、`META-INF/*.EC` 与 `META-INF/SIG-*`，避免残留失效的 v1 签名条目。
    - 旧 APK Signing Block（含 Walle / VasDolly 等自定义渠道 Pair）在重打包重签名时统一丢弃；渠道写入必须在 `shield-cli protect` 之后执行，或通过后续扩展的自定义 Signing Block Pair 接口写入。
 3. **条目压缩策略**：
+   - 未改动的 `DEFLATED` 条目**原样复制原始压缩流**，不重新压缩（压缩字节与文件偏移无关，对齐填充可独立变化）；任何改写都会丢弃保留的压缩流。被改写条目使用动态 Huffman DEFLATE（按块在 stored/fixed/dynamic 中取最小），压缩率与原工具链同级。
    - `resources.arsc`：强制 `STORED`（不压缩）。
    - 原 APK 既有的 `lib/<abi>/*.so`：**保留原压缩方式**。原为 `STORED` 的，64 位 ABI（`arm64-v8a` / `x86_64`）按 16 KB 偏移对齐，32 位 ABI（`armeabi-v7a` / `x86`）按 4 KB 偏移对齐；原为 `DEFLATED`（如 `extractNativeLibs="true"` 场景）的保持 `DEFLATED`，避免强行展开导致包体膨胀。
    - 新增注入的 `libshield.so`：强制 `STORED`（体积较小，在 `extractNativeLibs="true"` 与 `"false"` 下均可正常加载），64 位按 16 KB 对齐、32 位按 4 KB 对齐。
@@ -191,9 +192,9 @@ APK 的 16 KB 兼容由 **ZIP 容器偏移对齐** 与 **ELF64 内部段对齐**
 
 ### 6.2 分级门禁策略（严控增量、不破坏存量）
 
-- **自研注入的 64 位 `libshield.so`（硬阻断，不可豁免）**：`runtime-native` 链接 64 位库时强制传入 `-Wl,-z,max-page-size=16384`（32 位维持 4 KB 对齐）。`elf_audit.rs` 除执行上述 4 项检查外，额外检查动态导出符号表（仅允许暴露 `JNI_OnLoad`）；任一项不达标直接阻断打包并报错。
+- **自研注入的 64 位 `libshield.so`（硬阻断，不可豁免）**：`runtime-native` 链接 64 位库时强制传入 `-Wl,-z,max-page-size=16384`（32 位维持 4 KB 对齐），构建脚本 strip 后校验 `PT_LOAD` 对齐。`protect` 对注入库执行上述页对齐检查，任一项不达标直接阻断打包并提示重编；动态导出符号表（仅允许暴露 `JNI_OnLoad`）为告警项。`report.json` 的 `sizes.shield_16kb_ok` 记录结论。
 - **原 APK 自带的第三方 64 位 `.so`（原样保留，分级告警）**：历史闭源 4 KB `.so` 不可无损强改 ELF 头，`shield-apk` 严格保持其字节原样不作破坏：
-  - **默认模式（`warn`）**：检出不合规三方 `.so` 时正常完成打包，并在控制台与 `report.json`（由 `shield-core` 定义）列出问题库清单、具体违规项并注明来源为原包自带；
+  - **默认模式（`warn`）**：检出不合规三方 `.so` 时正常完成打包，并在控制台与 `report.json` 列出问题库清单（`sizes.preexisting_non_16kb_libraries`）、具体违规项并注明来源为原包自带。APK Analyzer 的 16 KB 警告若只涉及这些库，来源即原包，与注入运行时无关；
   - **严格门禁模式（`--strict-16kb`）**：用于 Google Play 上架前 CI 校验，检出任意不合规的 64 位 `.so` 即返回非零退出码并中止打包。
 
 ## 7. `inspect` 与 `verify` 命令契约（`verify.rs`）
