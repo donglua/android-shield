@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod align;
+pub mod axml;
 pub(crate) mod bigint;
 pub mod deflate;
 pub(crate) mod der;
