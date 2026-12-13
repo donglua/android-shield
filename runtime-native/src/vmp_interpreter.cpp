@@ -431,7 +431,8 @@ private:
     }
 
     // Synthetic Java exception (div-by-zero, NPE, ...).
-    Flow raise(const char* class_name, Status fault_status) noexcept {
+    Flow raise(const char* class_name, Status fault_status,
+               const char* message = nullptr) noexcept {
         if (env_ == nullptr) {
             return route_exception(nullptr, fault_status);
         }
@@ -440,7 +441,7 @@ private:
             env_->ExceptionClear();
             return fail_flow(Status::kJniException);
         }
-        env_->ThrowNew(cls, class_name);
+        env_->ThrowNew(cls, message);
         env_->DeleteLocalRef(cls);
         return capture_jni_exception(fault_status);
     }
@@ -803,7 +804,7 @@ Flow Runner::step(std::uint8_t op) noexcept {
             std::int32_t r = 0;
             if (!bin_i32(c[7], lhs, rhs, r)) {
                 if (c[7] > shld::bin_op::USHR) return fail_flow(Status::kInvalidOpcode);
-                return raise("java/lang/ArithmeticException", Status::kArithmeticFault);
+                return raise("java/lang/ArithmeticException", Status::kArithmeticFault, "/ by zero");
             }
             store_scalar(c[1], static_cast<std::uint64_t>(static_cast<std::int64_t>(r)),
                          shld::value_kind::INT);
@@ -871,7 +872,7 @@ Flow Runner::step(std::uint8_t op) noexcept {
         }
         std::uint64_t r = 0;
         if (!bin_op_full(op, frame_.regs[c[2]].raw, frame_.regs[c[3]].raw, r)) {
-            return raise("java/lang/ArithmeticException", Status::kArithmeticFault);
+            return raise("java/lang/ArithmeticException", Status::kArithmeticFault, "/ by zero");
         }
         store_scalar(c[1], r, shld::value_kind::LONG);
         pc_ += 4;
@@ -1107,7 +1108,10 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             if (!reg_ok(c[1]) || !reg_ok(c[2])) return fail_flow(Status::kRegisterOutOfBounds);
             const std::int32_t length = frame_.regs[c[2]].as_i32();
             if (length < 0) {
-                return raise("java/lang/NegativeArraySizeException", Status::kJniException);
+                char message[32];
+                std::snprintf(message, sizeof(message), "%d", length);
+                return raise("java/lang/NegativeArraySizeException",
+                             Status::kJniException, message);
             }
             jobject array = nullptr;
             if (!new_array_of(type_descriptor(read_u32_le(c + 3)), length, array)) {
@@ -1148,8 +1152,11 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             const std::int32_t index = frame_.regs[index_reg].as_i32();
             const jsize length = env_->GetArrayLength(static_cast<jarray>(array));
             if (index < 0 || index >= length) {
+                char message[96];
+                std::snprintf(message, sizeof(message),
+                              "length=%d; index=%d", length, index);
                 return raise("java/lang/ArrayIndexOutOfBoundsException",
-                             Status::kJniException);
+                             Status::kJniException, message);
             }
             const bool is_get = op == AGET;
             // Register slots hold float/double as bit patterns; a put
@@ -1164,7 +1171,7 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                     jboolean v = static_cast<jboolean>(raw & 1u);
                     if (is_get) env_->GetBooleanArrayRegion(static_cast<jbooleanArray>(array), index, 1, &v);
                     else env_->SetBooleanArrayRegion(static_cast<jbooleanArray>(array), index, 1, &v);
-                    raw = v;
+                    raw = v & 1u;
                     break;
                 }
                 case shld::value_kind::BYTE: {
@@ -1188,20 +1195,35 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                     raw = static_cast<std::uint64_t>(static_cast<std::int64_t>(v));
                     break;
                 }
-                case shld::value_kind::INT:
-                case shld::value_kind::FLOAT: {
+                case shld::value_kind::INT: {
                     jint v = static_cast<jint>(raw);
                     if (is_get) env_->GetIntArrayRegion(static_cast<jintArray>(array), index, 1, &v);
                     else env_->SetIntArrayRegion(static_cast<jintArray>(array), index, 1, &v);
-                    raw = static_cast<std::uint32_t>(v);
+                    raw = static_cast<std::uint64_t>(
+                        static_cast<std::int64_t>(v));
                     break;
                 }
-                case shld::value_kind::LONG:
-                case shld::value_kind::DOUBLE: {
+                case shld::value_kind::FLOAT: {
+                    // Typed region: int region on a float array is
+                    // a JNI type mismatch (CheckJNI aborts).
+                    jfloat v = f32_of(raw);
+                    if (is_get) env_->GetFloatArrayRegion(static_cast<jfloatArray>(array), index, 1, &v);
+                    else env_->SetFloatArrayRegion(static_cast<jfloatArray>(array), index, 1, &v);
+                    raw = bits_of(v);
+                    break;
+                }
+                case shld::value_kind::LONG: {
                     jlong v = static_cast<jlong>(raw);
                     if (is_get) env_->GetLongArrayRegion(static_cast<jlongArray>(array), index, 1, &v);
                     else env_->SetLongArrayRegion(static_cast<jlongArray>(array), index, 1, &v);
                     raw = static_cast<std::uint64_t>(v);
+                    break;
+                }
+                case shld::value_kind::DOUBLE: {
+                    jdouble v = f64_of(raw);
+                    if (is_get) env_->GetDoubleArrayRegion(static_cast<jdoubleArray>(array), index, 1, &v);
+                    else env_->SetDoubleArrayRegion(static_cast<jdoubleArray>(array), index, 1, &v);
+                    raw = bits_of(v);
                     break;
                 }
                 case shld::value_kind::OBJ: {
@@ -1243,24 +1265,28 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             }
             const jsize count = static_cast<jsize>(byte_len / width);
             const std::uint8_t* data = c + 8;
-            switch (width) {
-                case 1:
-                    env_->SetByteArrayRegion(static_cast<jbyteArray>(array), 0, count,
-                                             reinterpret_cast<const jbyte*>(data));
-                    break;
-                case 2:
-                    env_->SetShortArrayRegion(static_cast<jshortArray>(array), 0, count,
-                                              reinterpret_cast<const jshort*>(data));
-                    break;
-                case 4:
-                    env_->SetIntArrayRegion(static_cast<jintArray>(array), 0, count,
-                                            reinterpret_cast<const jint*>(data));
-                    break;
-                default:
-                    env_->SetLongArrayRegion(static_cast<jlongArray>(array), 0, count,
-                                             reinterpret_cast<const jlong*>(data));
-                    break;
+            // Width alone does not identify the element type
+            // (boolean/byte, char/short, int/float, long/double),
+            // so a typed region call can mismatch the array type.
+            // A primitive-array critical section copies the raw
+            // payload for any primitive component type.
+            const jsize length = env_->GetArrayLength(static_cast<jarray>(array));
+            if (count > length) {
+                char message[96];
+                std::snprintf(message, sizeof(message),
+                              "length=%d; index=%d", length, count - 1);
+                return raise("java/lang/ArrayIndexOutOfBoundsException",
+                             Status::kJniException, message);
             }
+            void* critical = env_->GetPrimitiveArrayCritical(
+                static_cast<jarray>(array), nullptr);
+            if (critical == nullptr) {
+                if (jni_failed(flow)) return flow;
+                return fail_flow(Status::kJniException);
+            }
+            std::memcpy(critical, data, byte_len);
+            env_->ReleasePrimitiveArrayCritical(
+                static_cast<jarray>(array), critical, 0);
             if (jni_failed(flow)) return flow;
             pc_ += 8 + byte_len;
             return Flow::kContinue;
@@ -1291,8 +1317,10 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                     case 'B': { jbyte v = static_cast<jbyte>(reg.raw); env_->SetByteArrayRegion(static_cast<jbyteArray>(array), index, 1, &v); break; }
                     case 'C': { jchar v = static_cast<jchar>(reg.raw); env_->SetCharArrayRegion(static_cast<jcharArray>(array), index, 1, &v); break; }
                     case 'S': { jshort v = static_cast<jshort>(reg.raw); env_->SetShortArrayRegion(static_cast<jshortArray>(array), index, 1, &v); break; }
-                    case 'I': case 'F': { jint v = static_cast<jint>(reg.raw); env_->SetIntArrayRegion(static_cast<jintArray>(array), index, 1, &v); break; }
-                    case 'J': case 'D': { jlong v = static_cast<jlong>(reg.raw); env_->SetLongArrayRegion(static_cast<jlongArray>(array), index, 1, &v); break; }
+                    case 'I': { jint v = static_cast<jint>(reg.raw); env_->SetIntArrayRegion(static_cast<jintArray>(array), index, 1, &v); break; }
+                    case 'F': { jfloat v = f32_of(reg.raw); env_->SetFloatArrayRegion(static_cast<jfloatArray>(array), index, 1, &v); break; }
+                    case 'J': { jlong v = static_cast<jlong>(reg.raw); env_->SetLongArrayRegion(static_cast<jlongArray>(array), index, 1, &v); break; }
+                    case 'D': { jdouble v = f64_of(reg.raw); env_->SetDoubleArrayRegion(static_cast<jdoubleArray>(array), index, 1, &v); break; }
                     default:
                         env_->SetObjectArrayElement(static_cast<jobjectArray>(array), index,
                                                     reg.ref_handle);
@@ -1370,7 +1398,7 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
     }
     switch (kind) {
         FIELD_CASE(shld::value_kind::BOOL, jboolean, GetBooleanField, SetBooleanField,
-                   GetStaticBooleanField, SetStaticBooleanField, v, static_cast<jboolean>(raw & 1u))
+                   GetStaticBooleanField, SetStaticBooleanField, v & 1u, static_cast<jboolean>(raw & 1u))
         FIELD_CASE(shld::value_kind::BYTE, jbyte, GetByteField, SetByteField,
                    GetStaticByteField, SetStaticByteField,
                    static_cast<std::uint64_t>(static_cast<std::int64_t>(v)),

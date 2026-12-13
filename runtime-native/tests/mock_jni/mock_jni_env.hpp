@@ -256,6 +256,13 @@ public:
                 arr->elements[static_cast<std::size_t>(index)] = value;
             }
         };
+        jni_table.GetPrimitiveArrayCritical = [](JNIEnv*, jarray array, jboolean*) -> void* {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            return a != nullptr && !a->bytes.empty()
+                       ? static_cast<void*>(a->bytes.data())
+                       : nullptr;
+        };
+        jni_table.ReleasePrimitiveArrayCritical = [](JNIEnv*, jarray, void*, jint) {};
         jni_table.MonitorEnter = [](JNIEnv*, jobject) -> jint { return 0; };
         jni_table.MonitorExit = [](JNIEnv*, jobject) -> jint { return 0; };
         jni_table.GetByteArrayRegion = [](JNIEnv*, jbyteArray array, jsize start, jsize len, jbyte* buf) {

@@ -121,6 +121,8 @@ struct JNINativeInterface_ {
     jstring (*NewStringUTF)(JNIEnv* env, const char* bytes);
     jobjectArray (*NewObjectArray)(JNIEnv* env, jsize length, jclass elementClass, jobject initialElement);
     void (*SetObjectArrayElement)(JNIEnv* env, jobjectArray array, jsize index, jobject value);
+    void* (*GetPrimitiveArrayCritical)(JNIEnv* env, jarray array, jboolean* isCopy);
+    void (*ReleasePrimitiveArrayCritical)(JNIEnv* env, jarray array, void* carray, jint mode);
     jint (*MonitorEnter)(JNIEnv* env, jobject obj);
     jint (*MonitorExit)(JNIEnv* env, jobject obj);
     void (*GetByteArrayRegion)(JNIEnv* env, jbyteArray array, jsize start, jsize len, jbyte* buf);
@@ -295,6 +297,12 @@ struct _JNIEnv {
     }
     void SetObjectArrayElement(jobjectArray array, jsize index, jobject value) {
         functions->SetObjectArrayElement(this, array, index, value);
+    }
+    void* GetPrimitiveArrayCritical(jarray array, jboolean* isCopy) {
+        return functions->GetPrimitiveArrayCritical(this, array, isCopy);
+    }
+    void ReleasePrimitiveArrayCritical(jarray array, void* carray, jint mode) {
+        functions->ReleasePrimitiveArrayCritical(this, array, carray, mode);
     }
     jint MonitorEnter(jobject obj) {
         return functions->MonitorEnter(this, obj);

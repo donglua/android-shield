@@ -97,7 +97,7 @@ public:
     // well over a million instructions, so the default sits two
     // orders of magnitude above that. A truly stuck loop still
     // faults instead of spinning forever.
-    static constexpr std::size_t kDefaultMaxSteps = 100000000;
+    static constexpr std::size_t kDefaultMaxSteps = 1000000000;
 
     VmpInterpreter() noexcept = default;
 
