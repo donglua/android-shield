@@ -22,6 +22,7 @@ pub mod digest;
 pub mod elf_audit;
 pub mod error;
 pub mod keystore;
+pub(crate) mod pbe;
 pub mod signer;
 pub mod signing_block;
 pub mod verify;
