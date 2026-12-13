@@ -172,6 +172,9 @@ Dalvik 对 `const/4 vA, 0` 与 `if-eq`/`if-eqz` 不区分标量与引用，而 J
 | 数组 | aget/aput 的 value_kind 不区分 int/float、long/double（位模式同宽）；fill-array-data 的 width ∈ {1,2,4,8} 且数据长度为 width 整数倍 |
 | native 版本 | payload 与解释器同包发布；`libshield.so` 内嵌 ABI marker，protect 注入时校验，旧库直接报错要求重编，避免新 payload 配旧解释器在真机以误导性 opcode/寄存器错误暴露 |
 | fault 诊断 | 解释器 fault 消息带 method/pc/opcode/reg/regs/native marker，不带 payload 内容 |
+| 浮点位模式 | 寄存器槽中 float/double 存位模式；字段 put、invoke 参数、数组 put 必须按位重解释（`f32_of`/`f64_of`），禁止把位模式整数数值转换为 float/double（48.0f 的位模式数值转换约为 1.1e9，以该字段为界的循环会跑到 step limit） |
+| 控制流可达性 | 校验器从入口走后继（fallthrough、分支/switch 目标、try handler）；可达指令 fallthrough 越过末尾指令即 `VALIDATION_FAILED` 跳过，不在设备端以 kMissingReturn 暴露；不可达块合法不拒绝 |
+| step limit | 防跑飞护栏而非工作量预算：默认 1 亿步（合法长循环如哈希、文本测量、图像处理常超百万步），真死循环仍 fault 并带 method/pc/opcode |
 
 ## 6. `vmp-bridge.dex` 与 Stub 生成规范（`stub.rs`）
 
