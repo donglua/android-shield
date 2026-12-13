@@ -1,11 +1,12 @@
 //! Minimal binary Android XML (`AndroidManifest.xml`) reader.
 //!
-//! Only one fact is extracted: the `package` attribute of the root
-//! `<manifest>` element, used to derive default protection rules
-//! when no configuration file is supplied. This is a bounds-checked
-//! chunk walker over the documented ResChunk format (string pool,
-//! start-element chunks), not a general XML parser: namespaces,
-//! resource maps, and typed values other than strings are skipped.
+//! Facts extracted: the `package` attribute of the root
+//! `<manifest>` element (default protection rules), split-APK
+//! markers, `minSdkVersion`, and the `extractNativeLibs` /
+//! `useEmbeddedDex` application flags (input-form gating). This is
+//! a bounds-checked chunk walker over the documented ResChunk
+//! format (string pool, start-element chunks), not a general XML
+//! parser: namespaces and resource maps are skipped.
 
 const CHUNK_STRING_POOL: u16 = 0x0001;
 const CHUNK_XML: u16 = 0x0003;
@@ -14,6 +15,33 @@ const STRING_POOL_UTF8: u32 = 1 << 8;
 const NO_INDEX: u32 = 0xffff_ffff;
 /// Res_value data type for a string-pool reference.
 const TYPE_STRING: u8 = 0x03;
+/// Res_value data type for a 32-bit integer.
+const TYPE_INT_DEC: u8 = 0x10;
+/// Res_value data type for a boolean (data != 0 is true).
+const TYPE_BOOLEAN: u8 = 0x12;
+
+/// Manifest facts the protection pipeline gates on. Every field is
+/// optional: absence means the attribute was not present (or the
+/// document could not be parsed), never a guessed default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestInfo {
+    pub package: Option<String>,
+    /// `split` attribute: present on split APKs (config/feature).
+    pub split: Option<String>,
+    pub is_split_required: Option<bool>,
+    pub config_for_split: Option<String>,
+    pub min_sdk_version: Option<u32>,
+    pub extract_native_libs: Option<bool>,
+    pub use_embedded_dex: Option<bool>,
+}
+
+impl ManifestInfo {
+    /// True when the manifest marks this as a split APK rather
+    /// than a standalone base APK.
+    pub fn is_split(&self) -> bool {
+        self.split.is_some() || self.config_for_split.is_some()
+    }
+}
 
 fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
     bytes
@@ -119,89 +147,165 @@ fn decode_utf16_string(bytes: &[u8], at: usize, end: usize) -> Option<String> {
 /// malformed input, a missing manifest element, or a missing/empty
 /// package attribute.
 pub fn manifest_package_name(bytes: &[u8]) -> Option<String> {
-    // ResChunk_header of the whole document.
-    if u16_at(bytes, 0)? != CHUNK_XML {
-        return None;
-    }
-    let header_size = u16_at(bytes, 2)? as usize;
-    let total_size = (u32_at(bytes, 4)? as usize).min(bytes.len());
-    if header_size < 8 || header_size > total_size {
-        return None;
-    }
+    manifest_info(bytes).package
+}
 
+/// Walk every start-element chunk and collect the [`ManifestInfo`]
+/// facts. Malformed input yields the facts gathered before the
+/// malformed chunk (possibly none); callers treat missing facts as
+/// unknown, not as defaults.
+pub fn manifest_info(bytes: &[u8]) -> ManifestInfo {
+    let mut info = ManifestInfo::default();
+    let Some(header_size) = u16_at(bytes, 2).map(usize::from) else {
+        return info;
+    };
+    if u16_at(bytes, 0) != Some(CHUNK_XML) {
+        return info;
+    }
+    let total_size = match u32_at(bytes, 4) {
+        Some(size) => (size as usize).min(bytes.len()),
+        None => return info,
+    };
+    if header_size < 8 || header_size > total_size {
+        return info;
+    }
     let mut pool: Option<StringPool> = None;
     let mut offset = header_size;
     while offset + 8 <= total_size {
-        let chunk_type = u16_at(bytes, offset)?;
-        let chunk_header = u16_at(bytes, offset + 2)? as usize;
-        let chunk_size = u32_at(bytes, offset + 4)? as usize;
-        if chunk_size < 8 || offset.checked_add(chunk_size)? > total_size {
-            return None;
+        let (Some(chunk_type), Some(chunk_header), Some(chunk_size)) = (
+            u16_at(bytes, offset),
+            u16_at(bytes, offset + 2).map(usize::from),
+            u32_at(bytes, offset + 4).map(|v| v as usize),
+        ) else {
+            break;
+        };
+        if chunk_size < 8
+            || offset
+                .checked_add(chunk_size)
+                .is_none_or(|e| e > total_size)
+        {
+            break;
         }
         match chunk_type {
-            CHUNK_STRING_POOL => {
-                pool = Some(StringPool::parse(bytes, offset, chunk_size)?);
-            }
+            CHUNK_STRING_POOL => match StringPool::parse(bytes, offset, chunk_size) {
+                Some(parsed) => pool = Some(parsed),
+                None => break,
+            },
             CHUNK_START_ELEMENT => {
-                let pool = pool.as_ref()?;
-                return start_element_package(bytes, offset, chunk_header, chunk_size, pool);
+                if let Some(pool) = pool.as_ref() {
+                    collect_element(bytes, offset, chunk_header, chunk_size, pool, &mut info);
+                }
             }
             _ => {}
         }
         offset += chunk_size;
     }
-    None
+    info
 }
 
-/// Inspect one start-element chunk; the first element of a manifest
-/// document is `<manifest>`, so any other root means no package.
-fn start_element_package(
+/// One attribute value: raw string, typed string, integer, boolean.
+enum AttrValue {
+    Str(String),
+    Int(u32),
+    Bool(bool),
+}
+
+impl AttrValue {
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            AttrValue::Bool(v) => Some(*v),
+            AttrValue::Str(v) => match v.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            },
+            AttrValue::Int(_) => None,
+        }
+    }
+}
+
+fn collect_element(
     bytes: &[u8],
     offset: usize,
     chunk_header: usize,
     chunk_size: usize,
     pool: &StringPool,
-) -> Option<String> {
-    // ResXMLTree_node (16 bytes) + ResXMLTree_attrExt:
-    // ns, name, attributeStart, attributeSize, attributeCount, ...
+    info: &mut ManifestInfo,
+) {
     if chunk_header < 16 || chunk_size < 36 {
-        return None;
+        return;
     }
-    let name_index = u32_at(bytes, offset + 20)?;
-    if pool.get(name_index)? != "manifest" {
-        return None;
+    let Some(element) = u32_at(bytes, offset + 20).and_then(|i| pool.get(i)) else {
+        return;
+    };
+    if !matches!(element, "manifest" | "uses-sdk" | "application") {
+        return;
     }
-    let attribute_start = u16_at(bytes, offset + 24)? as usize;
-    let attribute_size = u16_at(bytes, offset + 26)? as usize;
-    let attribute_count = u16_at(bytes, offset + 28)? as usize;
+    let (Some(attribute_start), Some(attribute_size), Some(attribute_count)) = (
+        u16_at(bytes, offset + 24).map(usize::from),
+        u16_at(bytes, offset + 26).map(usize::from),
+        u16_at(bytes, offset + 28).map(usize::from),
+    ) else {
+        return;
+    };
     if attribute_size < 20 {
-        return None;
+        return;
     }
-    // Attributes begin after the attrExt struct (20 bytes past the
-    // node header); attributeStart is relative to that point.
     let attributes_at = offset + 16 + attribute_start;
     for i in 0..attribute_count {
-        let at = attributes_at.checked_add(i.checked_mul(attribute_size)?)?;
+        let Some(at) = i
+            .checked_mul(attribute_size)
+            .and_then(|delta| attributes_at.checked_add(delta))
+        else {
+            return;
+        };
         if at + 20 > offset + chunk_size {
-            return None;
+            return;
         }
-        // ResXMLTree_attribute: ns, name, rawValue, typedValue.
-        let attr_name = u32_at(bytes, at + 4)?;
-        if pool.get(attr_name) != Some("package") {
+        let Some(attr_name) = u32_at(bytes, at + 4).and_then(|i| pool.get(i)) else {
             continue;
+        };
+        let value = attr_value(bytes, at, pool);
+        match (element, attr_name, value) {
+            ("manifest", "package", Some(AttrValue::Str(v))) => {
+                info.package = non_empty(&v);
+            }
+            ("manifest", "split", Some(AttrValue::Str(v))) => info.split = non_empty(&v),
+            ("manifest", "isSplitRequired", Some(value)) => {
+                info.is_split_required = value.as_bool();
+            }
+            ("manifest", "configForSplit", Some(AttrValue::Str(v))) => {
+                info.config_for_split = non_empty(&v);
+            }
+            ("uses-sdk", "minSdkVersion", Some(AttrValue::Int(v))) => {
+                info.min_sdk_version = Some(v);
+            }
+            ("uses-sdk", "minSdkVersion", Some(AttrValue::Str(v))) => {
+                info.min_sdk_version = v.trim().parse().ok();
+            }
+            ("application", "extractNativeLibs", Some(value)) => {
+                info.extract_native_libs = value.as_bool();
+            }
+            ("application", "useEmbeddedDex", Some(value)) => {
+                info.use_embedded_dex = value.as_bool();
+            }
+            _ => {}
         }
-        let raw_value = u32_at(bytes, at + 8)?;
-        if let Some(value) = pool.get(raw_value) {
-            return non_empty(value);
-        }
-        // Typed value: size(2), res0(1), dataType(1), data(4).
-        if *bytes.get(at + 15)? == TYPE_STRING {
-            let data = u32_at(bytes, at + 16)?;
-            return non_empty(pool.get(data)?);
-        }
-        return None;
     }
-    None
+}
+
+fn attr_value(bytes: &[u8], at: usize, pool: &StringPool) -> Option<AttrValue> {
+    if let Some(raw) = u32_at(bytes, at + 8).and_then(|i| pool.get(i)) {
+        return Some(AttrValue::Str(raw.to_string()));
+    }
+    let data_type = *bytes.get(at + 15)?;
+    let data = u32_at(bytes, at + 16)?;
+    match data_type {
+        TYPE_STRING => pool.get(data).map(|s| AttrValue::Str(s.to_string())),
+        TYPE_INT_DEC => Some(AttrValue::Int(data)),
+        TYPE_BOOLEAN => Some(AttrValue::Bool(data != 0)),
+        _ => None,
+    }
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -276,7 +380,7 @@ mod tests {
         element.extend_from_slice(&0u16.to_le_bytes()); // idIndex
         element.extend_from_slice(&0u16.to_le_bytes()); // classIndex
         element.extend_from_slice(&0u16.to_le_bytes()); // styleIndex
-        // Attribute: ns, name = "package", rawValue, typedValue.
+                                                        // Attribute: ns, name = "package", rawValue, typedValue.
         element.extend_from_slice(&NO_INDEX.to_le_bytes());
         element.extend_from_slice(&1u32.to_le_bytes());
         element.extend_from_slice(&(if raw_value { 2 } else { NO_INDEX }).to_le_bytes());
@@ -307,6 +411,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_real_aapt2_split_manifest() {
+        // Binary manifest produced by aapt2 link (build-tools
+        // 29.0.3): split config APK, minSdk 21,
+        // extractNativeLibs=false. Base64 text fixture.
+        let encoded = include_str!("test_fixtures/aapt2-split-manifest.b64.txt");
+        let bytes = crate::keystore::base64_decode(encoded).unwrap();
+        let info = manifest_info(&bytes);
+        assert_eq!(info.package.as_deref(), Some("com.example.probe"));
+        assert_eq!(info.split.as_deref(), Some("config.arm64_v8a"));
+        assert!(info.is_split());
+        assert_eq!(info.min_sdk_version, Some(21));
+        assert_eq!(info.extract_native_libs, Some(false));
     }
 
     #[test]

@@ -18,10 +18,12 @@
 use std::fmt;
 
 use shield_apk::align::audit_alignment;
+use shield_apk::axml::manifest_info;
 use shield_apk::digest::{sha256, to_hex};
 use shield_apk::elf_audit::audit_elf64;
 use shield_apk::keystore::SigningKey;
 use shield_apk::signer::{sign_apk, SignOptions};
+use shield_apk::signing_block::{parse_signing_block, V2_BLOCK_ID, V3_BLOCK_ID, VERITY_PADDING_ID};
 use shield_apk::verify::verify_apk;
 use shield_apk::workspace::SHIELD_DAT_PATH;
 use shield_apk::{ApkError, ApkWorkspace, CompressionMethod, ZipArchive};
@@ -371,7 +373,78 @@ pub fn protect(
     options: &ProtectOptions,
 ) -> Result<(Vec<u8>, ProtectReport), PipelineError> {
     let config = options.config;
+    // Input-form gate: refuse shapes this pipeline cannot protect
+    // correctly instead of silently emitting an uninstallable APK.
+    let input_archive = ZipArchive::parse(input)?;
+    let mut input_warnings: Vec<String> = Vec::new();
+    if let Some(range) = &input_archive.signing_block {
+        if let Ok(pairs) = parse_signing_block(&input[range.clone()]) {
+            for pair in pairs {
+                if !matches!(pair.id, V2_BLOCK_ID | V3_BLOCK_ID | VERITY_PADDING_ID) {
+                    input_warnings.push(format!(
+                        "input signing block pair {:#010x} ({} bytes) is not preserved \
+                         by re-signing; channel/source-stamp/dependency-info data \
+                         must be rewritten after protection",
+                        pair.id,
+                        pair.value.len()
+                    ));
+                }
+            }
+        }
+    }
     let mut workspace = ApkWorkspace::load(input)?;
+    let manifest = workspace.entry("AndroidManifest.xml").ok_or_else(|| {
+        message(
+            "input has no AndroidManifest.xml; not a standalone APK \
+             (split bundles such as .apks/.xapk must be unpacked first)"
+                .to_string(),
+        )
+    })?;
+    let manifest = manifest_info(&manifest.data);
+    if manifest.is_split() {
+        return Err(message(format!(
+            "input is a split APK (split={:?}, configForSplit={:?}); \
+             protect the base APK and re-sign splits with the same key, \
+             split inputs are not supported yet",
+            manifest.split, manifest.config_for_split
+        )));
+    }
+    if let Some(min_sdk) = manifest.min_sdk_version {
+        if min_sdk < 24 {
+            return Err(message(format!(
+                "minSdkVersion {min_sdk} is below the supported floor 24; \
+                 output carries v2/v3 signatures only and would not \
+                 install on older devices"
+            )));
+        }
+    }
+    if manifest.use_embedded_dex == Some(true) {
+        input_warnings.push(
+            "useEmbeddedDex is set; stored DEX entries are 4-byte aligned, \
+             page-aligned embedded DEX loading may fall back to extraction"
+                .to_string(),
+        );
+    }
+    if manifest.extract_native_libs == Some(false) {
+        let deflated_so: Vec<&str> = workspace
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.name.starts_with("lib/")
+                    && entry.name.ends_with(".so")
+                    && entry.method == CompressionMethod::Deflated
+            })
+            .map(|entry| entry.name.as_str())
+            .collect();
+        if !deflated_so.is_empty() {
+            input_warnings.push(format!(
+                "extractNativeLibs=false but {} native libraries are DEFLATED \
+                 ({}); they keep their original compression",
+                deflated_so.len(),
+                deflated_so.join(", ")
+            ));
+        }
+    }
     let mut report = ProtectReport {
         protected: Vec::new(),
         skipped: Vec::new(),
@@ -387,7 +460,7 @@ pub fn protect(
         rules_source: config.rules_source.as_str().to_string(),
         include_rules: config.rules.include.iter().map(render_rule).collect(),
         exclude_rules: config.rules.exclude.iter().map(render_rule).collect(),
-        warnings: Vec::new(),
+        warnings: input_warnings,
     };
     if config.vmp_enabled
         && config.rules_source == crate::config::RulesSource::Default
@@ -1616,6 +1689,64 @@ mod tests {
             to_hex(&key),
             "782308c97b659e47b176faeeaeb2d84a92fe657826fc68b7c094cac1fd505fa1"
         );
+    }
+
+    fn decode_base64_fixture(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc: u32 = 0;
+        let mut bits = 0;
+        for byte in text.bytes() {
+            let value = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            } as u32;
+            acc = (acc << 6) | value;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn protect_rejects_split_and_missing_manifest() {
+        let config = Config::parse("version: 1\nmode: fast\n").unwrap();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: Vec::new(),
+            seed: Some(42),
+        };
+        // Real aapt2 binary manifest of a split config APK
+        // (split="config.arm64_v8a", minSdkVersion 21).
+        let manifest = decode_base64_fixture(include_str!(
+            "../../shield-apk/src/test_fixtures/aapt2-split-manifest.b64.txt"
+        ));
+        let split_apk = write_zip(&[
+            WriteEntry::new("AndroidManifest.xml", CompressionMethod::Deflated, manifest),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+        ])
+        .unwrap();
+        let error = protect(&split_apk, &options).unwrap_err().to_string();
+        assert!(error.contains("split APK"), "{error}");
+
+        let no_manifest = write_zip(&[WriteEntry::new(
+            "classes.dex",
+            CompressionMethod::Deflated,
+            fixture_dex(),
+        )])
+        .unwrap();
+        let error = protect(&no_manifest, &options).unwrap_err().to_string();
+        assert!(error.contains("no AndroidManifest.xml"), "{error}");
     }
 
     #[test]

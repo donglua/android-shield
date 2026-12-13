@@ -138,7 +138,7 @@ impl std::fmt::Debug for SigningKey {
 
 // ---- PEM ----
 
-fn base64_decode(text: &str) -> Result<Vec<u8>, ApkError> {
+pub(crate) fn base64_decode(text: &str) -> Result<Vec<u8>, ApkError> {
     let bad = ApkError::BadKeystore {
         reason: "invalid base64 in PEM block",
     };
@@ -818,36 +818,33 @@ pub fn load_jks(
         },
     };
 
-    let mut plain = decrypt_protected_key(
-        &entry.protected_key,
-        key_password.unwrap_or(store_password),
-    )
-    .map_err(|error| {
-        // The store password already passed the integrity
-        // check, so a checksum failure here with no separate
-        // key password almost always means the key password
-        // differs from the store password (common for older
-        // signing keys; `keytool -list` only verifies the
-        // store password). Say so instead of implying the
-        // entry is corrupted.
-        if key_password.is_none()
-            && matches!(
+    let mut plain =
+        decrypt_protected_key(&entry.protected_key, key_password.unwrap_or(store_password))
+            .map_err(|error| {
+                // The store password already passed the integrity
+                // check, so a checksum failure here with no separate
+                // key password almost always means the key password
+                // differs from the store password (common for older
+                // signing keys; `keytool -list` only verifies the
+                // store password). Say so instead of implying the
+                // entry is corrupted.
+                if key_password.is_none()
+                    && matches!(
                 error,
                 ApkError::BadKeystore {
                     reason:
                         "JKS private key decryption failed (wrong key password or corrupted entry)"
                 }
-            )
-        {
-            ApkError::BadKeystore {
-                reason: "JKS private key decryption failed: the key password \
+            ) {
+                    ApkError::BadKeystore {
+                        reason: "JKS private key decryption failed: the key password \
                              likely differs from the store password; provide it \
                              separately (--key-pass)",
-            }
-        } else {
-            error
-        }
-    })?;
+                    }
+                } else {
+                    error
+                }
+            })?;
     let private_key = parse_pkcs8_rsa(&plain);
     zeroize(&mut plain);
     signing_key_from_parts(private_key?, entry.certificates.clone())
