@@ -80,3 +80,50 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 2. 检查目标保护方法是否已被 R8 内联或裁剪，必要时为关键类或入口方法补充 ProGuard / R8 keep 规则。
 3. 排查目标方法是否位于渲染/音视频/大循环热路径，或强依赖精确 Java 调用栈层数，存在上述情况的通过 `exclude` 排除。
 4. 加固完成后检查 `report.json` 中的跳过方法清单，确认核心受保护方法均已实际生效，并保留 `vmp-mapping.txt` 用于线上崩溃排查。
+
+## 8. 真实格式兼容矩阵
+
+下表按「已覆盖 / 已修复 / 明确不支持（报错清晰）」记录真实工具产物与
+边界形态的处理。夹具原则：格式细节以真实工具（keytool、OpenSSL、
+aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补充，
+避免实现与夹具犯同一错误互相掩盖。
+
+### 8.1 DEX
+
+| 项目 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| DEX v35–v40 | 已覆盖 | 主流 AGP/D8/R8 产物；v41 多容器明确拒绝（`UnsupportedVersion`） |
+| map_list 异常顺序/重复 | 已覆盖 | 按 type_code 查找不依赖顺序；重复 section 明确报错；map_list 尺寸先按文件长度校验再分配 |
+| debug_info / annotation 边界 | 已覆盖 | 计数先按剩余字节校验；未知 encoded_value 类型明确报错 |
+| call_site / method_handle | 已覆盖 | 解析与重映射；`invoke-custom` 等方法按资格校验跳过 |
+| hiddenapi 段（0xF000） | 明确不支持 | 检测到即跳过该 DEX 虚拟化并在 report 标注，不静默改写 |
+| 超大字符串表 / 64K 溢出 | 已修复 | 桥接符号按需注入；溢出 DEX 整体跳过并报告溢出表与计数，其余 DEX 继续 |
+| 未配对代理字符串 | 已修复 | MUTF-8 容错解码，原始字节往返保留 |
+| 空 DEX / 仅资源 DEX | 已覆盖 | 0 class_defs 正常解析；无方法可选时不注入载荷 |
+| 非规范 ULEB128 | 已覆盖 | 溢出与截断明确报错 |
+
+### 8.2 APK / ZIP
+
+| 项目 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| split APK / `.apks` 捆绑包 | 明确不支持 | Manifest `split`/`configForSplit` 检出即拒绝并说明；无 Manifest 拒绝 |
+| minSdk < 24 | 明确不支持 | 检出即拒绝（产物仅 v2/v3 签名） |
+| 签名块未知 pair（渠道/source stamp/dependency info/v3.1） | 已修复 | 重签不保留，report warnings 明示 pair ID 与字节数，需事后重写 |
+| apksigner 签名包 verify | 已修复 | signed_data 尾部空元素兼容；RSA-PKCS1 可验，ECDSA/RSA-PSS 报 `UnsupportedSignatureAlgorithm` |
+| ZIP64 | 明确不支持 | 哨兵值拒绝；未溢出的 ZIP64 extra 在重打包时剥离，避免陈旧 size/offset |
+| 压缩方法 | 已覆盖 | STORED/DEFLATED；其他方法报错带条目名与 method id；不可压缩条目回退 STORED（DEX 除外） |
+| data descriptor / zip comment | 已覆盖 | 以中央目录为准读取；comment 重打包丢弃 |
+| v1 签名残留 | 已覆盖 | `MANIFEST.MF`/`*.SF`/`*.RSA`/`*.DSA`/`*.EC`/`SIG-*` 过滤，保留 `META-INF/services` 等 |
+| native lib 16 KB 对齐 | 已覆盖 | 64 位 STORED `.so` 16 KB ZIP 对齐 + ELF PT_LOAD 审计；`extractNativeLibs=false` 且 `.so` 为 DEFLATED 时 report 告警 |
+| useEmbeddedDex | 已修复 | 检出时 report 告警（stored DEX 为 4 字节对齐） |
+| 大文件 / assets | 部分覆盖 | 全内存处理，数百 MB 包内存峰值约为包体数倍；未改动条目仍解压重压（不可压缩回退 STORED） |
+
+### 8.3 Keystore
+
+| 项目 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| JKS（真实 keytool） | 已修复 | 完整性摘要编码、EncryptedPrivateKeyInfo DER 包裹、中文 alias、库/私钥异口令均以真实 keytool 夹具回归 |
+| PKCS#12（keytool 现代 / OpenSSL 现代与 legacy） | 已覆盖 | PBES2 与 legacy PBE、SHA-1/256/512 MAC |
+| PEM PKCS#8 明文/加密、传统 RSA PRIVATE KEY | 已覆盖 | 真实 OpenSSL 产物验证 |
+| EC 密钥 | 明确不支持 | 报 `only RSA private keys are supported for signing` |
+| 多 alias | 已覆盖 | 按 alias 选择；交互模式列出编号选择，唯一 alias 自动选 |
