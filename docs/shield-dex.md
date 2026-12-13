@@ -358,7 +358,7 @@ return-object v0
 1 -> com.example.risk.Engine#eval(II)Z | dex=classes2.dex | vmp_bytes=92 | tries=0
 ```
 
-`report.json` 记录各 DEX 槽位增量、受保护方法数与每个被跳过方法的精确 `skip_reason` 与定位详情，供 CI 审计与告警。
+`report.json` 记录各 DEX 槽位增量、受保护方法数与每个被跳过方法的精确 `skip_reason` 与定位详情，供 CI 审计与告警。其中 `coverage` 字段给出虚拟化覆盖率：总定义方法数、规则选中数、已虚拟化数及占总数/选中数的百分比、跳过数、未选中数（规则排除或不在 include 范围内，保持明文 DEX），以及按 DEX 分项与跳过原因计数（降序，含最多 5 个定位示例签名）。`protect` 控制台只打印一行 coverage 摘要（计数与 Top 跳过原因），被跳过方法签名只写 `report.json`。
 
 ### 8.2 五级自动化验证门禁
 
