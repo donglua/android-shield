@@ -10,6 +10,7 @@
 - [`shield-dex` 技术规格](docs/shield-dex.md)：纯 Rust DEX v35–v40 解析、ART 校验不变量、10 类索引重映射清单、VMP IR 抽取与 Stub 字节码生成规范。
 - [`shield-apk` 技术规格](docs/shield-apk.md)：纯 Rust ZIP 4 B / 16 KB 对齐重打包、APK Signature Scheme v2/v3 二进制格式、密钥库加载与验证规范。
 - [兼容性边界与适配说明](docs/compatibility.md)：Android 版本、ABI、语言框架特性、MultiDex、性能资源与商店合规边界及规则排查清单。
+- [VMP 虚拟化完整性审计](docs/vmp-audit.md)：Dalvik 指令覆盖矩阵、语义边角、性能与风险分级。
 
 ## 架构概览
 
@@ -41,7 +42,7 @@ android-shield/
 
 ## 当前状态
 
-主机端流水线已打通：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换；DEX 解析、规则匹配与资格判定、CFG/类型推断、VMP IR 降级与 SHLD 发射、Stub 生成、索引重映射与 DEX 序列化；APK 工作区装载、确定性对齐重打包、PEM/JKS/PKCS#12 密钥库（含加密 PKCS#8）、v2/v3 签名与自检；`shield-cli protect` / `inspect` / `verify` 已串联并有构造夹具端到端测试。设备端运行时代码已就绪：C++17 VMP 解释器覆盖 Canonical ISA v1 全集并与主机参考执行器做同向量等价回归，根密钥载荷派生与 JNI 注册（`nativeInit` + 十个 `exec*` 入口）已接线，`VmpRuntime` Java 桥接源码与双 ABI / bridge DEX 构建脚本已入仓。尚未完成：`vmp-bridge.dex` 与双 ABI `libshield.so` 预编译产物（需 JDK + Android SDK/NDK 环境构建，注入点已预留，未提供时报告会明确标注）、Native 直读 `base.apk` 的载荷主通道（当前走 `ClassLoader` 资源回退）。未验证：真实样本 APK/DEX、keytool 生成的真实 JKS/PKCS#12、`apksigner`/`zipalign` 交叉校验、真机/ART 安装与运行时执行。
+主机端流水线已打通：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换；DEX 解析、规则匹配与资格判定、CFG/类型推断、VMP IR 降级与 SHLD 发射、Stub 生成、索引重映射与 DEX 序列化；APK 工作区装载、确定性对齐重打包、PEM/JKS/PKCS#12 密钥库（含加密 PKCS#8）、v2/v3 签名与自检；`shield-cli protect` / `inspect` / `verify` 已串联并有构造夹具端到端测试。设备端运行时代码已就绪：C++17 VMP 解释器覆盖 Canonical ISA v1 全集并与主机参考执行器做同向量等价回归，根密钥载荷派生与 JNI 注册（`nativeInit` + 十个 `exec*` 入口）已接线，`VmpRuntime` Java 桥接源码与双 ABI / bridge DEX 构建脚本已入仓。`vmp-bridge.dex` 与双 ABI `libshield.so` 已可在开发机用 JDK + Android SDK/NDK 构建（产物不入仓，见下文构建步骤）。已验证：真实多 DEX 样本 APK 的 protect、安装与主流程运行，keytool 生成的真实 JKS/PKCS#12，`apksigner` 交叉校验。尚未完成：Native 直读 `base.apk` 的载荷主通道（当前走 `ClassLoader` 资源回退）、DEX 抽取层、真机矩阵（多 Android 版本与 16 KB 页大小设备）与对象语义等价回归，见 `docs/vmp-audit.md` 与 `docs/compatibility.md`。
 
 ## 本地构建检查
 
@@ -62,6 +63,31 @@ android-shield/
 ```
 
 两个脚本均支持 `--check` 干跑校验（只校验工具链并打印将执行的命令）。产物分别输出到 `dist/native/<abi>/libshield.so` 与 `dist/bridge/vmp-bridge.dex`，经 `shield-cli protect --bridge-dex / --native-lib-dir` 注入。
+
+## 加固前后的产物变化
+
+- 被选中的方法：类与方法签名保留在 DEX 中，方法体改写为调用
+  `VmpRuntime.exec*` 的桩；真实逻辑降级为 VMP 字节码，加密存入
+  `assets/shield.dat`（ChaCha20-Poly1305，`STORED` 不压缩）。
+- 注入文件：`lib/<abi>/libshield.so`（VMP 解释器）与
+  `vmp-bridge.dex`（追加为 `classes{N+1}.dex`，含 `VmpRuntime`）。
+- 未选中的代码（UI、Compose、生成代码、三方库及被跳过的方法）
+  保持明文 DEX；资源、assets 与原有 native 库等未改动条目原样
+  复制压缩流，不重新压缩。
+- 全部 DEX 重写索引后重新对齐打包，并用提供的 keystore 重新签名
+  （v2/v3）。已含 `assets/shield.dat` 的 APK 会被拒绝作为输入，
+  避免二次加固。
+
+## 运行步骤
+
+1. 构建运行时产物：`bash scripts/build-native.sh` 与
+   `bash scripts/build-bridge-dex.sh`（native 变更后需重编；
+   产物带 ABI 标记，过期产物会被 protect 拒绝）。
+2. 对原始 APK 运行 protect（命令见下节），口令经环境变量传入。
+3. 查看控制台打印的生效规则清单与 coverage 行，及 output 同目录
+   的 `report.json`（覆盖率、跳过原因、体积构成）。
+4. 覆盖安装产物并验证主流程；异常时按 `report.json` 的跳过原因
+   与 `vmp-mapping.txt` 定位，必要时用 `--exclude` 收窄范围。
 
 ## 最简加固命令
 
@@ -84,6 +110,11 @@ cargo run --release -p shield-cli -- protect \
 `--include <glob>` / `--exclude <glob>`（可重复）与 `--mode` 可覆盖
 配置文件对应字段；`report.json` 的 `rules_source` 记录生效规则来源
 （`default` / `config` / `cli`）。完整配置见 `docs/architecture.md` §5。
+
+protect 控制台先打印生效的 include/exclude 清单，再打印一行
+coverage 摘要：总定义方法数、规则选中数、已虚拟化数及占比、
+跳过数、Compose 排除数与 Top 跳过原因。`report.json` 的
+`coverage` 字段含按 DEX 分项与每类跳过原因的示例签名。
 
 ## 配置文件
 
