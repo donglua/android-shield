@@ -46,6 +46,7 @@ crates/shield-dex/src/
 | **`class_defs` 拓扑序** | 同 DEX 内父类与接口必须位于子类之前 | 改写过程不增删类定义，原样保留原始 `class_defs` 顺序 |
 | **`class_data_item`** | `static_fields`、`instance_fields`、`direct_methods`、`virtual_methods` 必须按新索引严格升序后执行差值 ULEB128 编码 | 写回前按新索引重排再编码 `idx - prev_idx` |
 | **注解排序** | `annotations_directory_item` 内 `field_annotations`、`method_annotations`、`parameter_annotations` 分别按 `field_idx` / `method_idx` 升序；`annotation_set_item` 按 `type_idx` 升序；`encoded_annotation` 内元素按 `name_idx` 升序 | 所有注解段写回前强制重排 |
+| **map 段连续性** | `map_list` 每个段的全部条目必须在文件内形成一段连续区间：ART 校验器自段偏移起逐条顺序走读，段间交错（如 `annotation_set_ref_list` 与 `annotations_directory_item` 按类交替、`debug_info_item` 与 `code_item` 按方法交替）会使走读错位并拒绝整个 DEX | `writer.rs` 按段分批写出：全部 ref list 一段、全部 directory 一段、全部 debug item 一段、全部 code item 一段，其余段同理 |
 | **段边界对齐** | `code_item`、`type_list`、`annotation_set_item`、`annotation_set_ref_list`、`annotations_directory_item`、`call_site_ids`、`method_handles` 必须 4 字节对齐；`string_data_item`、`class_data_item`、`debug_info_item`、`annotation_item`、`encoded_array_item` 为 1 字节对齐 | `writer.rs` 按段类型统一补齐 `0x00` 对齐填充 |
 | **`code_item.tries` 对齐** | 当 `tries_size` 大于 `0` 且 `insns_size` 为奇数时，`insns[]` 与 `tries[]` 之间必须插入 2 字节 `0x0000` padding | 根据 `(insns_size & 1) != 0` 自动补齐 |
 | **64K 索引容量与 `21c` 约束** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不超过 `65535`；同时 `string_ids` 重排后不得导致任意未修改方法内 `21c` 格式 `const-string` 的目标索引达到或超过 `65536` | Pass 1 按目标 DEX 实际待保护方法所需的 `exec*`/装箱入口精确预检（只注入用到的桥接符号，已有引用去重共享），超限时跳过该 DEX 并在 `report.json` 告警中给出溢出表与计数；emit 前再以真实重映射预检兜底（含 `21c` 约束），溢出的 DEX 整包跳过、其余 DEX 继续，不整包失败 |
