@@ -503,6 +503,7 @@ fn encode_op(
             args_bytes(&mut out, args)?;
         }
         IrOp::MoveResult { dst, .. } => out.push(reg(*dst)?),
+        IrOp::Monitor { reg: r, .. } => out.push(reg(*r)?),
     }
     Ok(out)
 }

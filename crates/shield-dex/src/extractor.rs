@@ -1650,6 +1650,10 @@ pub enum IrOp {
         kind: RegType,
         dst: u16,
     },
+    Monitor {
+        enter: bool,
+        reg: u16,
+    },
 }
 
 impl IrOp {
@@ -1743,6 +1747,8 @@ impl IrOp {
             IrOp::MoveResult { kind: Scalar64, .. } => 0x6a,
             IrOp::MoveResult { kind: Ref, .. } => 0x6b,
             IrOp::MoveResult { .. } => 0x69,
+            IrOp::Monitor { enter: true, .. } => 0x70,
+            IrOp::Monitor { enter: false, .. } => 0x71,
         })
     }
 }
@@ -2012,6 +2018,7 @@ fn validate_ir(method: &ExtractedMethod, symbols: &dyn Symbols) -> Result<(), Ex
             | IrOp::MoveException { dst }
             | IrOp::MoveResult { dst, .. } => regs.push(*dst),
             IrOp::Return { src, .. } | IrOp::Throw { src } => regs.push(*src),
+            IrOp::Monitor { reg, .. } => regs.push(*reg),
             IrOp::Goto { target_pc } => {
                 if !boundaries.contains(target_pc) {
                     return Err(fail());
@@ -2290,6 +2297,10 @@ fn lower_one(
         0x1c => IrOp::ConstClass {
             dst: r(0),
             type_idx: index(code)?,
+        },
+        0x1d | 0x1e => IrOp::Monitor {
+            enter: op == 0x1d,
+            reg: r(0),
         },
         0x1f => IrOp::CheckCast {
             reg: r(0),
@@ -3056,11 +3067,21 @@ mod tests {
                 args: vec![0],
             }
         );
-        // monitor-enter is unsupported in phase 1
-        let c = code(vec![0x001d, 0x000e], 1);
+        // monitor-enter/exit lower to the canonical monitor ops
+        let c = code(vec![0x001d, 0x001e, 0x000e], 1);
+        let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
         assert_eq!(
-            lower_method(&c, &static_sig(&[]), &symbols()),
-            Err(ExtractError::Skip(SkipReason::UnsupportedOpcode))
+            ops(&m)[..2],
+            [
+                IrOp::Monitor {
+                    enter: true,
+                    reg: 0
+                },
+                IrOp::Monitor {
+                    enter: false,
+                    reg: 0
+                }
+            ]
         );
         // reachable fallthrough past the last instruction is a
         // validation skip, not a device kMissingReturn

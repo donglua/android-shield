@@ -1361,9 +1361,9 @@ mod tests {
 
     #[test]
     fn unsupported_opcodes_skip() {
-        // monitor-enter, invoke-custom, const-method-type.
+        // invoke-custom, const-method-type. (monitor-enter/exit
+        // are supported and stay eligible.)
         for insns in [
-            vec![0x001d, 0x000e],
             vec![0x00fc, 0, 0, 0x000e],
             vec![0x00ff, 0, 0x000e],
         ] {

@@ -29,9 +29,9 @@
 //!   mirroring the device interpreter's intern cache, so string
 //!   identity (`==` against a literal or an `intern()` result)
 //!   matches ART.
-//! - `monitor-enter`/`monitor-exit` are never emitted (the whole
-//!   method is skipped at eligibility time), so the executor
-//!   reports them unsupported if they ever appear.
+//! - `monitor-enter`/`monitor-exit` execute as no-ops in the
+//!   single-threaded reference heap (null receiver still faults
+//!   with NPE, matching the device interpreter).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1911,6 +1911,16 @@ impl RefWorld {
                     let dst = rd_u8(&mut pc)?;
                     set_reg!(dst, pending_result);
                 }
+                0x70 | 0x71 => {
+                    // MONITOR_ENTER/EXIT: single-threaded heap, so
+                    // locking is a no-op; a null receiver faults
+                    // with NPE exactly as on device.
+                    let reg = rd_u8(&mut pc)?;
+                    if get(&regs, reg)? == 0 {
+                        let h = self.new_exception("Ljava/lang/NullPointerException;");
+                        route!(h, start);
+                    }
+                }
                 _ => return Err(RefError::Unsupported(op).into()),
             }
             if pc > code.len() {
@@ -2583,11 +2593,11 @@ mod tests {
     #[test]
     fn equivalence_object_fixture1() {
         let (mut world, failed) = build_world(include_str!("test_fixtures/vmp_fixture.b64.txt"));
-        // lambdaUse: invoke-custom. monitor: dx compiles the
-        // synchronized method to monitor-enter/exit, which
-        // lowering rejects (whole method skipped in production).
+        // lambdaUse: invoke-custom remains unsupported. The
+        // synchronized method compiles to monitor-enter/exit and
+        // now lowers like any other method.
         assert!(
-            failed.iter().all(|n| n == "lambdaUse" || n == "monitor"),
+            failed.iter().all(|n| n == "lambdaUse"),
             "unexpected lowering failures: {failed:?}"
         );
         let f = world.construct("Lx/Fixture;").unwrap();
@@ -2962,19 +2972,17 @@ mod tests {
         // D8 (like dx) compiles synchronized methods to
         // monitor-enter/exit blocks and clears ACC_SYNCHRONIZED,
         // so method-level and block-level synchronized forms are
-        // indistinguishable in the DEX and both are skipped whole
-        // while monitor ops are unsupported. Locking this so
-        // enabling monitor support (or preserving a producer's
-        // ACC_SYNCHRONIZED flag, which the stub keeps verbatim in
-        // class_data) is a deliberate, tested change.
+        // indistinguishable in the DEX. Monitor ops are supported
+        // end to end (lowering, emit, interpreter), so all four
+        // forms are eligible for virtualization.
         for name in ["syncMethod", "syncStatic", "syncBlock", "syncBlockStatic"] {
             let (flags, has_monitor, eligibility) = seen[name];
             assert!(has_monitor, "{name} expected monitor ops in D8 output");
             assert_eq!(flags & ACC_SYNCHRONIZED, 0, "{name} flag form changed");
             assert_eq!(
                 eligibility,
-                Err(SkipReason::UnsupportedOpcode),
-                "{name} must be skipped while monitor ops are unsupported"
+                Ok(()),
+                "{name} must be eligible with monitor support"
             );
         }
     }
