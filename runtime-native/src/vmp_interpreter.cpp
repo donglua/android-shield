@@ -334,7 +334,10 @@ public:
         pc_ = 0;
         while (pc_ < code_len_) {
             if (result_.steps_executed >= max_steps_) {
-                return fail(Status::kStepLimitExceeded);
+                start_pc_ = pc_;
+                current_op_ = program_.isa.decode(code_[pc_]);
+                fail_flow(Status::kStepLimitExceeded);
+                return result_.status;
             }
             ++result_.steps_executed;
             start_pc_ = pc_;
@@ -360,7 +363,8 @@ private:
         result_.status = status;
         if (status == Status::kInvalidOpcode ||
             status == Status::kRegisterOutOfBounds ||
-            status == Status::kPcOutOfBounds) {
+            status == Status::kPcOutOfBounds ||
+            status == Status::kStepLimitExceeded) {
             result_.fault_opcode = current_op_;
             result_.fault_pc = start_pc_;
         }
@@ -1146,7 +1150,12 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                              Status::kJniException);
             }
             const bool is_get = op == AGET;
-            std::uint64_t raw = frame_.regs[value_reg].raw;
+            // Register slots hold float/double as bit patterns; a put
+    // must reinterpret the bits (f32_of/f64_of), never convert
+    // the integer numerically -- static_cast<jfloat>(bits) turns
+    // e.g. 48.0f into ~1.1e9 and any loop bounded by that field
+    // runs to the interpreter step limit.
+    std::uint64_t raw = frame_.regs[value_reg].raw;
             jobject ref = frame_.regs[value_reg].ref_handle;
             switch (kind) {
                 case shld::value_kind::BOOL: {
@@ -1337,11 +1346,16 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
         if (jni_failed(flow)) return flow;
         return fail_flow(Status::kInvalidOpcode);
     }
+    // Register slots hold float/double as bit patterns; a put
+    // must reinterpret the bits (f32_of/f64_of), never convert
+    // the integer numerically -- static_cast<jfloat>(bits) turns
+    // e.g. 48.0f into ~1.1e9 and any loop bounded by that field
+    // runs to the interpreter step limit.
     std::uint64_t raw = frame_.regs[value_reg].raw;
     jobject ref = frame_.regs[value_reg].ref_handle;
-#define FIELD_CASE(KIND, TYPE, GETTER, SETTER, SGETTER, SSETTER, CONVERT)                 \
+#define FIELD_CASE(KIND, TYPE, GETTER, SETTER, SGETTER, SSETTER, CONVERT, INIT)           \
     case KIND: {                                                                          \
-        TYPE v = static_cast<TYPE>(raw);                                                  \
+        TYPE v = INIT;                                                                    \
         if (is_get) {                                                                     \
             v = is_static ? env_->SGETTER(cls, fid) : env_->GETTER(obj, fid);             \
             raw = CONVERT;                                                                \
@@ -1354,24 +1368,28 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
     }
     switch (kind) {
         FIELD_CASE(shld::value_kind::BOOL, jboolean, GetBooleanField, SetBooleanField,
-                   GetStaticBooleanField, SetStaticBooleanField, v)
+                   GetStaticBooleanField, SetStaticBooleanField, v, static_cast<jboolean>(raw & 1u))
         FIELD_CASE(shld::value_kind::BYTE, jbyte, GetByteField, SetByteField,
                    GetStaticByteField, SetStaticByteField,
-                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
+                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)),
+                   static_cast<jbyte>(raw))
         FIELD_CASE(shld::value_kind::CHAR, jchar, GetCharField, SetCharField,
-                   GetStaticCharField, SetStaticCharField, v)
+                   GetStaticCharField, SetStaticCharField, v, static_cast<jchar>(raw))
         FIELD_CASE(shld::value_kind::SHORT, jshort, GetShortField, SetShortField,
                    GetStaticShortField, SetStaticShortField,
-                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
+                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)),
+                   static_cast<jshort>(raw))
         FIELD_CASE(shld::value_kind::INT, jint, GetIntField, SetIntField,
                    GetStaticIntField, SetStaticIntField,
-                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
+                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)),
+                   static_cast<jint>(raw))
         FIELD_CASE(shld::value_kind::LONG, jlong, GetLongField, SetLongField,
-                   GetStaticLongField, SetStaticLongField, static_cast<std::uint64_t>(v))
+                   GetStaticLongField, SetStaticLongField, static_cast<std::uint64_t>(v),
+                   static_cast<jlong>(raw))
         FIELD_CASE(shld::value_kind::FLOAT, jfloat, GetFloatField, SetFloatField,
-                   GetStaticFloatField, SetStaticFloatField, bits_of(v))
+                   GetStaticFloatField, SetStaticFloatField, bits_of(v), f32_of(raw))
         FIELD_CASE(shld::value_kind::DOUBLE, jdouble, GetDoubleField, SetDoubleField,
-                   GetStaticDoubleField, SetStaticDoubleField, bits_of(v))
+                   GetStaticDoubleField, SetStaticDoubleField, bits_of(v), f64_of(raw))
         case shld::value_kind::OBJ: {
             if (is_get) {
                 ref = is_static ? env_->GetStaticObjectField(cls, fid)

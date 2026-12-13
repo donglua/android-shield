@@ -54,7 +54,7 @@ const ACC_STATIC: u32 = 0x0008;
 /// Marker embedded in libshield.so (`kNativeAbiMarker` in
 /// `runtime-native/include/shield/vmp_interpreter.hpp`); bump
 /// both together when the payload/interpreter contract changes.
-const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-3";
+const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-4";
 
 /// Pipeline failure. Messages never contain passwords or key material.
 #[derive(Debug)]

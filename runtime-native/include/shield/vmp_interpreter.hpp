@@ -88,11 +88,16 @@ struct ExecuteResult {
 // a newer host tool than the injected native runtime) is
 // identifiable from the crash text alone; protect refuses to
 // inject a libshield.so without this marker.
-inline constexpr const char* kNativeAbiMarker = "shield-native-abi-3";
+inline constexpr const char* kNativeAbiMarker = "shield-native-abi-4";
 
 class VmpInterpreter final {
 public:
-    static constexpr std::size_t kDefaultMaxSteps = 1000000;
+    // Anti-runaway guard, not a work budget: legitimate methods
+    // (hashing, text measurement, image loops) routinely execute
+    // well over a million instructions, so the default sits two
+    // orders of magnitude above that. A truly stuck loop still
+    // faults instead of spinning forever.
+    static constexpr std::size_t kDefaultMaxSteps = 100000000;
 
     VmpInterpreter() noexcept = default;
 

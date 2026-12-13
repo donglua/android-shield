@@ -611,6 +611,94 @@ int test_invoke_super_interface_default_owner() {
     return 0;
 }
 
+// Float/double field puts must reinterpret register bit
+// patterns, not convert them numerically: static_cast<jfloat>
+// of the bits of 48.0f is ~1.1e9, which sends any loop bounded
+// by that field to the step limit.
+int test_float_double_field_put_bits() {
+    shield::testing::MockJniHarness jni;
+    static float captured_f = 0.0f;
+    static double captured_d = 0.0;
+    jni.jni_table.SetStaticFloatField = [](JNIEnv*, jclass, jfieldID, jfloat v) {
+        captured_f = v;
+    };
+    jni.jni_table.SetFloatField = [](JNIEnv*, jobject, jfieldID, jfloat v) {
+        captured_f = v;
+    };
+    jni.jni_table.SetStaticDoubleField = [](JNIEnv*, jclass, jfieldID, jdouble v) {
+        captured_d = v;
+    };
+
+    std::vector<std::uint8_t> code;
+    // CONST_32 v0, bits(48.0f); SPUT v0, field0, FLOAT
+    code.push_back(shld::opcode::CONST_32);
+    code.push_back(0);
+    std::uint32_t fbits = 0;
+    const float fv = 48.0f;
+    std::memcpy(&fbits, &fv, sizeof(fbits));
+    push_u32_le(code, fbits);
+    code.push_back(shld::opcode::SPUT);
+    code.push_back(0);
+    push_u32_le(code, 0);
+    code.push_back(shld::value_kind::FLOAT);
+    // CONST_64 v1, bits(2.5); SPUT v1, field1, DOUBLE
+    code.push_back(shld::opcode::CONST_64);
+    code.push_back(1);
+    std::uint64_t dbits = 0;
+    const double dv = 2.5;
+    std::memcpy(&dbits, &dv, sizeof(dbits));
+    push_u32_le(code, static_cast<std::uint32_t>(dbits & 0xffffffffu));
+    push_u32_le(code, static_cast<std::uint32_t>(dbits >> 32));
+    code.push_back(shld::opcode::SPUT);
+    code.push_back(1);
+    push_u32_le(code, 1);
+    code.push_back(shld::value_kind::DOUBLE);
+    code.push_back(shld::opcode::CONST_32);
+    code.push_back(2);
+    push_i32_le(code, 1);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(2);
+    auto prog = make_single_method_program(3, 0, code, false);
+
+    const char* strings[] = {"Lx/A;", "x/A", "f", "F", "d", "D"};
+    std::vector<std::uint8_t> blob;
+    for (const char* text : strings) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+    }
+    prog.pools.header.str_blob_off = 48;
+    prog.pools.plaintext.assign(48, 0);
+    prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+    shield::container::PoolTypeEntry type;
+    type.desc_str_idx = 0;
+    type.findclass_str_idx = 1;
+    prog.pools.types.push_back(type);
+    shield::container::PoolFieldEntry ff;
+    ff.owner_type_idx = 0;
+    ff.name_str_idx = 2;
+    ff.desc_str_idx = 3;
+    ff.flags = 0x0001;
+    ff.value_kind = shld::value_kind::FLOAT;
+    prog.pools.fields.push_back(ff);
+    shield::container::PoolFieldEntry fd;
+    fd.owner_type_idx = 0;
+    fd.name_str_idx = 4;
+    fd.desc_str_idx = 5;
+    fd.flags = 0x0001;
+    fd.value_kind = shld::value_kind::DOUBLE;
+    prog.pools.fields.push_back(fd);
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) == shield::Status::kOk);
+    CHECK(captured_f == 48.0f);
+    CHECK(captured_d == 2.5);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -633,6 +721,9 @@ int main() {
         return 1;
     }
     if (test_invoke_super_interface_default_owner() != 0) {
+        return 1;
+    }
+    if (test_float_double_field_put_bits() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";
