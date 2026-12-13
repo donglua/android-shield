@@ -55,7 +55,14 @@ command -v javac >/dev/null || { echo "error: javac not on PATH (JDK required)" 
 
 classes_dir="$repo_root/build/bridge/classes"
 dex_dir="$repo_root/build/bridge/dex"
-mapfile -t sources < <(find "$src_dir" -name '*.java' | sort)
+# Read find output line by line instead of mapfile (bash 4+ only;
+# macOS ships bash 3.2). Paths with newlines are not supported.
+sources=()
+while IFS= read -r line; do
+    [[ -n "$line" ]] && sources+=("$line")
+done <<EOF
+$(find "$src_dir" -name '*.java' | sort)
+EOF
 if [[ ${#sources[@]} -eq 0 ]]; then
     echo "error: no Java sources under $src_dir" >&2
     exit 1
@@ -74,7 +81,12 @@ rm -rf "$classes_dir" "$dex_dir"
 mkdir -p "$classes_dir" "$dex_dir" "$out_dir"
 javac -source 8 -target 8 -bootclasspath "$android_jar" \
     -d "$classes_dir" "${sources[@]}"
-mapfile -t class_files < <(find "$classes_dir" -name '*.class' | sort)
+class_files=()
+while IFS= read -r line; do
+    [[ -n "$line" ]] && class_files+=("$line")
+done <<EOF
+$(find "$classes_dir" -name '*.class' | sort)
+EOF
 "$d8_bin" --min-api "$api" --output "$dex_dir" "${class_files[@]}"
 cp "$dex_dir/classes.dex" "$out_dir/vmp-bridge.dex"
 echo "built $out_dir/vmp-bridge.dex"
