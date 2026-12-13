@@ -1,0 +1,268 @@
+# VMP 虚拟化完整性审计
+
+基线：`5980b6c`。范围：Dalvik 指令覆盖、语义边角、性能、风险分级与商业可用差距。
+结论先行：**指令面已接近完整（216/224），主流程语义基本成立；但覆盖率被
+`monitor-*` 与 `invoke-custom*` 两类高频指令整方法拖累，字符串驻留、访问控制、
+异常栈帧等语义细节与 ART 不等价，解释器无任何解析缓存。当前形态适合「窄规则保护
+低频核心方法」，距「默认全包虚拟化商业交付」还差一轮语义修复 + 性能缓存 + 真机
+等价回归门禁。**
+
+## 1. Dalvik 指令覆盖矩阵
+
+已分配 opcode 共 224 个（`opcode.rs` 表格测试锁定）；白名单
+`OpcodeInfo::is_supported` 排除 8 个，其余 216 个全部有 lowering
+（`extractor::lower_one`）、emit（`shld_emit::encode_op`）与解释器实现
+（`vmp_interpreter.cpp`）。Canonical ISA 共 81 个操作码，解释器实现全部 81 个，
+emit 实际产出 79 个（`MONITOR_ENTER/EXIT` 有解释器实现但无 IR，永不产出）。
+
+| 指令组 | 数量 | lowering | emit | 解释器 | 预发射校验 | 等价回归 |
+| :--- | ---: | :--- | :--- | :--- | :--- | :--- |
+| nop / move* / move-result* / move-exception / return*（0x00–0x11） | 18 | ✅ | ✅ | ✅ | 寄存器界 | 标量部分 ✅ |
+| const* / const-string(/jumbo) / const-class（0x12–0x1c） | 11 | ✅ | ✅ | ✅ | 部分（见 §2.9） | const 标量 ✅；字符串/类 ❌ |
+| monitor-enter/exit（0x1d–0x1e） | 2 | ❌ 整方法跳过 | — | ✅（死代码） | — | ❌ |
+| check-cast / instance-of / array-length / new-* / filled-new-array* / fill-array-data / throw（0x1f–0x27） | 9 | ✅ | ✅ | ✅ | 部分 | ❌（仅 mock 单测） |
+| goto* / packed/sparse-switch（0x28–0x2c） | 5 | ✅ | ✅ | ✅ | 目标边界 | ✅ |
+| cmp* / if* / if*z（0x2d–0x3d） | 17 | ✅ | ✅ | ✅ | 条件码/目标 | ✅（对象比较 ❌） |
+| aget*/aput*（0x44–0x51） | 14 | ✅ | ✅ | ✅ | 寄存器界 | ❌ |
+| iget*/iput*/sget*/sput*（0x52–0x6d） | 28 | ✅ | ✅ | ✅ | 寄存器界 | 字段位模式单测 |
+| invoke 五种 + /range（0x6e–0x72、0x74–0x78） | 10 | ✅ | ✅ | ✅ | 参数槽数 | invoke-static/super 单测 |
+| 一元/转换（0x7b–0x8f） | 21 | ✅ | ✅ | ✅ | 寄存器界 | ✅ |
+| 二元（0x90–0xaf）+ /2addr（0xb0–0xcf） | 64 | ✅ | ✅ | ✅ | 寄存器界 | ✅ |
+| lit16/lit8（0xd0–0xe2） | 19 | ✅ | ✅ | ✅ | 寄存器界 | ✅ |
+| invoke-polymorphic*（0xfa–0xfb） | 2 | ❌ 整方法跳过 | — | — | — | ❌ |
+| invoke-custom*（0xfc–0xfd） | 2 | ❌ 整方法跳过 | — | — | — | ❌ |
+| const-method-handle/type（0xfe–0xff） | 2 | ❌ 整方法跳过 | — | — | — | ❌ |
+
+方法级降级跳过（不虚拟化、保留明文并记入 report）：`<init>`/`<clinit>`、
+native/abstract、寄存器 >240、含上述 8 个 opcode、invoke-super 目标为本 DEX
+内接口、String 未初始化流不可配对、const/4 0 标量/引用二义、DEX 索引溢出、
+不支持的 DEX 特性、预发射校验失败、Compose 内置排除。跳过是安全降级，不产生
+错误代码；代价是覆盖率，且默认规则为整应用包，跳过比例直接决定保护强度。
+
+等价回归现状：Rust 参考执行器（`vmp_ref.rs`）只执行标量/控制流子集，对象、
+字段、invoke、数组一律 `Unsupported`；C++ 侧为手写向量 + mock JNI 单测。
+仓库内无真机 androidTest 等价 harness（samples 为占位），对象语义等价目前靠
+人工真机验证，不可回归。Rust 测试 211 个（`#[test]` 计数，本次审计环境无
+cargo 未重跑）。
+
+## 2. 语义边角
+
+### 2.1 异常
+
+- try 表按源 DEX 顺序展平、首个匹配胜出，与 ART 按存储顺序搜索一致；多 catch、
+  catch-all、嵌套 try 的顺序得以保留。但无嵌套 try/finally 的自动化回归。
+- 合成异常（除零、NPE、ClassCast、AIOOBE、NegativeArraySize）由
+  `ThrowNew(cls, 类名字符串)` 构造：`getMessage()` 返回类名而非 ART 的
+  诊断信息（如除零的 `/ by zero`、数组越界的下标/长度），且栈帧落在桥接层。
+  依赖异常消息或栈帧的代码行为不一致。
+- catch 类型解析失败被吞掉并继续匹配后续 handler，最终重抛原异常；ART 在
+  handler 类型解析失败时抛解析错误。差异仅在类缺失场景。
+- 异常对象身份、cause 链、suppressed 均原样传递 ✅。`throw null` → NPE ✅。
+
+### 2.2 同步
+
+- 方法级 `ACC_SYNCHRONIZED` 保留在 stub 上，ART 持锁覆盖整个 VMP 执行 ✅；
+  `wait/notify` 在虚拟化方法内可用。
+- 块级 `monitor-enter/exit`：解释器已实现（判空、持锁栈、帧退出兜底释放），
+  但白名单仍整方法跳过。`synchronized` 块在业务代码中极高频，这是当前最大
+  的覆盖率损失之一，且启用成本低（见 §4）。
+- 帧退出兜底 `MonitorExit` 会掩盖非结构化锁定的 `IllegalMonitorStateException`
+  （合法字节码不产生此形态）。
+
+### 2.3 宽类型与浮点位模式
+
+- long/double 单槽存放、宽参数双槽布局、move-result-wide、filled-new-array
+  宽元素步进均已处理 ✅。第二槽不写不读，合法字节码不单独访问高半槽。
+- float/double 全程位模式传递（字段、数组、参数、返回值），NaN 符号、
+  -0.0、饱和转换、`INT_MIN/-1`、移位掩码均按 Java 语义 ✅。
+- 浮点算术 NaN 载荷可能被 C++ 运算规范化，与 ART 的原始位模式不保证一致；
+  Java 规范允许此不确定性，仅 `floatToRawIntBits` 严格比对场景可见。
+- boolean 槽不规范化：外部 native 写入的非 0/1 boolean 数组/字段读入后原样
+  参与比较与返回（返回路径 `&1` 已规范化，方法内 `if-eqz` 不规范化）。
+
+### 2.4 invoke 五种
+
+- virtual/interface 走虚分派，direct/super 走 `CallNonvirtual`，static 走
+  `CallStatic`；super 以方法引用 owner 类为非虚目标，接口默认方法
+  `Interface.super.m()` 可达。但规则层仍跳过「super 目标为本 DEX 内接口」
+  的方法，跨 DEX 目标却放行，策略不一致（覆盖率损失，非正确性问题）。
+- super 引用指向祖先类而直接父类有重写时，`CallNonvirtual(祖先)` 选祖先
+  实现，ART 的 invokespecial 语义选直接父类重写。主流编译器引用直接父类，
+  混淆/手写字节码可能触发。
+- **访问控制被 JNI 绕过**：`GetMethodID/GetFieldID` 不查访问修饰符。
+  原字节码应抛 `IllegalAccessError` 的私有/包级成员跨类访问、final 字段
+  在构造外写入，在 VMP 内静默成功。合法编译产物不依赖此差异，但这是与
+  ART 不等价且安全相关的语义放宽。
+- 接收者判空在方法解析之前：null 接收者 + 方法缺失时抛 NPE 而非
+  `NoSuchMethodError`。字段同理（判空先于解析）。仅错误类型顺序差异。
+- invoke-custom（Java lambda/method ref 在 minSdk≥26 产物中常见）、
+  invoke-polymorphic（MethodHandle）、const-method-handle/type 整方法跳过。
+  这是第二大覆盖率损失；record 的 `ObjectMethods` 引导、部分字符串拼接
+  形态亦落入此类。
+
+### 2.5 字段与数组
+
+- 字段 kind 取自描述符而非 opcode，float/double 字段位模式正确 ✅；
+  静态字段经 `GetStaticFieldID` 触发类初始化 ✅，实例字段不触发 ✅。
+- 数组元素 kind 不区分 int/float、long/double，解释器以 int/long region
+  函数访问 float/double 数组，fill-array-data 按宽度选 region 函数访问
+  boolean/char/float/double 数组。ART 实现按字节拷贝可运行，但 JNI 规范
+  要求数组类型匹配，CheckJNI 环境会 abort，未来 ART 收紧即崩。
+- aput-object 的 `ArrayStoreException`、越界、负长度均正确路由 ✅；
+  fill-array-data 超长由 JNI region 抛越界 ✅。
+- 多维数组、数组类 const-class/check-cast 经 `FindClass("[...")` 解析；
+  应用类加载器回退路径不处理 `[` 前缀，native 线程上解析应用类数组可能失败。
+
+### 2.6 字符串
+
+- **const-string 不驻留**：每次执行 `NewStringUTF` 新建对象。`==` 与字面量、
+  `intern()` 结果、其他 const-string 的身份比较全部不等价；
+  `synchronized(字面量)`、以驻留字符串为键的 IdentityHashMap 等行为改变。
+  同时每次执行分配新对象（性能，见 §3）。
+- **孤代理字符串常量被改写**：池字符串经 Rust `String` 解码，未配对代理
+  变为 U+FFFD 后重新编码；两个不同的孤代理常量在池中碰撞合并。DEX 重写
+  路径按原始字节往返保留，唯独 VMP 池损坏内容。混淆产物中孤代理常量
+  并非罕见。
+- 嵌入 NUL（C0 80）、补充平面字符经 MUTF-8 往返 ✅。
+- String 延迟构造（new-instance + 配对 `<init>` 别名回填）覆盖
+  move-object 别名；未初始化 String 与 null 的 `if-eq` 比较按 null 处理
+  （合法字节码极少产生）。非 String 类 `AllocObject` 后再 `<init>`：
+  对象在构造完成前已存在，构造抛异常时半成品对象可被 handler 观察
+  （校验器禁止合法代码这样用）；抽象类/接口 new-instance 抛
+  `InstantiationException` 而非 ART 的 `InstantiationError`。
+
+### 2.7 反射、注解、泛型、栈映射
+
+- 类名、方法签名、修饰符、运行时注解、参数注解、泛型 `Signature` 注解
+  均保留在 DEX，外部反射与注解框架无感知 ✅。
+- stub 丢弃 debug_info：虚拟化方法的行号、局部变量名、参数名消失；
+  栈帧多一层 `VmpRuntime.exec*` 且目标帧无行号。依赖固定栈深索引、
+  caller-sensitive API（`MethodHandles.lookup`、日志框架取调用方类等）、
+  崩溃栈还原的代码行为改变。兼容性文档已声明栈深一条，caller-sensitive
+  未声明。
+- 构造器/clinit 不虚拟化：字段初始化与类初始化逻辑保持明文，是保护面
+  缺口而非语义问题。
+- 全局单例运行时状态（单 program + 单应用类加载器，无锁读）：多
+  ClassLoader/插件化场景下第二个桥接类会覆盖状态，与执行中的帧竞态。
+
+### 2.8 步数上限与递归
+
+- 单次调用 1 亿步上限：合法的大循环（图像处理、加解密、批量解析）在
+  虚拟化方法内超限即抛 RuntimeException。嵌套虚拟化调用各自重置计数。
+- 虚拟化递归每层叠加 Java stub 帧 + JNI + C++ Runner 帧与多次堆分配，
+  可达递归深度显著小于 ART，`StackOverflowError` 提前发生；极端深度下
+  native 栈耗尽风险未设防。
+
+### 2.9 预发射校验器缺口
+
+校验器覆盖寄存器界、分支/switch/try 目标边界、invoke 参数槽数、条件码、
+可达性落穿。未覆盖：
+
+- const-string/const-class/check-cast/instance-of/new-array 的索引存在性：
+  推断与 lowering 不查，emit 时 `MissingSymbol` 使**整个 protect 失败**，
+  而非跳过该方法。畸形 DEX 才触发，但商业工具应对单方法降级。
+- move-result 与前置 invoke 的配对/kind、return kind 与方法返回描述符
+  一致性、field kind 与描述符一致性、NewObject 类型与 `<init>` owner
+  一致性。合法字节码均成立，属纵深防御缺口。
+- 不可达块中的不支持 opcode 仍整方法跳过（规则层全扫描 + lowering 全块
+  迭代），死代码拖累覆盖率。
+- 池中 method/field 的 flags 按首次使用形态写入（同一 method_idx 以
+  virtual/super/static/interface 多种形态引用时只记首次）。解释器当前
+  不读这些 flags（按 opcode 分派），属潜伏陷阱：后续任何依赖 flags 的
+  优化都会踩中。
+
+## 3. 性能
+
+无基准测试。按代码结构，解释器约为 ART JIT/AOT 的 1/20–1/100（兼容性
+文档已声明），且当前实现没有任何解析缓存，热点如下：
+
+| 热点 | 现状 | 影响 |
+| :--- | :--- | :--- |
+| 方法/字段解析 | 每次 invoke/field 都 `GetMethodID/GetFieldID`；类缓存仅单次调用内（Runner 成员），跨调用、循环内重复解析 | 最高：循环内调用/字段访问每次付字符串查找 |
+| 入口装箱 | stub 分配 `Object[]` + 每个基本类型参数 `valueOf` 装箱；native 侧逐参数 `FindClass+GetMethodID` 反射式拆箱 | 小方法入口开销可超过方法本体 |
+| const-string | 每次 `NewStringUTF` 分配新字符串 | 分配 + GC 压力，且语义不等价（§2.6） |
+| 数组访问 | aget/aput 先 `GetArrayLength` 再 region 调用，每次 2 次 JNI | 数组循环翻倍 JNI 次数 |
+| 帧与参数分配 | 每帧 `vector<VReg>`、`unordered_set`、持锁 `vector`；每次 invoke `vector<jvalue>` 堆分配 | 高频小方法与递归放大 |
+| 引用管理 | move-object/store 频繁 `NewLocalRef/DeleteLocalRef` | 引用密集代码额外 JNI 往返 |
+| switch | 线性扫描 case 表（已排序未二分） | 大 switch（状态机/枚举）O(n) |
+| 异常路由 | 线性扫 try 表 + 逐 handler 解析类 + `IsInstanceOf` | 异常作控制流的代码慢；正常路径无成本 |
+| 分派与检查 | switch 分派 + 每指令 `need/reg_ok` 边界检查 | 标量循环的固定税 |
+
+优化清单（按收益/成本排序）：
+
+1. **全局解析缓存**（P0）：jclass 以 global ref 缓存、jmethodID/jfieldID
+   按池索引 + 调用形态缓存，进程级复用。注意多 ClassLoader 下类身份
+   隔离。预期消除 invoke/field 的主要固定开销。
+2. **const-string 驻留缓存**（P0）：按池索引缓存 global ref 并 intern，
+   同时修复 §2.6 身份语义与分配。
+3. **入口去装箱**（P1）：桥接签名改为基本类型打包（如 `long[]`+`Object[]`
+   分离）或按签名生成直达入口；拆箱方法 ID 静态缓存。仍有数组分配，
+   需配合线程本地复用缓冲并处理重入。
+4. **VMP→VMP 直达分派**（P1）：invoke 目标本身是虚拟化方法时在解释器内
+   直接建帧，绕过 stub+装箱+JNI。内部调用密集时收益最大；需池方法到
+   method_id 的映射与访问/分派语义复刻。
+5. **帧/参数栈上分配**（P1）：`VReg[240]` 栈数组、jvalue 栈缓冲、
+   持锁/别名集合懒分配。
+6. **数组单次 JNI**（P2）：去掉预检 `GetArrayLength`，靠 region/element
+   调用自身越界异常（注意异常消息差异）；或 critical 区直接访问。
+7. **switch 二分、加载期一次性字节码验证后免检执行**（P2）：验证前移
+   到 payload 加载，热循环去掉边界检查；同时给畸形 payload 纵深防御
+   （32 位下 switch/fill 长度乘法溢出当前未设防）。
+8. 超指令融合、computed goto 分派（P3）：标量循环再压常数因子。
+
+## 4. 风险分级
+
+成本：S ≤1 人日，M 数人日，L 周级。
+
+| 级别 | 项 | 触发条件 | 成本 |
+| :--- | :--- | :--- | :--- |
+| 会错 | const-string 不驻留，身份比较不等价 | `==` 字面量/intern/同步字面量 | S（驻留缓存） |
+| 会错 | 孤代理字符串常量改写为 U+FFFD 并碰撞 | 混淆/特殊字符串常量 | S（池按原始 MUTF-8 字节） |
+| 会错 | JNI 绕过访问控制与 final 写保护 | 应抛 IllegalAccessError 的字节码 | M（解析期访问校验或声明边界） |
+| 会崩 | 单次调用 1 亿步上限抛异常 | 大循环虚拟化方法 | S（调高/可配/分片计数） |
+| 会崩 | 递归深度显著缩水，native 栈无设防 | 深递归算法 | M（深度计数抛 StackOverflowError） |
+| 会崩 | 数组 region 函数类型不匹配 | CheckJNI 环境；未来 ART 收紧 | S（按元素类型选函数） |
+| 会错 | 合成异常消息与栈帧不等价 | 依赖异常消息/栈深/caller-sensitive | M（消息对齐 S；栈帧只能声明排除） |
+| 会错 | super 祖先引用选错实现；抽象类实例化异常类型 | 非主流编译器字节码 | S |
+| 会错 | 多 ClassLoader 全局状态覆盖竞态 | 插件化/动态加载 | M |
+| 覆盖 | monitor 块整方法跳过（解释器已就绪） | synchronized 块 | S（开白名单 + 回归） |
+| 覆盖 | invoke-custom/polymorphic、const-method-* 跳过 | Java lambda、MethodHandle、record | L（引导方法执行模型） |
+| 覆盖 | 构造器/clinit 明文 | 全部类 | L（dex 抽取层，见 §5） |
+| 覆盖 | 死代码不支持 opcode、super 接口规则不一致 | 含死代码/接口默认方法 | S |
+| 会慢 | 无解析缓存、入口装箱、字符串分配（§3） | 默认全包规则下普遍 | M（P0 两项 S–M） |
+| 可接受 | NaN 载荷规范化、boolean 非规范值、判空/解析顺序、catch 解析失败吞没、池 flags 潜伏错误、校验器纵深缺口 | 边角/畸形输入 | S 逐项 |
+| 可接受 | emit 缺符号整包失败而非单方法降级 | 畸形 DEX | S |
+
+## 5. 结论与路线
+
+距商业可用还差什么：
+
+1. **语义等价的最后一公里**：字符串驻留与原始字节池、monitor 启用、
+   步数上限策略、数组 JNI 类型匹配。四项均为 S 级，且前两项是「会错」
+   级别，应在任何对外交付前完成。
+2. **性能缓存**：全局解析缓存 + 字符串缓存（P0）之前，默认全包规则的
+   性能风险不可控；在此之前商业定位应限定为窄规则核心方法保护，并
+   在报告中给出跳过与覆盖明细（覆盖率报告已落地 ✅）。
+3. **可回归的等价门禁**：真机 androidTest 等价 harness（加固前后返回值、
+   副作用、异常类型一致）覆盖对象语义：异常嵌套、同步块、字符串身份、
+   invoke 五种、字段/数组全 kind、反射可见性。当前对象语义无自动化回归，
+   是交付质量的最大不确定项。
+4. **覆盖面补齐**：invoke-custom 是 L 级（需在解释器内复刻引导方法与
+   LambdaMetafactory 语义，或将 lambda 体单独虚拟化）；在此之前以
+   report 明示跳过，规则引导用户排除或接受。
+
+建议分层保护路线：
+
+- **核心层 VMP**：签名、加解密、鉴权、风控等低频高价值方法。先完成
+  §5.1/5.2 后即可商业交付；规则以注解/显式 include 为主，默认全包
+  仅作评估模式。
+- **中间层 dex 抽取**：构造器、clinit、含 invoke-custom/monitor 的方法
+  以及热路径方法走方法体抽取（运行时回填），补齐 VMP 的覆盖缺口且
+  保持 ART 原生执行速度。当前仓库尚无抽取实现，是下一阶段主要工作量。
+- **排除层**：Compose（已内置排除 ✅）、UI 绘制/列表回调、音视频、
+  强依赖栈帧/caller-sensitive 的代码保持明文，以 exclude 规则与
+  内置识别双重保障。
+
+一句话：**VMP 内核的指令完整性已达标，缺的是语义细节对齐、解析缓存、
+对象语义回归门禁与抽取层补位；按上述顺序推进，核心层可先行交付，
+全包默认虚拟化应在 P0 缓存与等价门禁落地后再对外承诺。**
