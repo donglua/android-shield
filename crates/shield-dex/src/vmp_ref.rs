@@ -140,7 +140,7 @@ pub fn execute(
     let mut steps = 0u64;
     loop {
         steps += 1;
-        if steps > 1_000_000 {
+        if steps > 100_000_000 {
             return Err(RefError::StepLimit);
         }
         let start = pc;
@@ -765,6 +765,23 @@ mod tests {
         assert_eq!(
             run_named("highRegs", &[RefValue::I32(1)]),
             RefValue::I32(350)
+        );
+        // Loop family: for/while/do-while/nested/break/continue,
+        // long counter, float accumulation bounded by a float
+        // compare. Expected values from the JVM.
+        assert_eq!(run_named("loops", &[RefValue::I32(5)]), RefValue::I32(400));
+        assert_eq!(run_named("loops", &[RefValue::I32(0)]), RefValue::I32(384));
+        assert_eq!(
+            run_named("loopsLong", &[RefValue::I64(10)]),
+            RefValue::I64(110)
+        );
+        assert_eq!(
+            run_named("loopsFloat", &[RefValue::F32(3.0)]),
+            RefValue::I32(6012)
+        );
+        assert_eq!(
+            run_named("loopsFloat", &[RefValue::F32(0.0)]),
+            RefValue::I32(0)
         );
     }
 }

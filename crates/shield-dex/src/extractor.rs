@@ -2119,6 +2119,60 @@ fn validate_ir(method: &ExtractedMethod, symbols: &dyn Symbols) -> Result<(), Ex
             return Err(fail());
         }
     }
+    // Control-flow reachability: walk successors from the entry
+    // (fallthrough, branch/switch targets, and try handlers
+    // whose protected range contains a reachable instruction).
+    // A reachable instruction that falls through past the last
+    // instruction would fault kMissingReturn on device, so the
+    // method is skipped instead. Unreachable blocks are legal
+    // (compilers emit them) and are not rejected; back edges
+    // need no special case beyond target-boundary checks above.
+    {
+        let index_of: std::collections::HashMap<usize, usize> = method
+            .instrs
+            .iter()
+            .enumerate()
+            .map(|(i, instr)| (instr.orig_pc, i))
+            .collect();
+        let mut reachable = vec![false; method.instrs.len()];
+        let mut work = vec![0usize];
+        while let Some(i) = work.pop() {
+            if reachable[i] {
+                continue;
+            }
+            reachable[i] = true;
+            let instr = &method.instrs[i];
+            let mut succ: Vec<usize> = Vec::new();
+            let falls_through = !matches!(
+                instr.op,
+                IrOp::ReturnVoid | IrOp::Return { .. } | IrOp::Throw { .. } | IrOp::Goto { .. }
+            );
+            if falls_through {
+                if i + 1 >= method.instrs.len() {
+                    return Err(fail());
+                }
+                succ.push(i + 1);
+            }
+            match &instr.op {
+                IrOp::Goto { target_pc } | IrOp::If { target_pc, .. } => {
+                    succ.push(index_of[target_pc]);
+                }
+                IrOp::Switch {
+                    cases, default_pc, ..
+                } => {
+                    succ.push(index_of[default_pc]);
+                    succ.extend(cases.iter().map(|(_, t)| index_of[t]));
+                }
+                _ => {}
+            }
+            for t in &method.tries {
+                if t.start_pc <= instr.orig_pc && instr.orig_pc < t.end_pc {
+                    succ.push(index_of[&t.handler_pc]);
+                }
+            }
+            work.extend(succ);
+        }
+    }
     Ok(())
 }
 
@@ -2993,6 +3047,13 @@ mod tests {
         assert_eq!(
             lower_method(&c, &static_sig(&[]), &symbols()),
             Err(ExtractError::Skip(SkipReason::UnsupportedOpcode))
+        );
+        // reachable fallthrough past the last instruction is a
+        // validation skip, not a device kMissingReturn
+        let c = code(vec![0x1012], 1);
+        assert_eq!(
+            lower_method(&c, &static_sig(&[]), &symbols()),
+            Err(ExtractError::Skip(SkipReason::ValidationFailed))
         );
         // ambiguous zero surfaces as skip
         let c = code(vec![0x0012, 0x1071, 2, 0x0000, 0x0190, 0x0000, 0x000e], 2);
