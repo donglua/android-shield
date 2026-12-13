@@ -86,11 +86,14 @@ fn algorithm_id<'a>(
 }
 
 /// Password in PKCS#12 BMPString form: UTF-16BE plus a two-byte
-/// terminator. An empty password maps to an empty byte string,
-/// matching the RFC 7292 "no password" KDF input.
-fn password_bmp(password: &[u8]) -> Result<Vec<u8>, ApkError> {
+/// terminator. An empty password is ambiguous in the wild: RFC
+/// 7292 "no password" is the empty byte string, while OpenSSL and
+/// Java encode an empty password as the bare terminator `[0, 0]`.
+/// Both encodings are returned for the empty case and callers try
+/// each; a non-empty password yields exactly one.
+fn password_bmp_variants(password: &[u8]) -> Result<Vec<Vec<u8>>, ApkError> {
     if password.is_empty() {
-        return Ok(Vec::new());
+        return Ok(vec![vec![0, 0], Vec::new()]);
     }
     let text = std::str::from_utf8(password).map_err(|_| ApkError::PasswordSource {
         reason: "password is not valid UTF-8",
@@ -100,7 +103,7 @@ fn password_bmp(password: &[u8]) -> Result<Vec<u8>, ApkError> {
         out.extend_from_slice(&unit.to_be_bytes());
     }
     out.extend_from_slice(&[0, 0]);
-    Ok(out)
+    Ok(vec![out])
 }
 
 fn hash_kind(oid: &[u32]) -> Option<HashKind> {
@@ -182,26 +185,38 @@ fn decrypt_legacy_pbe(
     if iterations == 0 || iterations > 10_000_000 {
         return Err(bad("unreasonable PBE iteration count"));
     }
-    let mut bmp = password_bmp(password)?;
-    let mut key = pkcs12_kdf(HashKind::Sha1, 1, &bmp, salt, iterations, key_len);
-    let result = match cipher {
-        LegacyCipher::Rc4 => {
-            // RC4 PBE carries no padding; the plaintext is the
-            // DER structure itself.
-            Ok(rc4_decrypt(&key, ciphertext))
+    let mut last_error = None;
+    for mut bmp in password_bmp_variants(password)? {
+        let mut key = pkcs12_kdf(HashKind::Sha1, 1, &bmp, salt, iterations, key_len);
+        let result = match cipher {
+            LegacyCipher::Rc4 => {
+                // RC4 PBE carries no padding; the plaintext is a
+                // DER SEQUENCE, which disambiguates the empty
+                // password encodings.
+                let plain = rc4_decrypt(&key, ciphertext);
+                if plain.first() == Some(&0x30) {
+                    Ok(plain)
+                } else {
+                    Err(bad("legacy PBE decryption failed"))
+                }
+            }
+            LegacyCipher::Des => {
+                let iv = pkcs12_kdf(HashKind::Sha1, 2, &bmp, salt, iterations, 8);
+                des_cbc_decrypt(&key, &iv, ciphertext)
+            }
+            LegacyCipher::Rc2 { effective_bits } => {
+                let iv = pkcs12_kdf(HashKind::Sha1, 2, &bmp, salt, iterations, 8);
+                rc2_cbc_decrypt(&key, effective_bits, &iv, ciphertext)
+            }
+        };
+        zeroize(&mut bmp);
+        zeroize(&mut key);
+        match result {
+            Ok(plain) => return Ok(plain),
+            Err(error) => last_error = Some(error),
         }
-        LegacyCipher::Des => {
-            let iv = pkcs12_kdf(HashKind::Sha1, 2, &bmp, salt, iterations, 8);
-            des_cbc_decrypt(&key, &iv, ciphertext)
-        }
-        LegacyCipher::Rc2 { effective_bits } => {
-            let iv = pkcs12_kdf(HashKind::Sha1, 2, &bmp, salt, iterations, 8);
-            rc2_cbc_decrypt(&key, effective_bits, &iv, ciphertext)
-        }
-    };
-    zeroize(&mut bmp);
-    zeroize(&mut key);
-    result
+    }
+    Err(last_error.expect("at least one password variant"))
 }
 
 fn decrypt_pbes2(
@@ -444,19 +459,25 @@ fn verify_mac(
     if iterations == 0 || iterations > 10_000_000 {
         return Err(bad("unreasonable MacData iteration count"));
     }
-    let mut bmp = password_bmp(store_password)?;
-    let mut key = pkcs12_kdf(
-        kind,
-        3,
-        &bmp,
-        fields[1].content,
-        iterations,
-        kind.output_len(),
-    );
-    let computed = hmac(kind, &key, auth_safe);
-    zeroize(&mut bmp);
-    zeroize(&mut key);
-    if computed != digest_info[1].content {
+    let mut verified = false;
+    for mut bmp in password_bmp_variants(store_password)? {
+        let mut key = pkcs12_kdf(
+            kind,
+            3,
+            &bmp,
+            fields[1].content,
+            iterations,
+            kind.output_len(),
+        );
+        let computed = hmac(kind, &key, auth_safe);
+        zeroize(&mut bmp);
+        zeroize(&mut key);
+        if computed == digest_info[1].content {
+            verified = true;
+            break;
+        }
+    }
+    if !verified {
         return Err(bad(
             "PKCS#12 MAC verification failed (wrong store password or corrupted file)",
         ));

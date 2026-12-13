@@ -100,7 +100,10 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | 超大字符串表 / 64K 溢出 | 已修复 | 桥接符号按需注入；溢出 DEX 整体跳过并报告溢出表与计数，其余 DEX 继续 |
 | 未配对代理字符串 | 已修复 | MUTF-8 容错解码，原始字节往返保留 |
 | 空 DEX / 仅资源 DEX | 已覆盖 | 0 class_defs 正常解析；无方法可选时不注入载荷 |
-| 非规范 ULEB128 | 已覆盖 | 溢出与截断明确报错 |
+| 非规范 ULEB128 | 已修复 | 5 字节内填充编码容忍（与 ART 一致，热修复/补丁工具产物可处理），写回规范化；溢出与截断明确报错 |
+| hiddenapi 段 / 未知 map section | 明确不支持 | 整 DEX 跳过并记 `UNSUPPORTED_DEX_FEATURE`，不静默丢段 |
+| 标识符未配对代理 | 明确不支持 | 类型描述符/成员名/shorty 含孤代理时整 DEX 跳过，避免身份键碰撞改写；字符串常量不受影响 |
+| 畸形 encoded_value / map_list / type_list | 已修复 | value_arg 按类型限宽、分配前按剩余字节限界，畸形输入报错而非 panic |
 
 ### 8.2 APK / ZIP
 
@@ -123,7 +126,7 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | 项目 | 状态 | 说明 |
 | :--- | :--- | :--- |
 | JKS（真实 keytool） | 已修复 | 完整性摘要编码、EncryptedPrivateKeyInfo DER 包裹、中文 alias、库/私钥异口令均以真实 keytool 夹具回归 |
-| PKCS#12（keytool 现代 / OpenSSL 现代与 legacy） | 已覆盖 | PBES2 与 legacy PBE、SHA-1/256/512 MAC |
-| PEM PKCS#8 明文/加密、传统 RSA PRIVATE KEY | 已覆盖 | 真实 OpenSSL 产物验证 |
+| PKCS#12（keytool 现代 / OpenSSL 现代与 legacy） | 已覆盖 | PBES2 与 legacy PBE、SHA-1/256/512 MAC；空口令两种编码（空字节与裸终止符）均可读；证书链按 issuer→subject 拼装，多 alias/受信证书不混入 |
+| PEM PKCS#8 明文/加密、传统 RSA PRIVATE KEY | 已覆盖 | 真实 OpenSSL 产物验证；传统 PEM 加密与 EC/DSA 等 label 明确报不支持 |
 | EC 密钥 | 明确不支持 | 报 `only RSA private keys are supported for signing` |
 | 多 alias | 已覆盖 | 按 alias 选择；交互模式列出编号选择，唯一 alias 自动选 |

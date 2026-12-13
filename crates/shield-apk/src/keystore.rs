@@ -200,6 +200,11 @@ pub fn parse_pem_blocks(text: &str) -> Result<Vec<(String, Vec<u8>)>, ApkError> 
         let mut encoded = &body[..body_end];
         if let Some(blank) = encoded.find("\n\n") {
             if encoded[..blank].contains(':') {
+                if encoded[..blank].contains("ENCRYPTED") {
+                    return Err(ApkError::UnsupportedKey {
+                        reason: "traditional PEM encryption is not supported; convert the key to encrypted PKCS#8",
+                    });
+                }
                 encoded = &encoded[blank + 2..];
             }
         }
@@ -319,6 +324,11 @@ pub fn load_pem_with_password(
                 zeroize(&mut plain);
                 private_key = Some(parsed?);
             }
+            other if other.contains("PRIVATE KEY") => {
+                return Err(ApkError::UnsupportedKey {
+                    reason: "unsupported private key PEM label (supported: PRIVATE KEY, RSA PRIVATE KEY, ENCRYPTED PRIVATE KEY)",
+                });
+            }
             _ => {}
         }
     }
@@ -381,6 +391,29 @@ fn decrypt_encrypted_pkcs8(der: &[u8], password: &[u8]) -> Result<Vec<u8>, ApkEr
     })
 }
 
+/// Raw (issuer, subject) Name DER from an X.509 certificate, for
+/// chain assembly. `None` when the certificate does not parse.
+fn certificate_names(certificate_der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (certificate, _) = read_der(certificate_der).ok()?;
+    if certificate.tag != 0x30 {
+        return None;
+    }
+    let parts = der_children(certificate.content).ok()?;
+    let tbs = parts.first()?;
+    if tbs.tag != 0x30 {
+        return None;
+    }
+    let fields = der_children(tbs.content).ok()?;
+    let mut index = 0;
+    if fields.first().map(|f| f.tag) == Some(0xa0) {
+        index += 1;
+    }
+    // serial, signature, issuer, validity, subject.
+    let issuer = fields.get(index + 2)?;
+    let subject = fields.get(index + 4)?;
+    Some((issuer.raw.to_vec(), subject.raw.to_vec()))
+}
+
 /// Load a signing identity from a PKCS#12 container (spec
 /// section 5): verify the MAC with `store_password`, select a
 /// key bag by friendlyName `alias` (case-insensitive; `None`
@@ -420,37 +453,59 @@ pub fn load_pkcs12(
             }
         },
     };
-    let key_bag = contents.key_bags.swap_remove(key_index);
-    let private_key = parse_pkcs8_rsa(&key_bag.private_key_der);
+    let other_key_ids: Vec<Vec<u8>> = contents
+        .key_bags
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != key_index)
+        .filter_map(|(_, bag)| bag.local_key_id.clone())
+        .collect();
+    let key_bag = contents.key_bags.remove(key_index);
+    let private_key = parse_pkcs8_rsa(&key_bag.private_key_der)?;
 
-    // Leaf first: the cert bag sharing the key bag's localKeyId
-    // (or alias, when no localKeyId is present) leads the chain;
-    // remaining cert bags follow in container order.
-    let leaf_index = contents.cert_bags.iter().position(|cert| {
-        match (&key_bag.local_key_id, &cert.local_key_id) {
-            (Some(key_id), Some(cert_id)) => key_id == cert_id,
-            _ => match (&key_bag.alias, &cert.alias) {
-                (Some(key_alias), Some(cert_alias)) => key_alias.eq_ignore_ascii_case(cert_alias),
-                _ => false,
-            },
-        }
-    });
-    let mut certificates = Vec::with_capacity(contents.cert_bags.len());
-    if let Some(index) = leaf_index {
-        certificates.push(contents.cert_bags.swap_remove(index).certificate_der);
-    }
-    certificates.extend(
-        contents
-            .cert_bags
-            .into_iter()
-            .map(|cert| cert.certificate_der),
-    );
-    if certificates.is_empty() {
+    // Cert bags belonging to other key entries (matched by
+    // localKeyId) and trusted-cert entries never join this chain.
+    let mut pool: Vec<Vec<u8>> = contents
+        .cert_bags
+        .into_iter()
+        .filter(|cert| {
+            cert.local_key_id
+                .as_ref()
+                .is_none_or(|id| !other_key_ids.contains(id))
+        })
+        .map(|cert| cert.certificate_der)
+        .collect();
+    if pool.is_empty() {
         return Err(ApkError::BadKeystore {
             reason: "PKCS#12 contains no certificate bag",
         });
     }
-    signing_key_from_parts(private_key?, certificates)
+    // Leaf: the certificate whose RSA modulus matches the key.
+    let leaf_index = pool
+        .iter()
+        .position(|cert| {
+            certificate_spki(cert)
+                .and_then(|spki| rsa_public_key(spki))
+                .is_ok_and(|(modulus, _)| modulus == private_key.modulus)
+        })
+        .ok_or(ApkError::BadKeystore {
+            reason: "PKCS#12 contains no certificate matching the private key",
+        })?;
+    let mut certificates = vec![pool.remove(leaf_index)];
+    // Follow issuer -> subject links; unrelated leftover bags
+    // (trusted certs, other chains) are excluded.
+    while let Some((issuer, subject)) = certificate_names(certificates.last().unwrap()) {
+        if issuer == subject {
+            break;
+        }
+        let Some(next) = pool.iter().position(|cert| {
+            certificate_names(cert).is_some_and(|(_, cert_subject)| cert_subject == issuer)
+        }) else {
+            break;
+        };
+        certificates.push(pool.remove(next));
+    }
+    signing_key_from_parts(private_key, certificates)
 }
 
 // ---- JKS v2 container ----
@@ -894,6 +949,15 @@ pub(crate) mod test_support {
     // protection, and a SHA-1 MAC. Never use for real signing.
     pub const TEST_P12_B64: &str = include_str!("test_fixtures/test.p12.b64.txt");
     pub const TEST_P12_LEGACY_B64: &str = include_str!("test_fixtures/test-legacy.p12.b64.txt");
+    // OpenSSL-generated three-level chain (leaf -> intermediate ->
+    // root, subjects CN=shield-test-{leaf,inter,root}), store
+    // password `shield-store-pass`, alias `shield-test`; plus
+    // empty-password stores in modern and legacy form. Test-only
+    // keys; never use for real signing.
+    pub const TEST_P12_CHAIN_B64: &str = include_str!("test_fixtures/chain.p12.b64.txt");
+    pub const TEST_P12_EMPTY_B64: &str = include_str!("test_fixtures/empty.p12.b64.txt");
+    pub const TEST_P12_EMPTY_LEGACY_B64: &str =
+        include_str!("test_fixtures/empty-legacy.p12.b64.txt");
 
     pub fn test_p12_bytes() -> Vec<u8> {
         super::base64_decode(TEST_P12_B64).unwrap()
@@ -924,6 +988,47 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn pkcs12_chain_is_leaf_first_in_issuer_order() {
+        let bytes = base64_decode(TEST_P12_CHAIN_B64).unwrap();
+        let key = load_pkcs12(&bytes, b"shield-store-pass", None, Some("shield-test")).unwrap();
+        assert_eq!(key.certificates.len(), 3);
+        let subjects: Vec<String> = key
+            .certificates
+            .iter()
+            .map(|cert| {
+                let (_, subject) = certificate_names(cert).unwrap();
+                String::from_utf8_lossy(&subject).into_owned()
+            })
+            .collect();
+        assert!(subjects[0].contains("shield-test-leaf"), "{subjects:?}");
+        assert!(subjects[1].contains("shield-test-inter"), "{subjects:?}");
+        assert!(subjects[2].contains("shield-test-root"), "{subjects:?}");
+    }
+
+    #[test]
+    fn pkcs12_empty_password_openssl_variants() {
+        for fixture in [TEST_P12_EMPTY_B64, TEST_P12_EMPTY_LEGACY_B64] {
+            let bytes = base64_decode(fixture).unwrap();
+            let key = load_pkcs12(&bytes, b"", None, Some("shield-test")).unwrap();
+            assert_eq!(key.certificates.len(), 1);
+        }
+    }
+
+    #[test]
+    fn pem_unsupported_labels_and_traditional_encryption_are_clear() {
+        let ec = "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n";
+        assert!(matches!(
+            load_pem(TEST_CERT_PEM, ec),
+            Err(ApkError::UnsupportedKey { .. })
+        ));
+        let traditional = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n\nAAAA\n-----END RSA PRIVATE KEY-----\n";
+        assert!(matches!(
+            load_pem(TEST_CERT_PEM, traditional),
+            Err(ApkError::UnsupportedKey { .. })
+        ));
+    }
 
     #[test]
     fn loads_pkcs8_and_pkcs1_pem() {
