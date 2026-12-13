@@ -41,7 +41,7 @@ android-shield/
 
 ## 当前状态
 
-主机端流水线已打通：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换；DEX 解析、规则匹配与资格判定、CFG/类型推断、VMP IR 降级与 SHLD 发射、Stub 生成、索引重映射与 DEX 序列化；APK 工作区装载、确定性对齐重打包、PEM/JKS 密钥库、v2/v3 签名与自检；`shield-cli protect` / `inspect` / `verify` 已串联并有构造夹具端到端测试。尚未完成：`vmp-bridge.dex` 与双 ABI `libshield.so` 预编译（注入点已预留，未提供时报告会明确标注）、PKCS#12 密钥库、真实样本 APK 与 `apksigner` 交叉校验、真机安装验证。
+主机端流水线已打通：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换；DEX 解析、规则匹配与资格判定、CFG/类型推断、VMP IR 降级与 SHLD 发射、Stub 生成、索引重映射与 DEX 序列化；APK 工作区装载、确定性对齐重打包、PEM/JKS 密钥库、v2/v3 签名与自检；`shield-cli protect` / `inspect` / `verify` 已串联并有构造夹具端到端测试。设备端运行时代码已就绪：C++17 VMP 解释器覆盖 Canonical ISA v1 全集并与主机参考执行器做同向量等价回归，根密钥载荷派生与 JNI 注册（`nativeInit` + 十个 `exec*` 入口）已接线，`VmpRuntime` Java 桥接源码与双 ABI / bridge DEX 构建脚本已入仓。尚未完成：`vmp-bridge.dex` 与双 ABI `libshield.so` 预编译产物（需 JDK + Android SDK/NDK 环境构建，注入点已预留，未提供时报告会明确标注）、Native 直读 `base.apk` 的载荷主通道（当前走 `ClassLoader` 资源回退）、PKCS#12 密钥库。未验证：真实样本 APK/DEX、keytool 生成的真实 JKS、`apksigner`/`zipalign` 交叉校验、真机/ART 安装与运行时执行。
 
 ## 本地构建检查
 
@@ -53,4 +53,12 @@ android-shield/
 ./scripts/gen-protocol.sh --check
 ```
 
-Android `.so` 交叉编译与 `vmp-bridge.dex` 构建脚本将在后续接入 NDK 工具链时加入。
+```bash
+# 双 ABI libshield.so（需 Android NDK，ANDROID_NDK_HOME 指向 NDK 根目录）
+./scripts/build-native.sh
+
+# vmp-bridge.dex（需 JDK 与 Android SDK，ANDROID_SDK_ROOT 指向 SDK 根目录）
+./scripts/build-bridge-dex.sh
+```
+
+两个脚本均支持 `--check` 干跑校验（只校验工具链并打印将执行的命令）。产物分别输出到 `dist/native/<abi>/libshield.so` 与 `dist/bridge/vmp-bridge.dex`，经 `shield-cli protect --bridge-dex / --native-lib-dir` 注入。
