@@ -11,7 +11,34 @@
 use std::fmt;
 
 use shield_apk::AbiFilter;
-use shield_dex::rules::RuleSet;
+use shield_dex::rules::{MethodPattern, RuleSet};
+
+/// Runtime bridge package; never virtualized, whatever the rule
+/// source, because stubs call into it.
+pub const RUNTIME_PACKAGE: &str = "com.shield.rt";
+
+/// Where the effective VMP rules came from, recorded in
+/// `report.json` as `rules_source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesSource {
+    /// No config file and no CLI rules: derived from the APK
+    /// manifest package name.
+    Default,
+    /// `shield-config.yaml` supplied via `--config`.
+    Config,
+    /// `--include` / `--exclude` command-line overrides.
+    Cli,
+}
+
+impl RulesSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RulesSource::Default => "default",
+            RulesSource::Config => "config",
+            RulesSource::Cli => "cli",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError {
@@ -47,6 +74,7 @@ pub struct Config {
     pub abi_filter: AbiFilter,
     pub vmp_enabled: bool,
     pub rules: RuleSet,
+    pub rules_source: RulesSource,
     /// Skip unsupported methods with a report entry instead of
     /// failing the whole run.
     pub skip_unsupported: bool,
@@ -59,9 +87,74 @@ impl Default for Config {
             abi_filter: AbiFilter::Auto,
             vmp_enabled: true,
             rules: RuleSet::default(),
+            rules_source: RulesSource::Default,
             skip_unsupported: true,
         }
     }
+}
+
+impl Config {
+    /// Derive default rules from the application package name:
+    /// include the whole application package, exclude the runtime
+    /// bridge package. Only applies to the no-config default;
+    /// a parsed config file keeps its rules unchanged.
+    pub fn apply_default_rules(&mut self, package: &str) {
+        if self.rules_source != RulesSource::Default {
+            return;
+        }
+        self.rules = RuleSet {
+            annotations: Vec::new(),
+            include: vec![pattern(&format!("{package}.*"))],
+            exclude: vec![pattern(&format!("{RUNTIME_PACKAGE}.*"))],
+        };
+    }
+
+    /// Apply `--mode` / `--include` / `--exclude` overrides. CLI
+    /// values win over the config file field by field: a non-empty
+    /// `include` replaces the include list, likewise `exclude`;
+    /// untouched fields keep their config (or default) values. The
+    /// runtime package exclusion is always present afterwards.
+    pub fn apply_cli_overrides(
+        &mut self,
+        mode: Option<&str>,
+        include: &[String],
+        exclude: &[String],
+    ) -> Result<(), ConfigError> {
+        if let Some(mode) = mode {
+            if mode != "fast" {
+                return Err(err(
+                    0,
+                    format!("mode {mode:?} is not implemented; only \"fast\" is available"),
+                ));
+            }
+            self.mode = mode.to_string();
+        }
+        if include.is_empty() && exclude.is_empty() {
+            return Ok(());
+        }
+        let parse_all = |rules: &[String]| -> Result<Vec<MethodPattern>, ConfigError> {
+            rules
+                .iter()
+                .map(|rule| MethodPattern::parse(rule).map_err(|e| err(0, e.to_string())))
+                .collect()
+        };
+        if !include.is_empty() {
+            self.rules.include = parse_all(include)?;
+        }
+        if !exclude.is_empty() {
+            self.rules.exclude = parse_all(exclude)?;
+        }
+        let runtime = pattern(&format!("{RUNTIME_PACKAGE}.*"));
+        if !self.rules.exclude.contains(&runtime) {
+            self.rules.exclude.push(runtime);
+        }
+        self.rules_source = RulesSource::Cli;
+        Ok(())
+    }
+}
+
+fn pattern(rule: &str) -> MethodPattern {
+    MethodPattern::parse(rule).expect("constructed rule is well-formed")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,7 +327,10 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let lines = lex(text)?;
         if lines.is_empty() {
-            return Ok(Config::default());
+            return Ok(Config {
+                rules_source: RulesSource::Config,
+                ..Config::default()
+            });
         }
         if lines[0].indent != 0 {
             return Err(err(lines[0].number, "top-level keys must not be indented"));
@@ -318,6 +414,7 @@ impl Config {
         }
         config.rules = RuleSet::parse(&refs(&annotations), &refs(&include), &refs(&exclude))
             .map_err(|e| err(0, e.to_string()))?;
+        config.rules_source = RulesSource::Config;
         Ok(config)
     }
 }
@@ -362,7 +459,65 @@ vmp:
     fn defaults_and_empty_rules() {
         let config = Config::parse("version: 1\nvmp:\n  rules:\n    include:\n").unwrap();
         assert!(config.rules.include.is_empty());
-        assert_eq!(Config::parse("").unwrap(), Config::default());
+        assert_eq!(config.rules_source, RulesSource::Config);
+        // An explicitly supplied (even empty) config file is a
+        // config source, not the manifest-derived default.
+        assert_eq!(Config::parse("").unwrap().rules_source, RulesSource::Config);
+        assert_eq!(Config::default().rules_source, RulesSource::Default);
+    }
+
+    #[test]
+    fn default_rules_cover_application_package() {
+        let mut config = Config::default();
+        config.apply_default_rules("com.example.app");
+        assert_eq!(config.rules_source, RulesSource::Default);
+        assert_eq!(config.rules.include.len(), 1);
+        assert_eq!(config.rules.include[0].class_pattern, "com.example.app.*");
+        assert_eq!(config.rules.exclude.len(), 1);
+        assert_eq!(config.rules.exclude[0].class_pattern, "com.shield.rt.*");
+        assert!(config.rules.include[0].matches("com.example.app.ui.Main", "onCreate", "()", "V"));
+        assert!(config.rules.exclude[0].matches("com.shield.rt.VmpRuntime", "exec", "()", "V"));
+
+        // A parsed config file is never rewritten by defaults.
+        let mut parsed = Config::parse("vmp:\n  rules:\n    include:\n      - a.B#c\n").unwrap();
+        parsed.apply_default_rules("com.example.app");
+        assert_eq!(parsed.rules.include[0].class_pattern, "a.B");
+        assert_eq!(parsed.rules_source, RulesSource::Config);
+    }
+
+    #[test]
+    fn cli_overrides_win_over_config() {
+        let mut config = Config::parse(SAMPLE).unwrap();
+        config
+            .apply_cli_overrides(Some("fast"), &["com.example.security.*#*".to_string()], &[])
+            .unwrap();
+        assert_eq!(config.rules_source, RulesSource::Cli);
+        assert_eq!(config.rules.include.len(), 1);
+        assert_eq!(
+            config.rules.include[0].class_pattern,
+            "com.example.security.*"
+        );
+        // Untouched exclude keeps the config value and gains the
+        // runtime package exclusion.
+        assert_eq!(config.rules.exclude.len(), 2);
+        assert_eq!(config.rules.exclude[1].class_pattern, "com.shield.rt.*");
+
+        // Exclude-only override on the default config.
+        let mut config = Config::default();
+        config.apply_default_rules("com.example.app");
+        config
+            .apply_cli_overrides(None, &[], &["com.example.app.Hot#*".to_string()])
+            .unwrap();
+        assert_eq!(config.rules_source, RulesSource::Cli);
+        assert_eq!(config.rules.include[0].class_pattern, "com.example.app.*");
+        assert_eq!(config.rules.exclude.len(), 2);
+
+        assert!(config
+            .apply_cli_overrides(Some("hardened"), &[], &[])
+            .is_err());
+        assert!(config
+            .apply_cli_overrides(None, &["#bad".to_string()], &[])
+            .is_err());
     }
 
     #[test]

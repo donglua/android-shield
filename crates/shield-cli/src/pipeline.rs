@@ -112,6 +112,13 @@ pub struct ProtectReport {
     pub payload_injected: bool,
     /// Leaf certificate SHA-256 of the signing identity.
     pub signer_certificate_sha256: String,
+    /// Where the effective VMP rules came from:
+    /// `default` | `config` | `cli`.
+    pub rules_source: String,
+    /// Effective include rules, rendered `class#method(params)`.
+    pub include_rules: Vec<String>,
+    /// Effective exclude rules, rendered `class#method(params)`.
+    pub exclude_rules: Vec<String>,
     /// Non-fatal observations (missing runtime pieces, ELF audit
     /// findings on pre-existing libraries, ...).
     pub warnings: Vec<String>,
@@ -317,9 +324,8 @@ fn splitmix(state: &mut u64) -> u64 {
 /// generic runtime library (see `docs/architecture.md` §3.2).
 /// Hardened mode replaces it with a per-package key.
 pub(crate) const FAST_MODE_ROOT_KEY: [u8; 32] = [
-    0xe4, 0xbe, 0x6a, 0x80, 0xe8, 0x32, 0x97, 0xbd, 0xaf, 0x37, 0x6e, 0x49, 0xae, 0xa4, 0x2e,
-    0x9e, 0x6a, 0x77, 0xc9, 0x09, 0x08, 0xda, 0x1e, 0x88, 0xa3, 0x19, 0x19, 0x0f, 0xfb, 0x8e,
-    0xba, 0x7b,
+    0xe4, 0xbe, 0x6a, 0x80, 0xe8, 0x32, 0x97, 0xbd, 0xaf, 0x37, 0x6e, 0x49, 0xae, 0xa4, 0x2e, 0x9e,
+    0x6a, 0x77, 0xc9, 0x09, 0x08, 0xda, 0x1e, 0x88, 0xa3, 0x19, 0x19, 0x0f, 0xfb, 0x8e, 0xba, 0x7b,
 ];
 
 /// Payload session key: SHA-256(root_key || container_salt). The
@@ -354,8 +360,21 @@ pub fn protect(
             .first()
             .map(|cert| to_hex(&sha256(cert)))
             .unwrap_or_default(),
+        rules_source: config.rules_source.as_str().to_string(),
+        include_rules: config.rules.include.iter().map(render_rule).collect(),
+        exclude_rules: config.rules.exclude.iter().map(render_rule).collect(),
         warnings: Vec::new(),
     };
+    if config.vmp_enabled
+        && config.rules_source == crate::config::RulesSource::Default
+        && config.rules.include.is_empty()
+    {
+        report.warnings.push(
+            "no --config supplied and the manifest package could not be read; \
+             no methods selected"
+                .to_string(),
+        );
+    }
 
     // Pass 1+2 per DEX: select, check eligibility, lower.
     let dex_names = workspace.dex_entry_names();
@@ -665,6 +684,16 @@ fn json_escape(value: &str) -> String {
     out
 }
 
+/// Render one rule pattern as `class#method(params)`.
+fn render_rule(rule: &shield_dex::rules::MethodPattern) -> String {
+    format!(
+        "{}#{}{}",
+        rule.class_pattern,
+        rule.method_pattern,
+        rule.params.as_deref().unwrap_or("(*)")
+    )
+}
+
 /// Render `report.json` for a protect run.
 pub fn report_json(report: &ProtectReport) -> String {
     let mut out = String::from("{\n  \"protected\": [");
@@ -699,7 +728,20 @@ pub fn report_json(report: &ProtectReport) -> String {
     }
     out.push_str("\n  ],\n");
     out.push_str(&format!(
-        "  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"warnings\": [{}]\n}}\n",
+        "  \"rules_source\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"warnings\": [{}]\n}}\n",
+        json_escape(&report.rules_source),
+        report
+            .include_rules
+            .iter()
+            .map(|rule| format!("\"{}\"", json_escape(rule)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        report
+            .exclude_rules
+            .iter()
+            .map(|rule| format!("\"{}\"", json_escape(rule)))
+            .collect::<Vec<_>>()
+            .join(", "),
         report.payload_injected,
         report
             .bridge_dex_entry
@@ -1168,6 +1210,29 @@ mod tests {
         // Same seed, same input: byte-identical output.
         let (signed_again, _) = protect(&fixture_apk(), &options).unwrap();
         assert_eq!(signed, signed_again);
+    }
+
+    #[test]
+    fn protect_with_default_rules_from_package() {
+        // No config file: rules derive from the manifest package
+        // (fixture classes live in com.example).
+        let mut config = Config::default();
+        config.apply_default_rules("com.example");
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: Vec::new(),
+            seed: Some(42),
+        };
+        let (_signed, report) = protect(&fixture_apk(), &options).unwrap();
+        assert_eq!(report.protected.len(), 2);
+        assert_eq!(report.rules_source, "default");
+        assert_eq!(report.include_rules, vec!["com.example.*#*(*)"]);
+        assert_eq!(report.exclude_rules, vec!["com.shield.rt.*#*(*)"]);
+        assert!(report_json(&report).contains("\"rules_source\": \"default\""));
     }
 
     #[test]

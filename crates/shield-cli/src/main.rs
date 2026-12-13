@@ -14,9 +14,11 @@ mod pipeline;
 use std::collections::HashMap;
 use std::process::ExitCode;
 
+use shield_apk::axml::manifest_package_name;
 use shield_apk::keystore::{
     load_jks, load_pem_with_password, load_pkcs12, PasswordSource, SigningKey,
 };
+use shield_apk::ApkWorkspace;
 use shield_dex::rules::R8Mapping;
 
 use config::Config;
@@ -32,8 +34,13 @@ Commands:
 
 protect options:
   --input <apk>            Input APK (required)
-  --output <apk>           Output APK (required)
-  --config <yaml>          shield-config.yaml (default: no rules)
+  --output <apk>           Output APK (default: <input>-protected.apk
+                           next to the input)
+  --config <yaml>          shield-config.yaml (optional; without it,
+                           rules default to the manifest package)
+  --include <glob>         Include rule, repeatable (overrides config)
+  --exclude <glob>         Exclude rule, repeatable (overrides config)
+  --mode <mode>            Protection mode (overrides config)
   --r8-mapping <txt>       R8 mapping.txt for original-name rule matching
   --keystore <path>        JKS or PKCS#12 keystore (detected by content)
   --ks-pass <source>       Keystore password: env:VAR | file:PATH | pass:VALUE
@@ -43,8 +50,8 @@ protect options:
   --key <pem>              PEM private key (with --cert)
   --bridge-dex <path>      Precompiled vmp-bridge.dex to append
   --native-lib-dir <dir>   Directory with <abi>/libshield.so prebuilts
-  --mapping-out <txt>      Write vmp-mapping.txt
-  --report <json>          Write report.json
+  --mapping-out <txt>      vmp-mapping.txt path (default: next to output)
+  --report <json>          report.json path (default: next to output)
 
 inspect options:
   --input <apk>            Input APK (required)
@@ -87,7 +94,7 @@ fn run(args: &[String]) -> Result<String, String> {
             let bytes = read_file(input)?;
             verify(
                 &bytes,
-                options.get("expect-cert-sha256").map(String::as_str),
+                opt(&options, "expect-cert-sha256"),
                 options.contains_key("strict-16kb"),
             )
             .map_err(|e| e.to_string())
@@ -98,10 +105,22 @@ fn run(args: &[String]) -> Result<String, String> {
     }
 }
 
+/// Parsed options; repeatable options (`--include`, `--exclude`)
+/// keep every occurrence in order.
+type Options = HashMap<String, Vec<String>>;
+
+/// First value of an option, for non-repeatable options.
+fn opt<'a>(options: &'a Options, name: &str) -> Option<&'a str> {
+    options
+        .get(name)
+        .and_then(|values| values.first())
+        .map(String::as_str)
+}
+
 /// Parse `--name value` and boolean `--flag` options.
-fn parse_options(args: &[String]) -> Result<HashMap<String, String>, String> {
+fn parse_options(args: &[String]) -> Result<Options, String> {
     const BOOLEAN: &[&str] = &["strict-16kb"];
-    let mut options = HashMap::new();
+    let mut options: Options = HashMap::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -109,7 +128,10 @@ fn parse_options(args: &[String]) -> Result<HashMap<String, String>, String> {
             return Err(format!("unexpected argument {arg:?}\n\n{USAGE}"));
         };
         if BOOLEAN.contains(&name) {
-            options.insert(name.to_string(), "true".to_string());
+            options
+                .entry(name.to_string())
+                .or_default()
+                .push("true".to_string());
             i += 1;
         } else {
             let value = args
@@ -118,18 +140,18 @@ fn parse_options(args: &[String]) -> Result<HashMap<String, String>, String> {
             if value.starts_with("--") {
                 return Err(format!("--{name} requires a value"));
             }
-            options.insert(name.to_string(), value.clone());
+            options
+                .entry(name.to_string())
+                .or_default()
+                .push(value.clone());
             i += 2;
         }
     }
     Ok(options)
 }
 
-fn required<'a>(options: &'a HashMap<String, String>, name: &str) -> Result<&'a str, String> {
-    options
-        .get(name)
-        .map(String::as_str)
-        .ok_or_else(|| format!("--{name} is required"))
+fn required<'a>(options: &'a Options, name: &str) -> Result<&'a str, String> {
+    opt(options, name).ok_or_else(|| format!("--{name} is required"))
 }
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
@@ -155,17 +177,17 @@ fn resolve_password(spec: &str, what: &str) -> Result<Vec<u8>, String> {
     source.resolve().map_err(|e| e.to_string())
 }
 
-fn load_signing_key(options: &HashMap<String, String>) -> Result<SigningKey, String> {
-    if let Some(keystore_path) = options.get("keystore") {
+fn load_signing_key(options: &Options) -> Result<SigningKey, String> {
+    if let Some(keystore_path) = opt(options, "keystore") {
         let bytes = read_file(keystore_path)?;
         let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
         let ks_pass_spec = required(options, "ks-pass")?;
         let mut store_password = resolve_password(ks_pass_spec, "keystore password")?;
-        let mut key_password = match options.get("key-pass") {
+        let mut key_password = match opt(options, "key-pass") {
             Some(spec) => Some(resolve_password(spec, "key password")?),
             None => None,
         };
-        let alias = options.get("ks-key-alias").map(String::as_str);
+        let alias = opt(options, "ks-key-alias");
         let result = if is_jks {
             load_jks(&bytes, &store_password, key_password.as_deref(), alias)
         } else {
@@ -177,10 +199,10 @@ fn load_signing_key(options: &HashMap<String, String>) -> Result<SigningKey, Str
         }
         return result.map_err(|e| e.to_string());
     }
-    if let (Some(cert), Some(key)) = (options.get("cert"), options.get("key")) {
+    if let (Some(cert), Some(key)) = (opt(options, "cert"), opt(options, "key")) {
         let cert_pem = read_text(cert)?;
         let key_pem = read_text(key)?;
-        let mut key_password = match options.get("key-pass") {
+        let mut key_password = match opt(options, "key-pass") {
             Some(spec) => Some(resolve_password(spec, "key password")?),
             None => None,
         };
@@ -210,25 +232,46 @@ fn load_native_libraries(dir: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(libraries)
 }
 
-fn cmd_protect(options: &HashMap<String, String>) -> Result<String, String> {
+fn cmd_protect(options: &Options) -> Result<String, String> {
     let input_path = required(options, "input")?;
-    let output_path = required(options, "output")?;
+    let output_path = opt(options, "output")
+        .map(str::to_string)
+        .unwrap_or_else(|| default_output_path(input_path));
     let input = read_file(input_path)?;
 
-    let config = match options.get("config") {
+    let mut config = match opt(options, "config") {
         Some(path) => Config::parse(&read_text(path)?).map_err(|e| e.to_string())?,
         None => Config::default(),
     };
-    let r8_mapping = match options.get("r8-mapping") {
+    let cli_include = options.get("include").cloned().unwrap_or_default();
+    let cli_exclude = options.get("exclude").cloned().unwrap_or_default();
+    // No config file and no CLI include rules: default to the
+    // application package from the binary manifest. A manifest that
+    // cannot be parsed leaves the rule set empty; the pipeline
+    // records that as a report warning.
+    if opt(options, "config").is_none() && cli_include.is_empty() {
+        if let Ok(workspace) = ApkWorkspace::load(&input) {
+            if let Some(package) = workspace
+                .entry("AndroidManifest.xml")
+                .and_then(|entry| manifest_package_name(&entry.data))
+            {
+                config.apply_default_rules(&package);
+            }
+        }
+    }
+    config
+        .apply_cli_overrides(opt(options, "mode"), &cli_include, &cli_exclude)
+        .map_err(|e| e.to_string())?;
+    let r8_mapping = match opt(options, "r8-mapping") {
         Some(path) => Some(R8Mapping::parse(&read_text(path)?).map_err(|e| e.to_string())?),
         None => None,
     };
     let signing_key = load_signing_key(options)?;
-    let bridge_dex = match options.get("bridge-dex") {
+    let bridge_dex = match opt(options, "bridge-dex") {
         Some(path) => Some(read_file(path)?),
         None => None,
     };
-    let native_libraries = match options.get("native-lib-dir") {
+    let native_libraries = match opt(options, "native-lib-dir") {
         Some(dir) => load_native_libraries(dir)?,
         None => Vec::new(),
     };
@@ -246,13 +289,15 @@ fn cmd_protect(options: &HashMap<String, String>) -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
 
-    write_file(output_path, &signed)?;
-    if let Some(path) = options.get("report") {
-        write_file(path, report_json(&report).as_bytes())?;
-    }
-    if let Some(path) = options.get("mapping-out") {
-        write_file(path, mapping_text(&report).as_bytes())?;
-    }
+    write_file(&output_path, &signed)?;
+    let report_path = opt(options, "report")
+        .map(str::to_string)
+        .unwrap_or_else(|| sibling_path(&output_path, "report.json"));
+    write_file(&report_path, report_json(&report).as_bytes())?;
+    let mapping_path = opt(options, "mapping-out")
+        .map(str::to_string)
+        .unwrap_or_else(|| sibling_path(&output_path, "vmp-mapping.txt"));
+    write_file(&mapping_path, mapping_text(&report).as_bytes())?;
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -274,4 +319,70 @@ fn cmd_protect(options: &HashMap<String, String>) -> Result<String, String> {
     }
     out.push_str(&format!("wrote {output_path} ({} bytes)\n", signed.len()));
     Ok(out)
+}
+
+/// Default output path: input path with `-protected` inserted
+/// before the extension (`app.apk` -> `app-protected.apk`).
+fn default_output_path(input: &str) -> String {
+    let path = std::path::Path::new(input);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "app".to_string());
+    let file_name = match path.extension() {
+        Some(extension) => format!("{stem}-protected.{}", extension.to_string_lossy()),
+        None => format!("{stem}-protected"),
+    };
+    sibling_path(input, &file_name)
+}
+
+/// `name` placed in the same directory as `path`.
+fn sibling_path(path: &str, name: &str) -> String {
+    match std::path::Path::new(path).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().into_owned()
+        }
+        _ => name.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_output_and_sibling_paths() {
+        assert_eq!(default_output_path("app.apk"), "app-protected.apk");
+        assert_eq!(
+            default_output_path("/tmp/build/app.apk"),
+            "/tmp/build/app-protected.apk"
+        );
+        assert_eq!(default_output_path("app"), "app-protected");
+        assert_eq!(
+            sibling_path("/tmp/build/app-protected.apk", "report.json"),
+            "/tmp/build/report.json"
+        );
+        assert_eq!(
+            sibling_path("app-protected.apk", "vmp-mapping.txt"),
+            "vmp-mapping.txt"
+        );
+    }
+
+    #[test]
+    fn repeatable_options_keep_every_value() {
+        let args: Vec<String> = [
+            "--include",
+            "a.B#*",
+            "--exclude",
+            "a.C#*",
+            "--include",
+            "a.D#*",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let options = parse_options(&args).unwrap();
+        assert_eq!(options["include"], vec!["a.B#*", "a.D#*"]);
+        assert_eq!(options["exclude"], vec!["a.C#*"]);
+    }
 }
