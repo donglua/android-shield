@@ -24,7 +24,10 @@ use shield_apk::ApkWorkspace;
 use shield_dex::rules::R8Mapping;
 
 use config::Config;
-use pipeline::{inspect, mapping_text, protect, report_json, size_summary, verify, ProtectOptions};
+use pipeline::{
+    coverage_summary, inspect, mapping_text, protect, report_json, size_summary, verify,
+    ProtectOptions,
+};
 
 const USAGE: &str = "\
 shield-cli <command> [options]
@@ -519,20 +522,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     write_file(&mapping_path, mapping_text(&report).as_bytes())?;
 
     let mut out = String::new();
-    out.push_str(&format!(
-        "protected {} method(s), skipped {}\n",
-        report.protected.len(),
-        report.skipped.len()
-    ));
-    for skipped in &report.skipped {
-        out.push_str(&format!(
-            "skipped {}.{}{}: {}\n",
-            skipped.class_name,
-            skipped.method_name,
-            skipped.params,
-            skipped.reason.as_str()
-        ));
-    }
+    out.push_str(&coverage_summary(&report));
     for warning in &report.warnings {
         out.push_str(&format!("warning: {warning}\n"));
     }

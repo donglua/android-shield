@@ -108,6 +108,65 @@ pub struct SkippedMethod {
     pub reason: SkipReason,
 }
 
+/// Virtualization coverage for one DEX entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DexCoverage {
+    pub dex_entry: String,
+    /// Defined methods (direct + virtual) in this DEX.
+    pub total_methods: usize,
+    /// Methods matched by the effective rules.
+    pub selected_methods: usize,
+    pub protected_methods: usize,
+    pub skipped_methods: usize,
+    /// Defined methods no rule selected (rule-excluded or
+    /// outside the include scope); they stay plain DEX.
+    pub not_selected_methods: usize,
+}
+
+/// Skip-reason tally with locating examples (signatures stay in
+/// `report.json`; the console prints counts only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkipReasonCount {
+    pub reason: String,
+    pub count: usize,
+    /// Up to five `class#method(params)return` examples.
+    pub examples: Vec<String>,
+}
+
+/// Virtualization coverage for a `protect` run: how much of the
+/// defined code actually moved into the payload, and why the
+/// rest did not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoverageReport {
+    pub total_methods: usize,
+    pub selected_methods: usize,
+    pub protected_methods: usize,
+    pub skipped_methods: usize,
+    pub not_selected_methods: usize,
+    /// Skip reasons sorted by count descending, then name.
+    pub skip_reasons: Vec<SkipReasonCount>,
+    pub per_dex: Vec<DexCoverage>,
+}
+
+impl CoverageReport {
+    /// Protected share of all defined methods, in percent.
+    pub fn protected_percent_of_total(&self) -> f64 {
+        percent(self.protected_methods, self.total_methods)
+    }
+    /// Protected share of rule-selected methods, in percent.
+    pub fn protected_percent_of_selected(&self) -> f64 {
+        percent(self.protected_methods, self.selected_methods)
+    }
+}
+
+fn percent(part: usize, whole: usize) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
+}
+
 /// APK size accounting for a `protect` run, in compressed (as
 /// stored in the archive) bytes per category. `overhead` is
 /// everything that is not entry payload: local/central headers,
@@ -172,6 +231,8 @@ pub struct ProtectReport {
     /// Size accounting: input/output totals and per-category
     /// compressed bytes (see [`SizeBreakdown`]).
     pub sizes: SizeBreakdown,
+    /// Virtualization coverage accounting (see [`CoverageReport`]).
+    pub coverage: CoverageReport,
 }
 
 /// Inputs to [`protect`].
@@ -517,6 +578,7 @@ pub fn protect(
             shield_16kb_ok: true,
             ..SizeBreakdown::default()
         },
+        coverage: CoverageReport::default(),
     };
     if config.vmp_enabled
         && config.rules_source == crate::config::RulesSource::Default
@@ -541,12 +603,28 @@ pub fn protect(
         dex_files.push(dex);
     }
 
+    // Coverage accounting inputs: defined/selected counts per DEX.
+    // Protected/skipped are tallied at the end from the final
+    // report lists, so wholesale DEX skips are included.
+    let dex_totals: Vec<usize> = dex_files
+        .iter()
+        .map(|dex| {
+            dex.class_data
+                .iter()
+                .flatten()
+                .map(|data| data.direct_methods.len() + data.virtual_methods.len())
+                .sum()
+        })
+        .collect();
+    let mut dex_selected: Vec<usize> = vec![0; dex_files.len()];
+
     let mut pending: Vec<Vec<PendingMethod>> = Vec::new();
     let mut next_method_id: u32 = 0;
     if config.vmp_enabled {
         for (dex_index, dex) in dex_files.iter().enumerate() {
             let dex_entry = &dex_names[dex_index];
             let selected = select_methods(dex, &config.rules, options.r8_mapping);
+            dex_selected[dex_index] = selected.len();
             let mut dex_pending = Vec::new();
             // Whole-DEX gates: unsupported features and 64K capacity
             // skip every selected method in this DEX (§4.3).
@@ -988,7 +1066,99 @@ pub fn protect(
         std::mem::take(&mut report.sizes.preexisting_non_16kb_libraries),
         report.sizes.shield_16kb_ok,
     )?;
+    report.coverage = build_coverage(&dex_names, &dex_totals, &dex_selected, &report);
     Ok((signed, report))
+}
+
+/// Tally final protected/skipped lists into coverage accounting.
+fn build_coverage(
+    dex_names: &[String],
+    dex_totals: &[usize],
+    dex_selected: &[usize],
+    report: &ProtectReport,
+) -> CoverageReport {
+    let mut per_dex: Vec<DexCoverage> = dex_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| DexCoverage {
+            dex_entry: name.clone(),
+            total_methods: dex_totals.get(i).copied().unwrap_or(0),
+            selected_methods: dex_selected.get(i).copied().unwrap_or(0),
+            protected_methods: report
+                .protected
+                .iter()
+                .filter(|m| &m.dex_entry == name)
+                .count(),
+            skipped_methods: report
+                .skipped
+                .iter()
+                .filter(|m| &m.dex_entry == name)
+                .count(),
+            not_selected_methods: 0,
+        })
+        .collect();
+    for dex in &mut per_dex {
+        dex.not_selected_methods = dex.total_methods.saturating_sub(dex.selected_methods);
+    }
+    let mut reasons: Vec<SkipReasonCount> = Vec::new();
+    for method in &report.skipped {
+        let reason = method.reason.as_str();
+        let entry = match reasons.iter_mut().find(|r| r.reason == reason) {
+            Some(entry) => entry,
+            None => {
+                reasons.push(SkipReasonCount {
+                    reason: reason.to_string(),
+                    count: 0,
+                    examples: Vec::new(),
+                });
+                reasons.last_mut().expect("just pushed")
+            }
+        };
+        entry.count += 1;
+        if entry.examples.len() < 5 {
+            entry.examples.push(format!(
+                "{}#{}{}{}",
+                method.class_name, method.method_name, method.params, method.return_type
+            ));
+        }
+    }
+    reasons.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.reason.cmp(&b.reason)));
+    CoverageReport {
+        total_methods: per_dex.iter().map(|d| d.total_methods).sum(),
+        selected_methods: per_dex.iter().map(|d| d.selected_methods).sum(),
+        protected_methods: report.protected.len(),
+        skipped_methods: report.skipped.len(),
+        not_selected_methods: per_dex.iter().map(|d| d.not_selected_methods).sum(),
+        skip_reasons: reasons,
+        per_dex,
+    }
+}
+
+/// One-line coverage summary for the protect console output.
+/// Counts only; skipped signatures live in `report.json`.
+pub fn coverage_summary(report: &ProtectReport) -> String {
+    let cov = &report.coverage;
+    let top: Vec<String> = cov
+        .skip_reasons
+        .iter()
+        .take(3)
+        .map(|r| format!("{} {}", r.reason, r.count))
+        .collect();
+    format!(
+        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), skipped {}, not selected {}{}\n",
+        cov.protected_methods,
+        cov.total_methods,
+        cov.protected_percent_of_total(),
+        cov.protected_percent_of_selected(),
+        cov.selected_methods,
+        cov.skipped_methods,
+        cov.not_selected_methods,
+        if top.is_empty() {
+            String::new()
+        } else {
+            format!("; top skip reasons: {}", top.join(", "))
+        },
+    )
 }
 
 /// Attribute archive bytes to categories by compressed entry size.
@@ -1135,6 +1305,54 @@ fn render_rule(rule: &shield_dex::rules::MethodPattern) -> String {
     )
 }
 
+/// Render the `coverage` object of `report.json`.
+fn coverage_json(cov: &CoverageReport) -> String {
+    let reasons: Vec<String> = cov
+        .skip_reasons
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"reason\": \"{}\", \"count\": {}, \"examples\": [{}]}}",
+                json_escape(&r.reason),
+                r.count,
+                r.examples
+                    .iter()
+                    .map(|e| format!("\"{}\"", json_escape(e)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        })
+        .collect();
+    let per_dex: Vec<String> = cov
+        .per_dex
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"protected_percent_of_total\": {:.2}}}",
+                json_escape(&d.dex_entry),
+                d.total_methods,
+                d.selected_methods,
+                d.protected_methods,
+                d.skipped_methods,
+                d.not_selected_methods,
+                percent(d.protected_methods, d.total_methods),
+            )
+        })
+        .collect();
+    format!(
+        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
+        cov.total_methods,
+        cov.selected_methods,
+        cov.protected_methods,
+        cov.skipped_methods,
+        cov.not_selected_methods,
+        cov.protected_percent_of_total(),
+        cov.protected_percent_of_selected(),
+        reasons.join(", "),
+        per_dex.join(", "),
+    )
+}
+
 /// Render `report.json` for a protect run.
 pub fn report_json(report: &ProtectReport) -> String {
     let mut out = String::from("{\n  \"protected\": [");
@@ -1168,6 +1386,7 @@ pub fn report_json(report: &ProtectReport) -> String {
         ));
     }
     out.push_str("\n  ],\n");
+    out.push_str(&coverage_json(&report.coverage));
     out.push_str(&format!(
         "  \"rules_source\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
         json_escape(&report.rules_source),
@@ -1678,6 +1897,22 @@ mod tests {
         assert!(size_summary(&report).contains("size:"));
         assert!(report_json(&report).contains("\"sizes\""));
 
+        // Coverage accounting: both defined methods selected and
+        // virtualized, nothing skipped or left unselected.
+        let cov = &report.coverage;
+        assert_eq!(cov.total_methods, 2);
+        assert_eq!(cov.selected_methods, 2);
+        assert_eq!(cov.protected_methods, 2);
+        assert_eq!(cov.skipped_methods, 0);
+        assert_eq!(cov.not_selected_methods, 0);
+        assert_eq!(cov.protected_percent_of_total(), 100.0);
+        assert_eq!(cov.per_dex.len(), 1);
+        assert_eq!(cov.per_dex[0].dex_entry, "classes.dex");
+        assert!(coverage_summary(&report).contains("virtualized 2/2"));
+        let json = report_json(&report);
+        assert!(json.contains("\"coverage\""));
+        assert!(json.contains("\"per_dex\""));
+
         // Report and mapping render the protected methods.
         assert!(report_json(&report).contains("\"method_id\": 0"));
         assert!(mapping_text(&report).contains("com.example.Calc#add(II)I"));
@@ -1907,6 +2142,22 @@ mod tests {
             report.warnings
         );
         assert!(report_json(&report).contains("DEX_INDEX_OVERFLOW"));
+        // Coverage: 4 defined, 4 selected, 2 virtualized, 2
+        // skipped for index overflow in classes2.dex only.
+        let cov = &report.coverage;
+        assert_eq!(cov.total_methods, 4);
+        assert_eq!(cov.selected_methods, 4);
+        assert_eq!(cov.protected_methods, 2);
+        assert_eq!(cov.skipped_methods, 2);
+        assert_eq!(cov.protected_percent_of_total(), 50.0);
+        assert_eq!(cov.skip_reasons.len(), 1);
+        assert_eq!(cov.skip_reasons[0].reason, "DEX_INDEX_OVERFLOW");
+        assert_eq!(cov.skip_reasons[0].count, 2);
+        assert_eq!(cov.skip_reasons[0].examples.len(), 2);
+        assert_eq!(cov.per_dex.len(), 2);
+        assert_eq!(cov.per_dex[1].dex_entry, "classes2.dex");
+        assert_eq!(cov.per_dex[1].skipped_methods, 2);
+        assert!(coverage_summary(&report).contains("DEX_INDEX_OVERFLOW 2"));
         assert!(verify(&signed, None, false).unwrap().contains("verify: ok"));
     }
 
