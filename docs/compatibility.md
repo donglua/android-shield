@@ -64,10 +64,10 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 - **JNI LocalRef 上限**：低版本 Android 7 对单线程局部引用表容量较为敏感。运行时通过 `VReg` 别名引用计数与确定性 `DeleteLocalRef` 回收机制，保证高频循环与深层调用不触发 LocalRef 表溢出。
 - **包体积增量**：增量由四部分构成，`protect` 控制台与 `report.json` 的 `sizes` 字段逐项给出（原包/产物/各部分增量）：
   - **未改动条目零增量**：原 APK 的原生库、资源、assets 等未改动 `DEFLATED` 条目原样复制其压缩流，不重新压缩；被改写的 DEX 使用动态 Huffman DEFLATE 重压，与原工具链压缩率同级。此前全量重压（固定 Huffman）会让压缩条目整体膨胀约一到两成，是大包增量的主要来源，已消除。
-  - **VMP 载荷 `assets/shield.dat`**：与被虚拟化方法总量成正比，AEAD 密文不可压缩、强制 `STORED`；规则覆盖面越大增量越大。只保护低频高价值逻辑时通常为 KB 到低 MB 量级；默认规则覆盖整个应用包时可达数 MB 至十余 MB。载荷明文先压缩再加密列为后续优化（需运行时增加 inflate）。
+  - **VMP 载荷 `assets/shield.dat`**：与被虚拟化方法总量成正比，AEAD 密文不可压缩、强制 `STORED`；规则覆盖面越大增量越大。只保护低频高价值逻辑时通常为 KB 到低 MB 量级；默认规则收窄到核心业务包（排除 UI 层与生成代码），显式 `--include` 扩到全包时可达数 MB 至十余 MB。载荷明文先压缩再加密列为后续优化（需运行时增加 inflate）。
   - **运行时注入**：`libshield.so` 按原 APK 已有 ABI 注入（不新增 ABI、不重复打包），构建脚本 strip 后单 ABI 约百 KB 量级；`vmp-bridge.dex` 约 2 KB。
   - **容器开销**：ZIP 头、对齐填充与 v2/v3 签名块，KB 量级。
-  - 合理预期：窄规则（核心方法）增量在 1 MB 以内；全包默认规则增量主要由载荷决定，以 `sizes.payload_bytes` 为准评估是否收窄规则。
+  - 合理预期：窄规则（核心方法）增量在 1 MB 以内；默认核心包规则增量主要由载荷决定，以 `sizes.payload_bytes` 与 coverage 为准评估是否进一步收窄或扩大。
 
 ## 6. 应用商店合规与第三方集成
 

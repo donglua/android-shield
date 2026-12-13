@@ -125,9 +125,18 @@ Nonce 与密钥派生约定：
 
 ## 5. CLI 接口与配置约定
 
-配置文件可选。无 `--config` 时规则默认取 APK manifest 的应用包名
-（include `<包名>.*`，exclude 运行时包 `com.shield.rt.*`，mode `fast`，
-VMP 启用）；`--output` 默认同目录 `<输入>-protected.apk`，
+配置文件可选。无 `--config` 时规则默认取 APK manifest 的应用包名，
+收窄到核心业务包：include `<包名>.*`（三方库在自有包名下，天然不入选；
+被 shade/relocate 进应用包的库与业务代码不可区分，需显式 `--exclude`），
+exclude 运行时包 `com.shield.rt.*`、Jetpack Compose `androidx.compose.*`、
+UI 层（包名段 `ui`/`compose`/`activity`/`activities`/`fragment`/`fragments`/
+`view`/`views`/`widget`/`widgets`/`screen`/`screens`，及包内任意位置的
+`*Activity` / `*Fragment` 类名）与生成代码（`databinding` 包、`R`、`BR`、
+`BuildConfig`），mode `fast`，VMP 启用。protect 控制台打印生效的
+include/exclude 清单与 coverage，`report.json` 同步记录。扩大覆盖用显式
+`--include <glob>`（以用户为准，默认 exclude 不再叠加，仅运行时包与
+Compose 强制排除保留）；`--exclude` 单独使用时在默认清单上继续收窄。
+`--output` 默认同目录 `<输入>-protected.apk`，
 `report.json` 与 `vmp-mapping.txt` 默认落在 output 同目录。
 `--include <glob>` / `--exclude <glob>`（可重复）与 `--mode` 覆盖
 配置文件对应字段，CLI 优先；`report.json` 的 `rules_source` 记录

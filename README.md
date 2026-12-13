@@ -65,8 +65,9 @@ android-shield/
 
 ## 最简加固命令
 
-配置文件可选。无 `--config` 时规则默认取 APK manifest 的应用包名
-（include `<包名>.*`，exclude 运行时包 `com.shield.rt.*`），`--output`
+配置文件可选。无 `--config` 时规则默认取 APK manifest 的应用包名，
+收窄到核心业务包（include `<包名>.*`，exclude 运行时包、Jetpack
+Compose、UI 层与生成代码；三方库在自有包名下天然不入选），`--output`
 默认同目录 `<输入>-protected.apk`，`report.json` 与 `vmp-mapping.txt`
 默认落在 output 同目录：
 
