@@ -63,6 +63,77 @@ struct VmpPoolsHeader {
     std::uint32_t str_blob_len = 0;
 };
 
+struct PoolStringEntry {
+    std::uint32_t blob_off = 0;
+    std::uint32_t byte_len = 0;
+};
+
+struct PoolTypeEntry {
+    std::uint32_t desc_str_idx = 0;
+    std::uint32_t findclass_str_idx = 0;
+};
+
+struct PoolFieldEntry {
+    std::uint32_t owner_type_idx = 0;
+    std::uint32_t name_str_idx = 0;
+    std::uint32_t desc_str_idx = 0;
+    std::uint16_t flags = 0;
+    std::uint8_t value_kind = 0;
+
+    bool is_static() const noexcept { return (flags & 0x0001u) != 0; }
+};
+
+struct PoolMethodEntry {
+    std::uint32_t owner_type_idx = 0;
+    std::uint32_t name_str_idx = 0;
+    std::uint32_t desc_str_idx = 0;
+    std::uint32_t param_kinds_rel_off = 0;
+    std::uint16_t flags = 0;
+    std::uint8_t ret_kind = 0;
+    std::uint8_t param_count = 0;
+
+    bool is_static() const noexcept { return (flags & 0x0001u) != 0; }
+    bool is_ctor() const noexcept { return (flags & 0x0002u) != 0; }
+    bool is_interface() const noexcept { return (flags & 0x0004u) != 0; }
+};
+
+// Parsed SEC_VMP_POOLS (§7.2). The plaintext is retained so pool
+// strings stay NUL-terminated MUTF-8 usable directly as JNI
+// `const char*` arguments.
+struct VmpPools {
+    VmpPoolsHeader header;
+    std::vector<std::uint8_t> plaintext;
+    std::vector<PoolStringEntry> strings;
+    std::vector<PoolTypeEntry> types;
+    std::vector<PoolFieldEntry> fields;
+    std::vector<PoolMethodEntry> methods;
+
+    // MUTF-8 string bytes, NUL-terminated in the retained plaintext.
+    const char* string_at(std::uint32_t idx) const noexcept {
+        if (idx >= strings.size()) return nullptr;
+        const std::size_t off = static_cast<std::size_t>(header.str_blob_off) +
+                                strings[idx].blob_off;
+        if (off >= plaintext.size()) return nullptr;
+        return reinterpret_cast<const char*>(plaintext.data() + off);
+    }
+    const PoolTypeEntry* type_at(std::uint32_t idx) const noexcept {
+        return idx < types.size() ? &types[idx] : nullptr;
+    }
+    const PoolFieldEntry* field_at(std::uint32_t idx) const noexcept {
+        return idx < fields.size() ? &fields[idx] : nullptr;
+    }
+    const PoolMethodEntry* method_at(std::uint32_t idx) const noexcept {
+        return idx < methods.size() ? &methods[idx] : nullptr;
+    }
+    // param_count value_kind bytes for a pool method, or nullptr.
+    const std::uint8_t* method_param_kinds(const PoolMethodEntry& m) const noexcept {
+        const std::size_t off = static_cast<std::size_t>(header.param_kinds_off) +
+                                m.param_kinds_rel_off;
+        if (off + m.param_count > plaintext.size()) return nullptr;
+        return plaintext.data() + off;
+    }
+};
+
 struct MethodMeta {
     std::uint32_t declaring_class_idx = 0;
     std::uint32_t code_off = 0;
@@ -109,7 +180,7 @@ struct VmpMethodsTable {
 
 struct VmpProgram {
     VmpIsaTable isa;
-    VmpPoolsHeader pools;
+    VmpPools pools;
     VmpMethodsTable methods;
 };
 

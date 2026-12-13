@@ -1,5 +1,8 @@
 #include <shield/vmp_interpreter.hpp>
 
+#include <cstring>
+#include <mock_jni_env.hpp>
+
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -176,6 +179,243 @@ int test_bounds_and_step_limit() {
     return 0;
 }
 
+void push_u32_le(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    push_i32_le(out, static_cast<std::int32_t>(v));
+}
+void push_const32(std::vector<std::uint8_t>& code, std::uint8_t dst, std::int32_t v) {
+    code.push_back(shld::opcode::CONST_32);
+    code.push_back(dst);
+    push_i32_le(code, v);
+}
+
+// Same vectors as the Rust reference executor equivalence tests
+// (crates/shield-dex/src/vmp_ref.rs): loop sum, switch, wide and
+// float arithmetic, division by zero routed to a catch-all handler.
+int test_reference_equivalence_vectors() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+
+    // sum(n): v0 acc, v1 i, v2 n (param)
+    {
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, 0);                    // 0
+        push_const32(code, 1, 1);                    // 6
+        const std::size_t loop_pc = code.size();     // 12
+        code.push_back(shld::opcode::IF_I32);
+        code.insert(code.end(), {1, 2, shld::branch_condition::GT});
+        const std::size_t rel_pos = code.size();
+        push_i32_le(code, 0);                        // patched below
+        code.push_back(shld::opcode::ADD_I32);
+        code.insert(code.end(), {0, 0, 1});
+        code.push_back(shld::opcode::BIN_I32_IMM);
+        code.insert(code.end(), {1, 1});
+        push_i32_le(code, 1);
+        code.insert(code.end(), {shld::bin_op::ADD, 0});
+        code.push_back(shld::opcode::GOTO);
+        push_i32_le(code, static_cast<std::int32_t>(loop_pc) -
+                              static_cast<std::int32_t>(code.size() - 1));
+        const std::size_t ret_pc = code.size();
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::int32_t rel = static_cast<std::int32_t>(ret_pc) -
+                                 static_cast<std::int32_t>(loop_pc);
+        for (int i = 0; i < 4; ++i) {
+            code[rel_pos + i] = static_cast<std::uint8_t>((rel >> (8 * i)) & 0xff);
+        }
+        auto prog = make_single_method_program(3, 1, code, false);
+        const std::int32_t arg10[1] = {10};
+        const std::int32_t arg0[1] = {0};
+        CHECK(interp.execute(prog, 0, arg10, 1, res) == shield::Status::kOk);
+        CHECK(res.i32_value == 55);
+        CHECK(interp.execute(prog, 0, arg0, 1, res) == shield::Status::kOk);
+        CHECK(res.i32_value == 0);
+    }
+
+    // switch (v0): 1 -> 10, 2 -> 20, default -> -1
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::SWITCH);
+        code.push_back(0);
+        push_u32_le(code, 2);
+        push_i32_le(code, 1);
+        push_i32_le(code, 0);  // rel to case 1, patched
+        push_i32_le(code, 2);
+        push_i32_le(code, 0);  // rel to case 2, patched
+        push_i32_le(code, 0);  // default rel, patched
+        const std::size_t default_pc = code.size();
+        push_const32(code, 0, -1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t case1_pc = code.size();
+        push_const32(code, 0, 10);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t case2_pc = code.size();
+        push_const32(code, 0, 20);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto patch = [&](std::size_t pos, std::size_t target) {
+            const std::int32_t rel = static_cast<std::int32_t>(target);
+            for (int i = 0; i < 4; ++i) {
+                code[pos + i] = static_cast<std::uint8_t>((rel >> (8 * i)) & 0xff);
+            }
+        };
+        patch(10, case1_pc);
+        patch(18, case2_pc);
+        patch(22, default_pc);
+        auto prog = make_single_method_program(1, 1, code, false);
+        const std::int32_t a1[1] = {1};
+        const std::int32_t a2[1] = {2};
+        const std::int32_t a9[1] = {9};
+        CHECK(interp.execute(prog, 0, a1, 1, res) == shield::Status::kOk);
+        CHECK(res.i32_value == 10);
+        CHECK(interp.execute(prog, 0, a2, 1, res) == shield::Status::kOk);
+        CHECK(res.i32_value == 20);
+        CHECK(interp.execute(prog, 0, a9, 1, res) == shield::Status::kOk);
+        CHECK(res.i32_value == -1);
+    }
+
+    // add-long / add-float / saturating cast / NaN compare
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::CONST_64);
+        code.push_back(0);
+        push_i32_le(code, 40);
+        push_i32_le(code, 0);
+        code.push_back(shld::opcode::CONST_64);
+        code.push_back(1);
+        push_i32_le(code, 2);
+        push_i32_le(code, 0);
+        code.push_back(shld::opcode::ADD_I64);
+        code.insert(code.end(), {0, 0, 1});
+        code.push_back(shld::opcode::RETURN_64);
+        code.push_back(0);
+        auto prog = make_single_method_program(2, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) == shield::Status::kOk);
+        CHECK(res.i64_value == 42);
+    }
+    {
+        std::vector<std::uint8_t> code;
+        const float one_half = 1.5f;
+        std::int32_t bits = 0;
+        std::memcpy(&bits, &one_half, sizeof(bits));
+        push_const32(code, 0, bits);
+        push_const32(code, 1, bits);
+        code.push_back(shld::opcode::ADD_F32);
+        code.insert(code.end(), {0, 0, 1});
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(2, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) == shield::Status::kOk);
+        const float three = 3.0f;
+        std::int32_t three_bits = 0;
+        std::memcpy(&three_bits, &three, sizeof(three_bits));
+        CHECK(res.i32_value == three_bits);
+    }
+    {
+        // (int) NaN == 0; cmpg-float NaN == 1
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, 0x7fc00000);
+        code.push_back(shld::opcode::CAST_NUM);
+        code.insert(code.end(), {1, 0, shld::cast_op::FLOAT_TO_INT});
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(1);
+        auto prog = make_single_method_program(2, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) == shield::Status::kOk);
+        CHECK(res.i32_value == 0);
+    }
+
+    // Division by zero caught by catch-all handler -> -1
+    {
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, 1);                    // 0
+        push_const32(code, 1, 0);                    // 6
+        const std::size_t div_pc = code.size();      // 12
+        code.push_back(shld::opcode::DIV_I32);
+        code.insert(code.end(), {0, 0, 1});
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(0);
+        push_const32(code, 0, -1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(2, 0, code, false);
+        shield::container::TryEntry entry;
+        entry.start_pc = static_cast<std::uint32_t>(div_pc);
+        entry.end_pc = static_cast<std::uint32_t>(handler_pc);
+        entry.handler_pc = static_cast<std::uint32_t>(handler_pc);
+        entry.catch_type_idx = 0xffffffffu;
+        prog.methods.tries.push_back(entry);
+        prog.methods.try_entry_count = 1;
+        prog.methods.methods[0].try_start_idx = 0;
+        prog.methods.methods[0].try_count = 1;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) == shield::Status::kOk);
+        CHECK(res.i32_value == -1);
+    }
+    return 0;
+}
+
+// Object path through mock JNI: INVOKE_STATIC pool method returning
+// arg + 1, MOVE_RESULT_32, RETURN_32.
+int test_invoke_static_via_mock_jni() {
+    shield::testing::MockJniHarness jni;
+    jni.jni_table.CallStaticIntMethodA =
+        [](JNIEnv*, jclass, jmethodID, const jvalue* args) -> jint {
+        return args[0].i + 1;
+    };
+
+    std::vector<std::uint8_t> code;
+    code.push_back(shld::opcode::INVOKE_STATIC);
+    push_u32_le(code, 0);  // pool method 0
+    code.push_back(1);     // argc
+    code.push_back(1);     // argv v1 (param slot)
+    code.push_back(shld::opcode::MOVE_RESULT_32);
+    code.push_back(0);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+    auto prog = make_single_method_program(2, 1, code, false);
+
+    // Pools: strings Lx/A; x/A id (I)I ; type 0 ; method 0 static (I)I
+    const char* strings[] = {"Lx/A;", "x/A", "id", "(I)I"};
+    std::vector<std::uint8_t> blob;
+    for (const char* text : strings) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+    }
+    prog.pools.header.str_blob_off = 48;
+    prog.pools.plaintext.assign(48, 0);
+    prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+    prog.pools.header.param_kinds_off =
+        static_cast<std::uint32_t>(prog.pools.plaintext.size());
+    prog.pools.plaintext.push_back(shld::value_kind::INT);
+    shield::container::PoolTypeEntry type;
+    type.desc_str_idx = 0;
+    type.findclass_str_idx = 1;
+    prog.pools.types.push_back(type);
+    shield::container::PoolMethodEntry method;
+    method.owner_type_idx = 0;
+    method.name_str_idx = 2;
+    method.desc_str_idx = 3;
+    method.param_kinds_rel_off = 0;
+    method.flags = 0x0001;  // static
+    method.ret_kind = shld::value_kind::INT;
+    method.param_count = 1;
+    prog.pools.methods.push_back(method);
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    const std::int32_t arg[1] = {41};
+    CHECK(interp.execute(prog, 0, arg, 1, res, &jni.env) == shield::Status::kOk);
+    CHECK(res.i32_value == 42);
+    return 0;
+}
+
+
 }  // namespace
 
 int main() {
@@ -183,6 +423,12 @@ int main() {
         return 1;
     }
     if (test_bounds_and_step_limit() != 0) {
+        return 1;
+    }
+    if (test_reference_equivalence_vectors() != 0) {
+        return 1;
+    }
+    if (test_invoke_static_via_mock_jni() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";

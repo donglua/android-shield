@@ -21,6 +21,8 @@ enum class Status : std::uint8_t {
     kStepLimitExceeded = 13,
     kMissingReturn = 14,
     kJniException = 15,
+    kArithmeticFault = 16,
+    kUnsupported = 17,
 };
 
 inline const char* status_to_string(Status status) noexcept {
@@ -57,6 +59,10 @@ inline const char* status_to_string(Status status) noexcept {
             return "bytecode ended without return instruction";
         case Status::kJniException:
             return "pending JNI exception";
+        case Status::kArithmeticFault:
+            return "integer division by zero";
+        case Status::kUnsupported:
+            return "unsupported opcode or operation";
     }
     return "unknown status";
 }

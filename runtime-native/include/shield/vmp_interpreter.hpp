@@ -48,12 +48,27 @@ struct VReg {
         ref_handle = handle;
         alias_id = alias;
     }
+
+    std::int64_t as_i64() const noexcept { return static_cast<std::int64_t>(raw); }
+
+    void set_raw(std::uint64_t value, std::uint8_t value_kind) noexcept {
+        raw = value;
+        kind = value_kind;
+        is_ref = false;
+        ref_handle = nullptr;
+        alias_id = 0;
+    }
 };
 
 struct ExecuteResult {
     Status status = Status::kOk;
     std::uint8_t ret_kind = shld::value_kind::VOID;
     std::int32_t i32_value = 0;
+    // Wide scalar return bits (long / double / float in low 32 bits).
+    std::uint64_t i64_value = 0;
+    // Object return: a JNI local reference owned by the caller,
+    // who must DeleteLocalRef it. Null for null / non-object returns.
+    jobject obj_value = nullptr;
     std::size_t steps_executed = 0;
 };
 

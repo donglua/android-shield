@@ -1,16 +1,29 @@
 #include <shield/vmp_interpreter.hpp>
 
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace shield {
 namespace {
 
+inline std::uint32_t read_u32_le(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) |
+           (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) |
+           (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
 inline std::int32_t read_i32_le(const std::uint8_t* p) noexcept {
-    const std::uint32_t u = static_cast<std::uint32_t>(p[0]) |
-                            (static_cast<std::uint32_t>(p[1]) << 8) |
-                            (static_cast<std::uint32_t>(p[2]) << 16) |
-                            (static_cast<std::uint32_t>(p[3]) << 24);
-    return static_cast<std::int32_t>(u);
+    return static_cast<std::int32_t>(read_u32_le(p));
+}
+
+inline std::uint64_t read_u64_le(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint64_t>(read_u32_le(p)) |
+           (static_cast<std::uint64_t>(read_u32_le(p + 4)) << 32);
 }
 
 void release_slot_ref(JNIEnv* env, VReg& reg) noexcept {
@@ -22,267 +35,1429 @@ void release_slot_ref(JNIEnv* env, VReg& reg) noexcept {
     reg.alias_id = 0;
 }
 
-class FrameGuard final {
-public:
-    FrameGuard(JNIEnv* env, std::vector<VReg>& regs) noexcept : env_(env), regs_(regs) {}
-    ~FrameGuard() noexcept {
-        if (env_ == nullptr) {
-            return;
-        }
-        for (auto& reg : regs_) {
-            release_slot_ref(env_, reg);
-        }
-    }
-
-    FrameGuard(const FrameGuard&) = delete;
-    FrameGuard& operator=(const FrameGuard&) = delete;
-
-private:
-    JNIEnv* env_;
-    std::vector<VReg>& regs_;
-};
-
 bool eval_branch_condition(std::uint8_t condition,
                            std::int32_t lhs,
                            std::int32_t rhs,
                            bool& taken_out) noexcept {
     switch (condition) {
-        case shld::branch_condition::EQ:
-            taken_out = (lhs == rhs);
+        case shld::branch_condition::EQ: taken_out = (lhs == rhs); return true;
+        case shld::branch_condition::NE: taken_out = (lhs != rhs); return true;
+        case shld::branch_condition::LT: taken_out = (lhs < rhs); return true;
+        case shld::branch_condition::GE: taken_out = (lhs >= rhs); return true;
+        case shld::branch_condition::LE: taken_out = (lhs <= rhs); return true;
+        case shld::branch_condition::GT: taken_out = (lhs > rhs); return true;
+        default: return false;
+    }
+}
+
+// Java arithmetic semantics, mirroring the host reference executor
+// (crates/shield-dex/src/vmp_ref.rs). None = division by zero.
+bool bin_i32(std::uint8_t sub, std::int32_t a, std::int32_t b, std::int32_t& out) noexcept {
+    const std::uint32_t ua = static_cast<std::uint32_t>(a);
+    const std::uint32_t ub = static_cast<std::uint32_t>(b);
+    switch (sub) {
+        case shld::bin_op::ADD: out = static_cast<std::int32_t>(ua + ub); return true;
+        case shld::bin_op::SUB: out = static_cast<std::int32_t>(ua - ub); return true;
+        case shld::bin_op::MUL: out = static_cast<std::int32_t>(ua * ub); return true;
+        case shld::bin_op::DIV:
+            if (b == 0) return false;
+            out = (a == INT32_MIN && b == -1) ? INT32_MIN : a / b;
             return true;
-        case shld::branch_condition::NE:
-            taken_out = (lhs != rhs);
+        case shld::bin_op::REM:
+            if (b == 0) return false;
+            out = (a == INT32_MIN && b == -1) ? 0 : a % b;
             return true;
-        case shld::branch_condition::LT:
-            taken_out = (lhs < rhs);
+        case shld::bin_op::AND: out = static_cast<std::int32_t>(ua & ub); return true;
+        case shld::bin_op::OR: out = static_cast<std::int32_t>(ua | ub); return true;
+        case shld::bin_op::XOR: out = static_cast<std::int32_t>(ua ^ ub); return true;
+        case shld::bin_op::SHL: out = static_cast<std::int32_t>(ua << (ub & 31u)); return true;
+        case shld::bin_op::SHR: out = a >> (ub & 31u); return true;
+        case shld::bin_op::USHR: out = static_cast<std::int32_t>(ua >> (ub & 31u)); return true;
+        default: return false;
+    }
+}
+
+bool bin_i64(std::uint8_t sub, std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
+    const std::uint64_t ua = static_cast<std::uint64_t>(a);
+    const std::uint64_t ub = static_cast<std::uint64_t>(b);
+    switch (sub) {
+        case shld::bin_op::ADD: out = static_cast<std::int64_t>(ua + ub); return true;
+        case shld::bin_op::SUB: out = static_cast<std::int64_t>(ua - ub); return true;
+        case shld::bin_op::MUL: out = static_cast<std::int64_t>(ua * ub); return true;
+        case shld::bin_op::DIV:
+            if (b == 0) return false;
+            out = (a == INT64_MIN && b == -1) ? INT64_MIN : a / b;
             return true;
-        case shld::branch_condition::GE:
-            taken_out = (lhs >= rhs);
+        case shld::bin_op::REM:
+            if (b == 0) return false;
+            out = (a == INT64_MIN && b == -1) ? 0 : a % b;
             return true;
-        case shld::branch_condition::LE:
-            taken_out = (lhs <= rhs);
-            return true;
-        case shld::branch_condition::GT:
-            taken_out = (lhs > rhs);
-            return true;
-        default:
+        case shld::bin_op::AND: out = static_cast<std::int64_t>(ua & ub); return true;
+        case shld::bin_op::OR: out = static_cast<std::int64_t>(ua | ub); return true;
+        case shld::bin_op::XOR: out = static_cast<std::int64_t>(ua ^ ub); return true;
+        case shld::bin_op::SHL: out = static_cast<std::int64_t>(ua << (ub & 63u)); return true;
+        case shld::bin_op::SHR: out = a >> (ub & 63u); return true;
+        case shld::bin_op::USHR: out = static_cast<std::int64_t>(ua >> (ub & 63u)); return true;
+        default: return false;
+    }
+}
+
+float f32_of(std::uint64_t raw) noexcept {
+    const std::uint32_t bits = static_cast<std::uint32_t>(raw);
+    float v;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+double f64_of(std::uint64_t raw) noexcept {
+    double v;
+    std::memcpy(&v, &raw, sizeof(v));
+    return v;
+}
+std::uint64_t bits_of(float v) noexcept {
+    std::uint32_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+std::uint64_t bits_of(double v) noexcept {
+    std::uint64_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+// Java saturating float->integral conversion (NaN -> 0, clamp).
+std::int32_t f2i(double v) noexcept {
+    if (std::isnan(v)) return 0;
+    if (v >= 2147483647.0) return INT32_MAX;
+    if (v <= -2147483648.0) return INT32_MIN;
+    return static_cast<std::int32_t>(v);
+}
+std::int64_t f2l(double v) noexcept {
+    if (std::isnan(v)) return 0;
+    if (v >= 9223372036854775807.0) return INT64_MAX;
+    if (v <= -9223372036854775808.0) return INT64_MIN;
+    return static_cast<std::int64_t>(v);
+}
+
+bool bin_op_full(std::uint8_t op, std::uint64_t a, std::uint64_t b, std::uint64_t& out) noexcept {
+    if (op >= shld::opcode::ADD_I32 && op <= shld::opcode::USHR_I32) {
+        std::int32_t r = 0;
+        if (!bin_i32(static_cast<std::uint8_t>(op - shld::opcode::ADD_I32),
+                     static_cast<std::int32_t>(a), static_cast<std::int32_t>(b), r)) {
             return false;
+        }
+        out = static_cast<std::uint64_t>(static_cast<std::int64_t>(r));
+        return true;
+    }
+    if (op >= shld::opcode::ADD_I64 && op <= shld::opcode::USHR_I64) {
+        std::int64_t r = 0;
+        if (!bin_i64(static_cast<std::uint8_t>(op - shld::opcode::ADD_I64),
+                     static_cast<std::int64_t>(a), static_cast<std::int64_t>(b), r)) {
+            return false;
+        }
+        out = static_cast<std::uint64_t>(r);
+        return true;
+    }
+    if (op >= shld::opcode::ADD_F32 && op <= shld::opcode::REM_F32) {
+        const float x = f32_of(a);
+        const float y = f32_of(b);
+        float r = 0;
+        switch (op) {
+            case shld::opcode::ADD_F32: r = x + y; break;
+            case shld::opcode::SUB_F32: r = x - y; break;
+            case shld::opcode::MUL_F32: r = x * y; break;
+            case shld::opcode::DIV_F32: r = x / y; break;
+            default: r = std::fmod(x, y); break;
+        }
+        out = bits_of(r);
+        return true;
+    }
+    const double x = f64_of(a);
+    const double y = f64_of(b);
+    double r = 0;
+    switch (op) {
+        case shld::opcode::ADD_F64: r = x + y; break;
+        case shld::opcode::SUB_F64: r = x - y; break;
+        case shld::opcode::MUL_F64: r = x * y; break;
+        case shld::opcode::DIV_F64: r = x / y; break;
+        default: r = std::fmod(x, y); break;
+    }
+    out = bits_of(r);
+    return true;
+}
+
+std::int32_t cmp_wide(std::uint8_t kind, std::uint64_t a, std::uint64_t b) noexcept {
+    switch (kind) {
+        case shld::cmp_kind::FLOAT_LT:
+        case shld::cmp_kind::FLOAT_GT: {
+            const float x = f32_of(a);
+            const float y = f32_of(b);
+            if (std::isnan(x) || std::isnan(y)) {
+                return kind == shld::cmp_kind::FLOAT_LT ? -1 : 1;
+            }
+            return x < y ? -1 : (x > y ? 1 : 0);
+        }
+        case shld::cmp_kind::DOUBLE_LT:
+        case shld::cmp_kind::DOUBLE_GT: {
+            const double x = f64_of(a);
+            const double y = f64_of(b);
+            if (std::isnan(x) || std::isnan(y)) {
+                return kind == shld::cmp_kind::DOUBLE_LT ? -1 : 1;
+            }
+            return x < y ? -1 : (x > y ? 1 : 0);
+        }
+        default: {
+            const std::int64_t x = static_cast<std::int64_t>(a);
+            const std::int64_t y = static_cast<std::int64_t>(b);
+            return x < y ? -1 : (x > y ? 1 : 0);
+        }
     }
 }
 
-Status compute_jump_target(std::size_t current_pc,
-                           std::int32_t rel_offset,
-                           std::size_t code_len,
-                           std::size_t& target_out) noexcept {
-    const std::int64_t target =
-        static_cast<std::int64_t>(current_pc) + static_cast<std::int64_t>(rel_offset);
-    if (target < 0 || target >= static_cast<std::int64_t>(code_len)) {
-        return Status::kPcOutOfBounds;
+std::uint64_t unary_op_full(bool is_cast, std::uint8_t sub, std::uint64_t a) noexcept {
+    if (!is_cast) {
+        switch (sub) {
+            case shld::unary_op::NEG_INT:
+                return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                    static_cast<std::int32_t>(0u - static_cast<std::uint32_t>(a))));
+            case shld::unary_op::NOT_INT:
+                return static_cast<std::uint64_t>(
+                    static_cast<std::int64_t>(~static_cast<std::int32_t>(a)));
+            case shld::unary_op::NEG_LONG: return 0ull - a;
+            case shld::unary_op::NOT_LONG: return ~a;
+            case shld::unary_op::NEG_FLOAT: return bits_of(-f32_of(a));
+            default: return bits_of(-f64_of(a));
+        }
     }
-    target_out = static_cast<std::size_t>(target);
-    return Status::kOk;
+    switch (sub) {
+        case shld::cast_op::INT_TO_LONG:
+            return static_cast<std::uint64_t>(
+                static_cast<std::int64_t>(static_cast<std::int32_t>(a)));
+        case shld::cast_op::INT_TO_FLOAT:
+            return bits_of(static_cast<float>(static_cast<std::int32_t>(a)));
+        case shld::cast_op::INT_TO_DOUBLE:
+            return bits_of(static_cast<double>(static_cast<std::int32_t>(a)));
+        case shld::cast_op::LONG_TO_INT:
+            return static_cast<std::uint64_t>(
+                static_cast<std::int64_t>(static_cast<std::int32_t>(a)));
+        case shld::cast_op::LONG_TO_FLOAT:
+            return bits_of(static_cast<float>(static_cast<std::int64_t>(a)));
+        case shld::cast_op::LONG_TO_DOUBLE:
+            return bits_of(static_cast<double>(static_cast<std::int64_t>(a)));
+        case shld::cast_op::FLOAT_TO_INT:
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(f2i(f32_of(a))));
+        case shld::cast_op::FLOAT_TO_LONG:
+            return static_cast<std::uint64_t>(f2l(f32_of(a)));
+        case shld::cast_op::FLOAT_TO_DOUBLE:
+            return bits_of(static_cast<double>(f32_of(a)));
+        case shld::cast_op::DOUBLE_TO_INT:
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(f2i(f64_of(a))));
+        case shld::cast_op::DOUBLE_TO_LONG:
+            return static_cast<std::uint64_t>(f2l(f64_of(a)));
+        case shld::cast_op::DOUBLE_TO_FLOAT:
+            return bits_of(static_cast<float>(f64_of(a)));
+        case shld::cast_op::INT_TO_BYTE:
+            return static_cast<std::uint64_t>(
+                static_cast<std::int64_t>(static_cast<std::int8_t>(a)));
+        case shld::cast_op::INT_TO_CHAR:
+            return static_cast<std::uint64_t>(static_cast<std::uint16_t>(a));
+        default:  // INT_TO_SHORT
+            return static_cast<std::uint64_t>(
+                static_cast<std::int64_t>(static_cast<std::int16_t>(a)));
+    }
 }
 
-Status run_bytecode(const container::VmpProgram& program,
-                    const container::MethodMeta& meta,
-                    std::vector<VReg>& regs,
-                    JNIEnv* env,
-                    std::size_t max_steps,
-                    ExecuteResult& result) noexcept {
-    result.ret_kind = shld::value_kind::VOID;
-    result.i32_value = 0;
-    result.steps_executed = 0;
+enum class Flow { kContinue, kReturn, kFail };
 
-    if (meta.code_len == 0) {
-        result.status = Status::kMissingReturn;
-        return result.status;
+struct Frame {
+    std::vector<VReg> regs;
+    // Pending invoke / filled-new-array result for MOVE_RESULT_*.
+    std::uint64_t pending_raw = 0;
+    std::uint8_t pending_kind = shld::value_kind::VOID;
+    jobject pending_ref = nullptr;
+    bool has_pending = false;
+    jobject exc_ref = nullptr;
+    std::vector<jobject> monitors;
+    std::unordered_set<std::uint32_t> uninit_strings;
+    std::uint32_t next_alias = 1;
+};
+
+class Runner final {
+public:
+    Runner(const container::VmpProgram& program,
+           const container::MethodMeta& meta,
+           Frame& frame,
+           JNIEnv* env,
+           std::size_t max_steps,
+           ExecuteResult& result) noexcept
+        : program_(program), meta_(meta), frame_(frame), env_(env),
+          max_steps_(max_steps), result_(result) {
+        code_ = program.methods.code_blob.data() + meta.code_off;
+        code_len_ = meta.code_len;
     }
 
-    const std::uint8_t* code = program.methods.code_blob.data() + meta.code_off;
-    const std::size_t code_len = meta.code_len;
-    const std::size_t reg_count = regs.size();
-
-    std::size_t pc = 0;
-    while (pc < code_len) {
-        if (result.steps_executed >= max_steps) {
-            result.status = Status::kStepLimitExceeded;
-            return result.status;
-        }
-        ++result.steps_executed;
-
-        const std::uint8_t canonical_op = program.isa.decode(code[pc]);
-        switch (canonical_op) {
-            case shld::opcode::NOP: {
-                pc += 1;
-                break;
+    ~Runner() {
+        if (env_ != nullptr) {
+            for (auto& kv : class_cache_) {
+                env_->DeleteLocalRef(kv.second);
             }
-            case shld::opcode::MOVE_32: {
-                if (code_len - pc < 3) {
-                    result.status = Status::kPcOutOfBounds;
-                    return result.status;
-                }
-                const std::uint8_t dst = code[pc + 1];
-                const std::uint8_t src = code[pc + 2];
-                if (dst >= reg_count || src >= reg_count) {
-                    result.status = Status::kRegisterOutOfBounds;
-                    return result.status;
-                }
-                const std::uint32_t value = regs[src].as_u32();
-                release_slot_ref(env, regs[dst]);
-                regs[dst].set_u32(value);
-                pc += 3;
-                break;
+            for (jobject held : frame_.monitors) {
+                env_->MonitorExit(held);
+                env_->DeleteLocalRef(held);
             }
-            case shld::opcode::CONST_32: {
-                if (code_len - pc < 6) {
-                    result.status = Status::kPcOutOfBounds;
-                    return result.status;
-                }
-                const std::uint8_t dst = code[pc + 1];
-                if (dst >= reg_count) {
-                    result.status = Status::kRegisterOutOfBounds;
-                    return result.status;
-                }
-                const std::int32_t value = read_i32_le(code + pc + 2);
-                release_slot_ref(env, regs[dst]);
-                regs[dst].set_i32(value);
-                pc += 6;
-                break;
+            if (frame_.pending_ref != nullptr) {
+                env_->DeleteLocalRef(frame_.pending_ref);
             }
-            case shld::opcode::RETURN_VOID: {
-                result.status = Status::kOk;
-                result.ret_kind = shld::value_kind::VOID;
-                result.i32_value = 0;
-                return Status::kOk;
+            if (frame_.exc_ref != nullptr) {
+                env_->DeleteLocalRef(frame_.exc_ref);
             }
-            case shld::opcode::RETURN_32: {
-                if (code_len - pc < 2) {
-                    result.status = Status::kPcOutOfBounds;
-                    return result.status;
-                }
-                const std::uint8_t src = code[pc + 1];
-                if (src >= reg_count) {
-                    result.status = Status::kRegisterOutOfBounds;
-                    return result.status;
-                }
-                result.status = Status::kOk;
-                result.ret_kind = shld::value_kind::INT;
-                result.i32_value = regs[src].as_i32();
-                return Status::kOk;
+            for (auto& reg : frame_.regs) {
+                release_slot_ref(env_, reg);
             }
-            case shld::opcode::GOTO: {
-                if (code_len - pc < 5) {
-                    result.status = Status::kPcOutOfBounds;
-                    return result.status;
-                }
-                const std::int32_t offset = read_i32_le(code + pc + 1);
-                std::size_t target = 0;
-                const Status jump_status = compute_jump_target(pc, offset, code_len, target);
-                if (jump_status != Status::kOk) {
-                    result.status = jump_status;
-                    return result.status;
-                }
-                pc = target;
-                break;
-            }
-            case shld::opcode::IF_I32: {
-                if (code_len - pc < 8) {
-                    result.status = Status::kPcOutOfBounds;
-                    return result.status;
-                }
-                const std::uint8_t lhs = code[pc + 1];
-                const std::uint8_t rhs = code[pc + 2];
-                const std::uint8_t condition = code[pc + 3];
-                const std::int32_t offset = read_i32_le(code + pc + 4);
-                if (lhs >= reg_count || rhs >= reg_count) {
-                    result.status = Status::kRegisterOutOfBounds;
-                    return result.status;
-                }
-                bool taken = false;
-                if (!eval_branch_condition(condition, regs[lhs].as_i32(), regs[rhs].as_i32(), taken)) {
-                    result.status = Status::kInvalidOpcode;
-                    return result.status;
-                }
-                if (taken) {
-                    std::size_t target = 0;
-                    const Status jump_status = compute_jump_target(pc, offset, code_len, target);
-                    if (jump_status != Status::kOk) {
-                        result.status = jump_status;
-                        return result.status;
-                    }
-                    pc = target;
-                } else {
-                    pc += 8;
-                }
-                break;
-            }
-            case shld::opcode::IF_I32Z: {
-                if (code_len - pc < 7) {
-                    result.status = Status::kPcOutOfBounds;
-                    return result.status;
-                }
-                const std::uint8_t src = code[pc + 1];
-                const std::uint8_t condition = code[pc + 2];
-                const std::int32_t offset = read_i32_le(code + pc + 3);
-                if (src >= reg_count) {
-                    result.status = Status::kRegisterOutOfBounds;
-                    return result.status;
-                }
-                bool taken = false;
-                if (!eval_branch_condition(condition, regs[src].as_i32(), 0, taken)) {
-                    result.status = Status::kInvalidOpcode;
-                    return result.status;
-                }
-                if (taken) {
-                    std::size_t target = 0;
-                    const Status jump_status = compute_jump_target(pc, offset, code_len, target);
-                    if (jump_status != Status::kOk) {
-                        result.status = jump_status;
-                        return result.status;
-                    }
-                    pc = target;
-                } else {
-                    pc += 7;
-                }
-                break;
-            }
-            case shld::opcode::ADD_I32:
-            case shld::opcode::SUB_I32:
-            case shld::opcode::MUL_I32: {
-                if (code_len - pc < 4) {
-                    result.status = Status::kPcOutOfBounds;
-                    return result.status;
-                }
-                const std::uint8_t dst = code[pc + 1];
-                const std::uint8_t lhs = code[pc + 2];
-                const std::uint8_t rhs = code[pc + 3];
-                if (dst >= reg_count || lhs >= reg_count || rhs >= reg_count) {
-                    result.status = Status::kRegisterOutOfBounds;
-                    return result.status;
-                }
-                const std::uint32_t a = regs[lhs].as_u32();
-                const std::uint32_t b = regs[rhs].as_u32();
-                std::uint32_t res = 0;
-                if (canonical_op == shld::opcode::ADD_I32) {
-                    res = a + b;
-                } else if (canonical_op == shld::opcode::SUB_I32) {
-                    res = a - b;
-                } else {
-                    res = a * b;
-                }
-                release_slot_ref(env, regs[dst]);
-                regs[dst].set_u32(res);
-                pc += 4;
-                break;
-            }
-            default:
-                result.status = Status::kInvalidOpcode;
-                return result.status;
         }
     }
 
-    result.status = Status::kMissingReturn;
-    return result.status;
+    Status run() noexcept {
+        result_.ret_kind = shld::value_kind::VOID;
+        result_.i32_value = 0;
+        result_.i64_value = 0;
+        result_.obj_value = nullptr;
+        result_.steps_executed = 0;
+        if (code_len_ == 0) {
+            return fail(Status::kMissingReturn);
+        }
+        pc_ = 0;
+        while (pc_ < code_len_) {
+            if (result_.steps_executed >= max_steps_) {
+                return fail(Status::kStepLimitExceeded);
+            }
+            ++result_.steps_executed;
+            start_pc_ = pc_;
+            const std::uint8_t op = program_.isa.decode(code_[pc_]);
+            const Flow flow = step(op);
+            if (flow == Flow::kReturn) {
+                return result_.status;
+            }
+            if (flow == Flow::kFail) {
+                return result_.status;
+            }
+        }
+        return fail(Status::kMissingReturn);
+    }
+
+private:
+    Status fail(Status status) noexcept {
+        result_.status = status;
+        return status;
+    }
+    Flow fail_flow(Status status) noexcept {
+        result_.status = status;
+        return Flow::kFail;
+    }
+
+    bool need(std::size_t len) const noexcept { return code_len_ - pc_ >= len; }
+    bool reg_ok(std::uint8_t r) const noexcept { return r < frame_.regs.size(); }
+
+    Flow jump(std::int32_t rel) noexcept {
+        const std::int64_t target =
+            static_cast<std::int64_t>(start_pc_) + static_cast<std::int64_t>(rel);
+        if (target < 0 || target >= static_cast<std::int64_t>(code_len_)) {
+            return fail_flow(Status::kPcOutOfBounds);
+        }
+        pc_ = static_cast<std::size_t>(target);
+        return Flow::kContinue;
+    }
+
+    // Route a throwable through the try table in declaration order.
+    // Takes ownership of `throwable` (may be nullptr on the host
+    // scalar path). Returns kContinue with pc_ at the handler, or
+    // kFail with the throwable rethrown / fault status recorded.
+    Flow route_exception(jobject throwable, Status fault_status) noexcept {
+        for (std::uint16_t i = 0; i < meta_.try_count; ++i) {
+            const container::TryEntry& t =
+                program_.methods.tries[meta_.try_start_idx + i];
+            if (!(t.start_pc <= start_pc_ && start_pc_ < t.end_pc)) {
+                continue;
+            }
+            bool match = (t.catch_type_idx == 0xffffffffu);
+            if (!match && env_ != nullptr && throwable != nullptr) {
+                jclass catch_cls = resolve_class(t.catch_type_idx);
+                if (catch_cls != nullptr) {
+                    match = env_->IsInstanceOf(throwable, catch_cls) == JNI_TRUE;
+                }
+                if (env_->ExceptionCheck() == JNI_TRUE) {
+                    env_->ExceptionClear();
+                }
+            }
+            if (match) {
+                if (frame_.exc_ref != nullptr && env_ != nullptr) {
+                    env_->DeleteLocalRef(frame_.exc_ref);
+                }
+                frame_.exc_ref = throwable;
+                if (t.handler_pc >= code_len_) {
+                    return fail_flow(Status::kPcOutOfBounds);
+                }
+                pc_ = t.handler_pc;
+                return Flow::kContinue;
+            }
+        }
+        if (env_ != nullptr && throwable != nullptr) {
+            env_->Throw(static_cast<jthrowable>(throwable));
+            env_->DeleteLocalRef(throwable);
+            return fail_flow(Status::kJniException);
+        }
+        return fail_flow(fault_status);
+    }
+
+    // Synthetic Java exception (div-by-zero, NPE, ...).
+    Flow raise(const char* class_name, Status fault_status) noexcept {
+        if (env_ == nullptr) {
+            return route_exception(nullptr, fault_status);
+        }
+        jclass cls = env_->FindClass(class_name);
+        if (cls == nullptr) {
+            env_->ExceptionClear();
+            return fail_flow(Status::kJniException);
+        }
+        env_->ThrowNew(cls, class_name);
+        env_->DeleteLocalRef(cls);
+        return capture_jni_exception(fault_status);
+    }
+
+    Flow capture_jni_exception(Status fault_status = Status::kJniException) noexcept {
+        jthrowable thrown = env_->ExceptionOccurred();
+        env_->ExceptionClear();
+        return route_exception(thrown, fault_status);
+    }
+
+    // After a JNI call: true when an exception is pending and has
+    // been routed (flow holds the outcome).
+    bool jni_failed(Flow& flow) noexcept {
+        if (env_ != nullptr && env_->ExceptionCheck() == JNI_TRUE) {
+            flow = capture_jni_exception();
+            return true;
+        }
+        return false;
+    }
+
+    jclass resolve_class(std::uint32_t type_idx) noexcept {
+        auto it = class_cache_.find(type_idx);
+        if (it != class_cache_.end()) {
+            return it->second;
+        }
+        const container::PoolTypeEntry* type = program_.pools.type_at(type_idx);
+        if (type == nullptr || env_ == nullptr) {
+            return nullptr;
+        }
+        const char* name = program_.pools.string_at(type->findclass_str_idx);
+        if (name == nullptr) {
+            return nullptr;
+        }
+        jclass cls = env_->FindClass(name);
+        if (cls == nullptr) {
+            return nullptr;  // exception left pending for caller
+        }
+        class_cache_[type_idx] = cls;
+        return cls;
+    }
+
+    const char* type_descriptor(std::uint32_t type_idx) noexcept {
+        const container::PoolTypeEntry* type = program_.pools.type_at(type_idx);
+        return type != nullptr ? program_.pools.string_at(type->desc_str_idx) : nullptr;
+    }
+
+    void set_pending_scalar(std::uint64_t raw, std::uint8_t kind) noexcept {
+        if (frame_.pending_ref != nullptr && env_ != nullptr) {
+            env_->DeleteLocalRef(frame_.pending_ref);
+        }
+        frame_.pending_ref = nullptr;
+        frame_.pending_raw = raw;
+        frame_.pending_kind = kind;
+        frame_.has_pending = true;
+    }
+    void set_pending_ref(jobject ref) noexcept {
+        if (frame_.pending_ref != nullptr && env_ != nullptr) {
+            env_->DeleteLocalRef(frame_.pending_ref);
+        }
+        frame_.pending_ref = ref;
+        frame_.pending_raw = 0;
+        frame_.pending_kind = shld::value_kind::OBJ;
+        frame_.has_pending = true;
+    }
+
+    void store_scalar(std::uint8_t dst, std::uint64_t raw, std::uint8_t kind) noexcept {
+        release_slot_ref(env_, frame_.regs[dst]);
+        frame_.regs[dst].set_raw(raw, kind);
+    }
+    void store_ref(std::uint8_t dst, jobject ref, std::uint32_t alias = 0) noexcept {
+        release_slot_ref(env_, frame_.regs[dst]);
+        frame_.regs[dst].set_ref(ref, alias);
+    }
+
+    // Build jvalue arguments from argv register slots. `first` is
+    // the argv index of the first business argument (1 when argv[0]
+    // is the receiver). Wide kinds consume two slots.
+    bool build_args(const std::uint8_t* argv,
+                    std::size_t argc,
+                    std::size_t first,
+                    const std::uint8_t* param_kinds,
+                    std::uint8_t param_count,
+                    std::vector<jvalue>& out) noexcept {
+        std::size_t slot = first;
+        out.clear();
+        for (std::uint8_t i = 0; i < param_count; ++i) {
+            if (slot >= argc || !reg_ok(argv[slot])) {
+                return false;
+            }
+            const VReg& reg = frame_.regs[argv[slot]];
+            jvalue v{};
+            switch (param_kinds[i]) {
+                case shld::value_kind::BOOL: v.z = static_cast<jboolean>(reg.raw & 1u); break;
+                case shld::value_kind::BYTE: v.b = static_cast<jbyte>(reg.raw); break;
+                case shld::value_kind::CHAR: v.c = static_cast<jchar>(reg.raw); break;
+                case shld::value_kind::SHORT: v.s = static_cast<jshort>(reg.raw); break;
+                case shld::value_kind::INT: v.i = reg.as_i32(); break;
+                case shld::value_kind::LONG: v.j = reg.as_i64(); break;
+                case shld::value_kind::FLOAT: v.f = f32_of(reg.raw); break;
+                case shld::value_kind::DOUBLE: v.d = f64_of(reg.raw); break;
+                case shld::value_kind::OBJ: v.l = reg.ref_handle; break;
+                default: return false;
+            }
+            out.push_back(v);
+            slot += (param_kinds[i] == shld::value_kind::LONG ||
+                     param_kinds[i] == shld::value_kind::DOUBLE)
+                        ? 2
+                        : 1;
+        }
+        return slot == argc;
+    }
+
+    Flow step(std::uint8_t op) noexcept;
+
+    Flow do_invoke(std::uint8_t op) noexcept;
+    Flow do_field(std::uint8_t op) noexcept;
+    Flow do_array(std::uint8_t op) noexcept;
+    Flow do_object(std::uint8_t op) noexcept;
+
+    const container::VmpProgram& program_;
+    const container::MethodMeta& meta_;
+    Frame& frame_;
+    JNIEnv* env_;
+    std::size_t max_steps_;
+    ExecuteResult& result_;
+    const std::uint8_t* code_ = nullptr;
+    std::size_t code_len_ = 0;
+    std::size_t pc_ = 0;
+    std::size_t start_pc_ = 0;
+    std::unordered_map<std::uint32_t, jclass> class_cache_;
+};
+
+Flow Runner::step(std::uint8_t op) noexcept {
+    using namespace shld::opcode;
+    const std::uint8_t* c = code_ + pc_;
+    switch (op) {
+        case NOP:
+            pc_ += 1;
+            return Flow::kContinue;
+        case MOVE_32:
+        case MOVE_64:
+        case MOVE_OBJ: {
+            if (!need(3)) return fail_flow(Status::kPcOutOfBounds);
+            const std::uint8_t dst = c[1];
+            const std::uint8_t src = c[2];
+            if (!reg_ok(dst) || !reg_ok(src)) return fail_flow(Status::kRegisterOutOfBounds);
+            if (op == MOVE_OBJ) {
+                jobject ref = frame_.regs[src].ref_handle;
+                const std::uint32_t alias = frame_.regs[src].alias_id;
+                jobject copy = (ref != nullptr && env_ != nullptr) ? env_->NewLocalRef(ref)
+                                                                    : ref;
+                store_ref(dst, copy, alias);
+            } else {
+                store_scalar(dst, frame_.regs[src].raw,
+                             op == MOVE_64 ? shld::value_kind::LONG : shld::value_kind::INT);
+            }
+            pc_ += 3;
+            return Flow::kContinue;
+        }
+        case CONST_32: {
+            if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            const std::int32_t v = read_i32_le(c + 2);
+            store_scalar(c[1], static_cast<std::uint64_t>(static_cast<std::int64_t>(v)),
+                         shld::value_kind::INT);
+            pc_ += 6;
+            return Flow::kContinue;
+        }
+        case CONST_64: {
+            if (!need(10)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            store_scalar(c[1], read_u64_le(c + 2), shld::value_kind::LONG);
+            pc_ += 10;
+            return Flow::kContinue;
+        }
+        case CONST_NULL: {
+            if (!need(2)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            store_ref(c[1], nullptr);
+            pc_ += 2;
+            return Flow::kContinue;
+        }
+        case RETURN_VOID:
+            result_.status = Status::kOk;
+            result_.ret_kind = shld::value_kind::VOID;
+            return Flow::kReturn;
+        case RETURN_32:
+        case RETURN_64:
+        case RETURN_OBJ: {
+            if (!need(2)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            const VReg& reg = frame_.regs[c[1]];
+            result_.status = Status::kOk;
+            if (op == RETURN_32) {
+                result_.ret_kind = shld::value_kind::INT;
+                result_.i32_value = reg.as_i32();
+                result_.i64_value =
+                    static_cast<std::uint64_t>(static_cast<std::int64_t>(reg.as_i32()));
+            } else if (op == RETURN_64) {
+                result_.ret_kind = shld::value_kind::LONG;
+                result_.i64_value = reg.raw;
+                result_.i32_value = reg.as_i32();
+            } else {
+                result_.ret_kind = shld::value_kind::OBJ;
+                result_.obj_value =
+                    (reg.ref_handle != nullptr && env_ != nullptr)
+                        ? env_->NewLocalRef(reg.ref_handle)
+                        : reg.ref_handle;
+            }
+            return Flow::kReturn;
+        }
+        case GOTO: {
+            if (!need(5)) return fail_flow(Status::kPcOutOfBounds);
+            return jump(read_i32_le(c + 1));
+        }
+        case IF_I32:
+        case IF_OBJ: {
+            if (!need(8)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1]) || !reg_ok(c[2])) return fail_flow(Status::kRegisterOutOfBounds);
+            bool taken = false;
+            if (op == IF_I32) {
+                if (!eval_branch_condition(c[3], frame_.regs[c[1]].as_i32(),
+                                           frame_.regs[c[2]].as_i32(), taken)) {
+                    return fail_flow(Status::kInvalidOpcode);
+                }
+            } else {
+                jobject a = frame_.regs[c[1]].ref_handle;
+                jobject b = frame_.regs[c[2]].ref_handle;
+                const bool equal = env_ != nullptr
+                                       ? env_->IsSameObject(a, b) == JNI_TRUE
+                                       : a == b;
+                if (!eval_branch_condition(c[3], equal ? 0 : 1, 0, taken)) {
+                    return fail_flow(Status::kInvalidOpcode);
+                }
+            }
+            if (taken) return jump(read_i32_le(c + 4));
+            pc_ += 8;
+            return Flow::kContinue;
+        }
+        case IF_I32Z:
+        case IF_OBJZ: {
+            if (!need(7)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            const std::int32_t lhs = op == IF_I32Z
+                                         ? frame_.regs[c[1]].as_i32()
+                                         : (frame_.regs[c[1]].ref_handle != nullptr ? 1 : 0);
+            bool taken = false;
+            if (!eval_branch_condition(c[2], lhs, 0, taken)) {
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            if (taken) return jump(read_i32_le(c + 3));
+            pc_ += 7;
+            return Flow::kContinue;
+        }
+        case SWITCH: {
+            if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            const std::uint32_t count = read_u32_le(c + 2);
+            const std::size_t total = 6 + static_cast<std::size_t>(count) * 8 + 4;
+            if (!need(total)) return fail_flow(Status::kPcOutOfBounds);
+            const std::int32_t value = frame_.regs[c[1]].as_i32();
+            std::int32_t rel = read_i32_le(c + 6 + static_cast<std::size_t>(count) * 8);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const std::uint8_t* entry = c + 6 + static_cast<std::size_t>(i) * 8;
+                if (read_i32_le(entry) == value) {
+                    rel = read_i32_le(entry + 4);
+                    break;
+                }
+            }
+            return jump(rel);
+        }
+        case THROW: {
+            if (!need(2)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            jobject ref = frame_.regs[c[1]].ref_handle;
+            if (ref == nullptr) {
+                return raise("java/lang/NullPointerException", Status::kJniException);
+            }
+            jobject copy = env_ != nullptr ? env_->NewLocalRef(ref) : ref;
+            return route_exception(copy, Status::kJniException);
+        }
+        case MOVE_EXC: {
+            if (!need(2)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            jobject exc = frame_.exc_ref;
+            frame_.exc_ref = nullptr;
+            store_ref(c[1], exc);
+            pc_ += 2;
+            return Flow::kContinue;
+        }
+        case CMP_WIDE: {
+            if (!need(5)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1]) || !reg_ok(c[2]) || !reg_ok(c[3])) {
+                return fail_flow(Status::kRegisterOutOfBounds);
+            }
+            const std::int32_t v =
+                cmp_wide(c[4], frame_.regs[c[2]].raw, frame_.regs[c[3]].raw);
+            store_scalar(c[1], static_cast<std::uint64_t>(static_cast<std::int64_t>(v)),
+                         shld::value_kind::INT);
+            pc_ += 5;
+            return Flow::kContinue;
+        }
+        case UNARY_OP:
+        case CAST_NUM: {
+            if (!need(4)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1]) || !reg_ok(c[2])) return fail_flow(Status::kRegisterOutOfBounds);
+            store_scalar(c[1], unary_op_full(op == CAST_NUM, c[3], frame_.regs[c[2]].raw),
+                         shld::value_kind::LONG);
+            pc_ += 4;
+            return Flow::kContinue;
+        }
+        case BIN_I32_IMM: {
+            if (!need(9)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1]) || !reg_ok(c[2])) return fail_flow(Status::kRegisterOutOfBounds);
+            const std::int32_t imm = read_i32_le(c + 3);
+            const std::int32_t a = frame_.regs[c[2]].as_i32();
+            const std::int32_t lhs = c[8] == 1 ? imm : a;
+            const std::int32_t rhs = c[8] == 1 ? a : imm;
+            std::int32_t r = 0;
+            if (!bin_i32(c[7], lhs, rhs, r)) {
+                if (c[7] > shld::bin_op::USHR) return fail_flow(Status::kInvalidOpcode);
+                return raise("java/lang/ArithmeticException", Status::kArithmeticFault);
+            }
+            store_scalar(c[1], static_cast<std::uint64_t>(static_cast<std::int64_t>(r)),
+                         shld::value_kind::INT);
+            pc_ += 9;
+            return Flow::kContinue;
+        }
+        case MOVE_RESULT_32:
+        case MOVE_RESULT_64:
+        case MOVE_RESULT_OBJ: {
+            if (!need(2)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            if (!frame_.has_pending) return fail_flow(Status::kInvalidOpcode);
+            if (op == MOVE_RESULT_OBJ) {
+                jobject ref = frame_.pending_ref;
+                frame_.pending_ref = nullptr;
+                store_ref(c[1], ref);
+            } else {
+                store_scalar(c[1], frame_.pending_raw, frame_.pending_kind);
+            }
+            frame_.has_pending = false;
+            pc_ += 2;
+            return Flow::kContinue;
+        }
+        case MONITOR_ENTER:
+        case MONITOR_EXIT: {
+            if (!need(2)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            jobject ref = frame_.regs[c[1]].ref_handle;
+            if (ref == nullptr) {
+                return raise("java/lang/NullPointerException", Status::kJniException);
+            }
+            if (env_ == nullptr) return fail_flow(Status::kUnsupported);
+            if (op == MONITOR_ENTER) {
+                if (env_->MonitorEnter(ref) != 0) {
+                    Flow flow;
+                    if (jni_failed(flow)) return flow;
+                    return fail_flow(Status::kJniException);
+                }
+                frame_.monitors.push_back(env_->NewLocalRef(ref));
+            } else {
+                if (env_->MonitorExit(ref) != 0) {
+                    Flow flow;
+                    if (jni_failed(flow)) return flow;
+                    return fail_flow(Status::kJniException);
+                }
+                for (std::size_t i = frame_.monitors.size(); i-- > 0;) {
+                    if (env_->IsSameObject(frame_.monitors[i], ref) == JNI_TRUE) {
+                        env_->DeleteLocalRef(frame_.monitors[i]);
+                        frame_.monitors.erase(frame_.monitors.begin() +
+                                               static_cast<std::ptrdiff_t>(i));
+                        break;
+                    }
+                }
+            }
+            pc_ += 2;
+            return Flow::kContinue;
+        }
+        default:
+            break;
+    }
+    if (op >= ADD_I32 && op <= REM_F64) {
+        if (!need(4)) return fail_flow(Status::kPcOutOfBounds);
+        if (!reg_ok(c[1]) || !reg_ok(c[2]) || !reg_ok(c[3])) {
+            return fail_flow(Status::kRegisterOutOfBounds);
+        }
+        std::uint64_t r = 0;
+        if (!bin_op_full(op, frame_.regs[c[2]].raw, frame_.regs[c[3]].raw, r)) {
+            return raise("java/lang/ArithmeticException", Status::kArithmeticFault);
+        }
+        store_scalar(c[1], r, shld::value_kind::LONG);
+        pc_ += 4;
+        return Flow::kContinue;
+    }
+    if (op == CONST_STR || op == CONST_CLASS || op == NEW_INSTANCE || op == NEW_OBJECT ||
+        op == CHECK_CAST || op == INSTANCE_OF) {
+        return do_object(op);
+    }
+    if (op == NEW_ARRAY || op == ARRAY_LEN || op == AGET || op == APUT ||
+        op == FILL_ARRAY || op == FILLED_NEW_ARRAY) {
+        return do_array(op);
+    }
+    if (op == IGET || op == IPUT || op == SGET || op == SPUT) {
+        return do_field(op);
+    }
+    if (op >= INVOKE_VIRTUAL && op <= INVOKE_SUPER) {
+        return do_invoke(op);
+    }
+    return fail_flow(Status::kInvalidOpcode);
+}
+
+Flow Runner::do_object(std::uint8_t op) noexcept {
+    using namespace shld::opcode;
+    const std::uint8_t* c = code_ + pc_;
+    if (env_ == nullptr) return fail_flow(Status::kUnsupported);
+    Flow flow;
+    switch (op) {
+        case CONST_STR: {
+            if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            const char* text = program_.pools.string_at(read_u32_le(c + 2));
+            if (text == nullptr) return fail_flow(Status::kInvalidOpcode);
+            jstring str = env_->NewStringUTF(text);
+            if (jni_failed(flow)) return flow;
+            store_ref(c[1], str);
+            pc_ += 6;
+            return Flow::kContinue;
+        }
+        case CONST_CLASS: {
+            if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            jclass cls = resolve_class(read_u32_le(c + 2));
+            if (cls == nullptr) {
+                if (jni_failed(flow)) return flow;
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            store_ref(c[1], env_->NewLocalRef(cls));
+            pc_ += 6;
+            return Flow::kContinue;
+        }
+        case NEW_INSTANCE: {
+            if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            const std::uint32_t type_idx = read_u32_le(c + 2);
+            const char* desc = type_descriptor(type_idx);
+            if (desc != nullptr && std::strcmp(desc, "Ljava/lang/String;") == 0) {
+                // Delayed construction: AllocObject on String is
+                // illegal on ART; the paired <init> invoke creates
+                // the instance and backfills alias slots (§4).
+                const std::uint32_t alias = frame_.next_alias++;
+                frame_.uninit_strings.insert(alias);
+                store_ref(c[1], nullptr, alias);
+                pc_ += 6;
+                return Flow::kContinue;
+            }
+            jclass cls = resolve_class(type_idx);
+            if (cls == nullptr) {
+                if (jni_failed(flow)) return flow;
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            jobject obj = env_->AllocObject(cls);
+            if (jni_failed(flow)) return flow;
+            store_ref(c[1], obj);
+            pc_ += 6;
+            return Flow::kContinue;
+        }
+        case NEW_OBJECT: {
+            // dst type_idx method_idx argc argv[argc]; argv[0] is
+            // the receiver slot (the destination register).
+            if (!need(10)) return fail_flow(Status::kPcOutOfBounds);
+            const std::uint8_t dst = c[1];
+            const std::uint32_t type_idx = read_u32_le(c + 2);
+            const std::uint32_t method_idx = read_u32_le(c + 6);
+            if (!need(11)) return fail_flow(Status::kPcOutOfBounds);
+            const std::size_t argc = c[10];
+            if (!need(11 + argc)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(dst)) return fail_flow(Status::kRegisterOutOfBounds);
+            const container::PoolMethodEntry* method = program_.pools.method_at(method_idx);
+            if (method == nullptr) return fail_flow(Status::kInvalidOpcode);
+            const std::uint8_t* kinds = program_.pools.method_param_kinds(*method);
+            if (kinds == nullptr) return fail_flow(Status::kInvalidOpcode);
+            std::vector<jvalue> args;
+            if (!build_args(c + 11, argc, 1, kinds, method->param_count, args)) {
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            jclass cls = resolve_class(type_idx);
+            if (cls == nullptr) {
+                if (jni_failed(flow)) return flow;
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            const char* name = program_.pools.string_at(method->name_str_idx);
+            const char* desc = program_.pools.string_at(method->desc_str_idx);
+            jmethodID ctor = env_->GetMethodID(cls, name, desc);
+            if (ctor == nullptr) {
+                if (jni_failed(flow)) return flow;
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            jobject obj = env_->NewObjectA(cls, ctor, args.empty() ? nullptr : args.data());
+            if (jni_failed(flow)) return flow;
+            store_ref(dst, obj);
+            pc_ += 11 + argc;
+            return Flow::kContinue;
+        }
+        case CHECK_CAST: {
+            if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            jobject ref = frame_.regs[c[1]].ref_handle;
+            if (ref != nullptr) {
+                jclass cls = resolve_class(read_u32_le(c + 2));
+                if (cls == nullptr) {
+                    if (jni_failed(flow)) return flow;
+                    return fail_flow(Status::kInvalidOpcode);
+                }
+                if (env_->IsInstanceOf(ref, cls) != JNI_TRUE) {
+                    return raise("java/lang/ClassCastException", Status::kJniException);
+                }
+            }
+            pc_ += 6;
+            return Flow::kContinue;
+        }
+        case INSTANCE_OF: {
+            if (!need(7)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1]) || !reg_ok(c[2])) return fail_flow(Status::kRegisterOutOfBounds);
+            jobject ref = frame_.regs[c[2]].ref_handle;
+            std::int32_t result = 0;
+            if (ref != nullptr) {
+                jclass cls = resolve_class(read_u32_le(c + 3));
+                if (cls == nullptr) {
+                    if (jni_failed(flow)) return flow;
+                    return fail_flow(Status::kInvalidOpcode);
+                }
+                result = env_->IsInstanceOf(ref, cls) == JNI_TRUE ? 1 : 0;
+            }
+            store_scalar(c[1], static_cast<std::uint64_t>(result), shld::value_kind::BOOL);
+            pc_ += 7;
+            return Flow::kContinue;
+        }
+        default:
+            return fail_flow(Status::kInvalidOpcode);
+    }
+}
+
+Flow Runner::do_array(std::uint8_t op) noexcept {
+    using namespace shld::opcode;
+    const std::uint8_t* c = code_ + pc_;
+    if (env_ == nullptr) return fail_flow(Status::kUnsupported);
+    Flow flow;
+
+    auto new_array_of = [&](const char* desc, jsize length, jobject& out) -> bool {
+        // desc is the array descriptor, e.g. "[I" or "[Ljava/lang/String;".
+        if (desc == nullptr || desc[0] != '[' || desc[1] == '\0') return false;
+        switch (desc[1]) {
+            case 'Z': out = env_->NewBooleanArray(length); return true;
+            case 'B': out = env_->NewByteArray(length); return true;
+            case 'C': out = env_->NewCharArray(length); return true;
+            case 'S': out = env_->NewShortArray(length); return true;
+            case 'I': out = env_->NewIntArray(length); return true;
+            case 'J': out = env_->NewLongArray(length); return true;
+            case 'F': out = env_->NewFloatArray(length); return true;
+            case 'D': out = env_->NewDoubleArray(length); return true;
+            default: break;
+        }
+        // Object / nested array component.
+        std::string component;
+        if (desc[1] == 'L') {
+            const std::size_t len = std::strlen(desc);
+            if (len < 4 || desc[len - 1] != ';') return false;
+            component.assign(desc + 2, len - 3);
+        } else {
+            component = desc + 1;
+        }
+        jclass elem_cls = env_->FindClass(component.c_str());
+        if (elem_cls == nullptr) return false;
+        out = env_->NewObjectArray(length, elem_cls, nullptr);
+        env_->DeleteLocalRef(elem_cls);
+        return true;
+    };
+
+    switch (op) {
+        case NEW_ARRAY: {
+            if (!need(7)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1]) || !reg_ok(c[2])) return fail_flow(Status::kRegisterOutOfBounds);
+            const std::int32_t length = frame_.regs[c[2]].as_i32();
+            if (length < 0) {
+                return raise("java/lang/NegativeArraySizeException", Status::kJniException);
+            }
+            jobject array = nullptr;
+            if (!new_array_of(type_descriptor(read_u32_le(c + 3)), length, array)) {
+                if (jni_failed(flow)) return flow;
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            if (jni_failed(flow)) return flow;
+            store_ref(c[1], array);
+            pc_ += 7;
+            return Flow::kContinue;
+        }
+        case ARRAY_LEN: {
+            if (!need(3)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1]) || !reg_ok(c[2])) return fail_flow(Status::kRegisterOutOfBounds);
+            jobject array = frame_.regs[c[2]].ref_handle;
+            if (array == nullptr) {
+                return raise("java/lang/NullPointerException", Status::kJniException);
+            }
+            const jsize length = env_->GetArrayLength(static_cast<jarray>(array));
+            store_scalar(c[1], static_cast<std::uint64_t>(length), shld::value_kind::INT);
+            pc_ += 3;
+            return Flow::kContinue;
+        }
+        case AGET:
+        case APUT: {
+            if (!need(5)) return fail_flow(Status::kPcOutOfBounds);
+            const std::uint8_t kind = c[1];
+            const std::uint8_t value_reg = c[2];
+            const std::uint8_t array_reg = c[3];
+            const std::uint8_t index_reg = c[4];
+            if (!reg_ok(value_reg) || !reg_ok(array_reg) || !reg_ok(index_reg)) {
+                return fail_flow(Status::kRegisterOutOfBounds);
+            }
+            jobject array = frame_.regs[array_reg].ref_handle;
+            if (array == nullptr) {
+                return raise("java/lang/NullPointerException", Status::kJniException);
+            }
+            const std::int32_t index = frame_.regs[index_reg].as_i32();
+            const jsize length = env_->GetArrayLength(static_cast<jarray>(array));
+            if (index < 0 || index >= length) {
+                return raise("java/lang/ArrayIndexOutOfBoundsException",
+                             Status::kJniException);
+            }
+            const bool is_get = op == AGET;
+            std::uint64_t raw = frame_.regs[value_reg].raw;
+            jobject ref = frame_.regs[value_reg].ref_handle;
+            switch (kind) {
+                case shld::value_kind::BOOL: {
+                    jboolean v = static_cast<jboolean>(raw & 1u);
+                    if (is_get) env_->GetBooleanArrayRegion(static_cast<jbooleanArray>(array), index, 1, &v);
+                    else env_->SetBooleanArrayRegion(static_cast<jbooleanArray>(array), index, 1, &v);
+                    raw = v;
+                    break;
+                }
+                case shld::value_kind::BYTE: {
+                    jbyte v = static_cast<jbyte>(raw);
+                    if (is_get) env_->GetByteArrayRegion(static_cast<jbyteArray>(array), index, 1, &v);
+                    else env_->SetByteArrayRegion(static_cast<jbyteArray>(array), index, 1, &v);
+                    raw = static_cast<std::uint64_t>(static_cast<std::int64_t>(v));
+                    break;
+                }
+                case shld::value_kind::CHAR: {
+                    jchar v = static_cast<jchar>(raw);
+                    if (is_get) env_->GetCharArrayRegion(static_cast<jcharArray>(array), index, 1, &v);
+                    else env_->SetCharArrayRegion(static_cast<jcharArray>(array), index, 1, &v);
+                    raw = v;
+                    break;
+                }
+                case shld::value_kind::SHORT: {
+                    jshort v = static_cast<jshort>(raw);
+                    if (is_get) env_->GetShortArrayRegion(static_cast<jshortArray>(array), index, 1, &v);
+                    else env_->SetShortArrayRegion(static_cast<jshortArray>(array), index, 1, &v);
+                    raw = static_cast<std::uint64_t>(static_cast<std::int64_t>(v));
+                    break;
+                }
+                case shld::value_kind::INT:
+                case shld::value_kind::FLOAT: {
+                    jint v = static_cast<jint>(raw);
+                    if (is_get) env_->GetIntArrayRegion(static_cast<jintArray>(array), index, 1, &v);
+                    else env_->SetIntArrayRegion(static_cast<jintArray>(array), index, 1, &v);
+                    raw = static_cast<std::uint32_t>(v);
+                    break;
+                }
+                case shld::value_kind::LONG:
+                case shld::value_kind::DOUBLE: {
+                    jlong v = static_cast<jlong>(raw);
+                    if (is_get) env_->GetLongArrayRegion(static_cast<jlongArray>(array), index, 1, &v);
+                    else env_->SetLongArrayRegion(static_cast<jlongArray>(array), index, 1, &v);
+                    raw = static_cast<std::uint64_t>(v);
+                    break;
+                }
+                case shld::value_kind::OBJ: {
+                    if (is_get) {
+                        ref = env_->GetObjectArrayElement(static_cast<jobjectArray>(array), index);
+                    } else {
+                        env_->SetObjectArrayElement(static_cast<jobjectArray>(array), index, ref);
+                    }
+                    break;
+                }
+                default:
+                    return fail_flow(Status::kInvalidOpcode);
+            }
+            if (jni_failed(flow)) return flow;
+            if (is_get) {
+                if (kind == shld::value_kind::OBJ) {
+                    store_ref(value_reg, ref);
+                } else {
+                    store_scalar(value_reg, raw, kind);
+                }
+            }
+            pc_ += 5;
+            return Flow::kContinue;
+        }
+        case FILL_ARRAY: {
+            if (!need(8)) return fail_flow(Status::kPcOutOfBounds);
+            if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
+            const std::uint16_t width = static_cast<std::uint16_t>(c[2] | (c[3] << 8));
+            const std::uint32_t byte_len = read_u32_le(c + 4);
+            if (!need(8 + static_cast<std::size_t>(byte_len))) {
+                return fail_flow(Status::kPcOutOfBounds);
+            }
+            jobject array = frame_.regs[c[1]].ref_handle;
+            if (array == nullptr) {
+                return raise("java/lang/NullPointerException", Status::kJniException);
+            }
+            if (width != 1 && width != 2 && width != 4 && width != 8) {
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            const jsize count = static_cast<jsize>(byte_len / width);
+            const std::uint8_t* data = c + 8;
+            switch (width) {
+                case 1:
+                    env_->SetByteArrayRegion(static_cast<jbyteArray>(array), 0, count,
+                                             reinterpret_cast<const jbyte*>(data));
+                    break;
+                case 2:
+                    env_->SetShortArrayRegion(static_cast<jshortArray>(array), 0, count,
+                                              reinterpret_cast<const jshort*>(data));
+                    break;
+                case 4:
+                    env_->SetIntArrayRegion(static_cast<jintArray>(array), 0, count,
+                                            reinterpret_cast<const jint*>(data));
+                    break;
+                default:
+                    env_->SetLongArrayRegion(static_cast<jlongArray>(array), 0, count,
+                                             reinterpret_cast<const jlong*>(data));
+                    break;
+            }
+            if (jni_failed(flow)) return flow;
+            pc_ += 8 + byte_len;
+            return Flow::kContinue;
+        }
+        case FILLED_NEW_ARRAY: {
+            if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
+            const std::uint32_t type_idx = read_u32_le(c + 1);
+            const std::size_t argc = c[5];
+            if (!need(6 + argc)) return fail_flow(Status::kPcOutOfBounds);
+            const char* desc = type_descriptor(type_idx);
+            jobject array = nullptr;
+            if (!new_array_of(desc, static_cast<jsize>(argc), array)) {
+                if (jni_failed(flow)) return flow;
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            if (jni_failed(flow)) return flow;
+            const char component = desc[1];
+            for (std::size_t i = 0; i < argc; ++i) {
+                const std::uint8_t r = c[6 + i];
+                if (!reg_ok(r)) {
+                    env_->DeleteLocalRef(array);
+                    return fail_flow(Status::kRegisterOutOfBounds);
+                }
+                const VReg& reg = frame_.regs[r];
+                const jsize index = static_cast<jsize>(i);
+                switch (component) {
+                    case 'Z': { jboolean v = static_cast<jboolean>(reg.raw & 1u); env_->SetBooleanArrayRegion(static_cast<jbooleanArray>(array), index, 1, &v); break; }
+                    case 'B': { jbyte v = static_cast<jbyte>(reg.raw); env_->SetByteArrayRegion(static_cast<jbyteArray>(array), index, 1, &v); break; }
+                    case 'C': { jchar v = static_cast<jchar>(reg.raw); env_->SetCharArrayRegion(static_cast<jcharArray>(array), index, 1, &v); break; }
+                    case 'S': { jshort v = static_cast<jshort>(reg.raw); env_->SetShortArrayRegion(static_cast<jshortArray>(array), index, 1, &v); break; }
+                    case 'I': case 'F': { jint v = static_cast<jint>(reg.raw); env_->SetIntArrayRegion(static_cast<jintArray>(array), index, 1, &v); break; }
+                    case 'J': case 'D': { jlong v = static_cast<jlong>(reg.raw); env_->SetLongArrayRegion(static_cast<jlongArray>(array), index, 1, &v); break; }
+                    default:
+                        env_->SetObjectArrayElement(static_cast<jobjectArray>(array), index,
+                                                    reg.ref_handle);
+                        break;
+                }
+            }
+            if (jni_failed(flow)) {
+                env_->DeleteLocalRef(array);
+                return flow;
+            }
+            set_pending_ref(array);
+            pc_ += 6 + argc;
+            return Flow::kContinue;
+        }
+        default:
+            return fail_flow(Status::kInvalidOpcode);
+    }
+}
+
+Flow Runner::do_field(std::uint8_t op) noexcept {
+    using namespace shld::opcode;
+    const std::uint8_t* c = code_ + pc_;
+    if (env_ == nullptr) return fail_flow(Status::kUnsupported);
+    Flow flow;
+    const bool is_static = op == SGET || op == SPUT;
+    const bool is_get = op == IGET || op == SGET;
+    // IGET dst obj field kind / IPUT value obj field kind (7 bytes)
+    // SGET dst field kind / SPUT value field kind (6 bytes)
+    if (!need(is_static ? 6 : 7)) return fail_flow(Status::kPcOutOfBounds);
+    const std::uint8_t value_reg = c[1];
+    const std::uint8_t obj_reg = is_static ? 0 : c[2];
+    const std::uint32_t field_idx = read_u32_le(c + (is_static ? 2 : 3));
+    const std::uint8_t kind = c[is_static ? 6 - 1 : 7 - 1];
+    if (!reg_ok(value_reg) || (!is_static && !reg_ok(obj_reg))) {
+        return fail_flow(Status::kRegisterOutOfBounds);
+    }
+    const container::PoolFieldEntry* field = program_.pools.field_at(field_idx);
+    if (field == nullptr) return fail_flow(Status::kInvalidOpcode);
+    jobject obj = is_static ? nullptr : frame_.regs[obj_reg].ref_handle;
+    if (!is_static && obj == nullptr) {
+        return raise("java/lang/NullPointerException", Status::kJniException);
+    }
+    jclass cls = resolve_class(field->owner_type_idx);
+    if (cls == nullptr) {
+        if (jni_failed(flow)) return flow;
+        return fail_flow(Status::kInvalidOpcode);
+    }
+    const char* name = program_.pools.string_at(field->name_str_idx);
+    const char* desc = program_.pools.string_at(field->desc_str_idx);
+    jfieldID fid = is_static ? env_->GetStaticFieldID(cls, name, desc)
+                             : env_->GetFieldID(cls, name, desc);
+    if (fid == nullptr) {
+        if (jni_failed(flow)) return flow;
+        return fail_flow(Status::kInvalidOpcode);
+    }
+    std::uint64_t raw = frame_.regs[value_reg].raw;
+    jobject ref = frame_.regs[value_reg].ref_handle;
+#define FIELD_CASE(KIND, TYPE, GETTER, SETTER, SGETTER, SSETTER, CONVERT)                 \
+    case KIND: {                                                                          \
+        TYPE v = static_cast<TYPE>(raw);                                                  \
+        if (is_get) {                                                                     \
+            v = is_static ? env_->SGETTER(cls, fid) : env_->GETTER(obj, fid);             \
+            raw = CONVERT;                                                                \
+        } else if (is_static) {                                                           \
+            env_->SSETTER(cls, fid, v);                                                   \
+        } else {                                                                          \
+            env_->SETTER(obj, fid, v);                                                    \
+        }                                                                                 \
+        break;                                                                            \
+    }
+    switch (kind) {
+        FIELD_CASE(shld::value_kind::BOOL, jboolean, GetBooleanField, SetBooleanField,
+                   GetStaticBooleanField, SetStaticBooleanField, v)
+        FIELD_CASE(shld::value_kind::BYTE, jbyte, GetByteField, SetByteField,
+                   GetStaticByteField, SetStaticByteField,
+                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
+        FIELD_CASE(shld::value_kind::CHAR, jchar, GetCharField, SetCharField,
+                   GetStaticCharField, SetStaticCharField, v)
+        FIELD_CASE(shld::value_kind::SHORT, jshort, GetShortField, SetShortField,
+                   GetStaticShortField, SetStaticShortField,
+                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
+        FIELD_CASE(shld::value_kind::INT, jint, GetIntField, SetIntField,
+                   GetStaticIntField, SetStaticIntField,
+                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
+        FIELD_CASE(shld::value_kind::LONG, jlong, GetLongField, SetLongField,
+                   GetStaticLongField, SetStaticLongField, static_cast<std::uint64_t>(v))
+        FIELD_CASE(shld::value_kind::FLOAT, jfloat, GetFloatField, SetFloatField,
+                   GetStaticFloatField, SetStaticFloatField, bits_of(v))
+        FIELD_CASE(shld::value_kind::DOUBLE, jdouble, GetDoubleField, SetDoubleField,
+                   GetStaticDoubleField, SetStaticDoubleField, bits_of(v))
+        case shld::value_kind::OBJ: {
+            if (is_get) {
+                ref = is_static ? env_->GetStaticObjectField(cls, fid)
+                                : env_->GetObjectField(obj, fid);
+            } else if (is_static) {
+                env_->SetStaticObjectField(cls, fid, ref);
+            } else {
+                env_->SetObjectField(obj, fid, ref);
+            }
+            break;
+        }
+        default:
+            return fail_flow(Status::kInvalidOpcode);
+    }
+#undef FIELD_CASE
+    if (jni_failed(flow)) return flow;
+    if (is_get) {
+        if (kind == shld::value_kind::OBJ) {
+            store_ref(value_reg, ref);
+        } else {
+            store_scalar(value_reg, raw, kind);
+        }
+    }
+    pc_ += is_static ? 6 : 7;
+    return Flow::kContinue;
+}
+
+Flow Runner::do_invoke(std::uint8_t op) noexcept {
+    using namespace shld::opcode;
+    const std::uint8_t* c = code_ + pc_;
+    if (env_ == nullptr) return fail_flow(Status::kUnsupported);
+    Flow flow;
+    if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
+    const std::uint32_t method_idx = read_u32_le(c + 1);
+    const std::size_t argc = c[5];
+    if (!need(6 + argc)) return fail_flow(Status::kPcOutOfBounds);
+    const std::uint8_t* argv = c + 6;
+    const container::PoolMethodEntry* method = program_.pools.method_at(method_idx);
+    if (method == nullptr) return fail_flow(Status::kInvalidOpcode);
+    const std::uint8_t* kinds = program_.pools.method_param_kinds(*method);
+    if (kinds == nullptr) return fail_flow(Status::kInvalidOpcode);
+    const bool is_static = op == INVOKE_STATIC;
+    jobject receiver = nullptr;
+    std::uint32_t receiver_alias = 0;
+    if (!is_static) {
+        if (argc == 0 || !reg_ok(argv[0])) return fail_flow(Status::kInvalidOpcode);
+        receiver = frame_.regs[argv[0]].ref_handle;
+        receiver_alias = frame_.regs[argv[0]].alias_id;
+        if (receiver == nullptr &&
+            frame_.uninit_strings.count(receiver_alias) == 0) {
+            return raise("java/lang/NullPointerException", Status::kJniException);
+        }
+    }
+    std::vector<jvalue> args;
+    if (!build_args(argv, argc, is_static ? 0 : 1, kinds, method->param_count, args)) {
+        return fail_flow(Status::kInvalidOpcode);
+    }
+    const char* name = program_.pools.string_at(method->name_str_idx);
+    const char* desc = program_.pools.string_at(method->desc_str_idx);
+
+    // Delayed String construction (§4): <init> on an uninitialized
+    // String slot creates the instance and backfills alias slots.
+    if (op == INVOKE_DIRECT && receiver == nullptr && receiver_alias != 0 &&
+        frame_.uninit_strings.count(receiver_alias) != 0) {
+        jclass cls = resolve_class(method->owner_type_idx);
+        if (cls == nullptr) {
+            if (jni_failed(flow)) return flow;
+            return fail_flow(Status::kInvalidOpcode);
+        }
+        jmethodID ctor = env_->GetMethodID(cls, name, desc);
+        if (ctor == nullptr) {
+            if (jni_failed(flow)) return flow;
+            return fail_flow(Status::kInvalidOpcode);
+        }
+        jobject obj = env_->NewObjectA(cls, ctor, args.empty() ? nullptr : args.data());
+        if (jni_failed(flow)) return flow;
+        frame_.uninit_strings.erase(receiver_alias);
+        for (auto& reg : frame_.regs) {
+            if (reg.is_ref && reg.alias_id == receiver_alias) {
+                release_slot_ref(env_, reg);
+                reg.set_ref(env_->NewLocalRef(obj), receiver_alias);
+            }
+        }
+        env_->DeleteLocalRef(obj);
+        set_pending_scalar(0, shld::value_kind::VOID);
+        pc_ += 6 + argc;
+        return Flow::kContinue;
+    }
+
+    jclass cls = nullptr;
+    jmethodID mid = nullptr;
+    if (op == INVOKE_SUPER) {
+        // Anchor on the declaring class, never GetObjectClass(this).
+        jclass declaring = resolve_class(meta_.declaring_class_idx);
+        if (declaring == nullptr) {
+            if (jni_failed(flow)) return flow;
+            return fail_flow(Status::kInvalidOpcode);
+        }
+        cls = env_->GetSuperclass(declaring);
+        if (cls == nullptr) {
+            if (jni_failed(flow)) return flow;
+            return fail_flow(Status::kInvalidOpcode);
+        }
+        // Keep the superclass ref for the frame lifetime via cache
+        // under a synthetic key.
+        class_cache_[0xffffff00u + static_cast<std::uint32_t>(class_cache_.size())] = cls;
+        mid = env_->GetMethodID(cls, name, desc);
+    } else {
+        cls = resolve_class(method->owner_type_idx);
+        if (cls == nullptr) {
+            if (jni_failed(flow)) return flow;
+            return fail_flow(Status::kInvalidOpcode);
+        }
+        mid = is_static ? env_->GetStaticMethodID(cls, name, desc)
+                        : env_->GetMethodID(cls, name, desc);
+    }
+    if (mid == nullptr) {
+        if (jni_failed(flow)) return flow;
+        return fail_flow(Status::kInvalidOpcode);
+    }
+    const jvalue* argv_j = args.empty() ? nullptr : args.data();
+    const std::uint8_t ret = method->ret_kind;
+    std::uint64_t raw = 0;
+    jobject ref = nullptr;
+#define CALL_CASE(KIND, TYPE, VIRTUAL, STATIC, NONVIRTUAL, CONVERT)                       \
+    case KIND: {                                                                          \
+        TYPE v{};                                                                         \
+        if (is_static) v = env_->STATIC(cls, mid, argv_j);                                \
+        else if (op == INVOKE_DIRECT || op == INVOKE_SUPER)                               \
+            v = env_->NONVIRTUAL(receiver, cls, mid, argv_j);                             \
+        else v = env_->VIRTUAL(receiver, mid, argv_j);                                   \
+        raw = CONVERT;                                                                    \
+        break;                                                                            \
+    }
+    switch (ret) {
+        case shld::value_kind::VOID: {
+            if (is_static) env_->CallStaticVoidMethodA(cls, mid, argv_j);
+            else if (op == INVOKE_DIRECT || op == INVOKE_SUPER)
+                env_->CallNonvirtualVoidMethodA(receiver, cls, mid, argv_j);
+            else env_->CallVoidMethodA(receiver, mid, argv_j);
+            break;
+        }
+        CALL_CASE(shld::value_kind::BOOL, jboolean, CallBooleanMethodA,
+                  CallStaticBooleanMethodA, CallNonvirtualBooleanMethodA, v)
+        CALL_CASE(shld::value_kind::BYTE, jbyte, CallByteMethodA, CallStaticByteMethodA,
+                  CallNonvirtualByteMethodA,
+                  static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
+        CALL_CASE(shld::value_kind::CHAR, jchar, CallCharMethodA, CallStaticCharMethodA,
+                  CallNonvirtualCharMethodA, v)
+        CALL_CASE(shld::value_kind::SHORT, jshort, CallShortMethodA,
+                  CallStaticShortMethodA, CallNonvirtualShortMethodA,
+                  static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
+        CALL_CASE(shld::value_kind::INT, jint, CallIntMethodA, CallStaticIntMethodA,
+                  CallNonvirtualIntMethodA,
+                  static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
+        CALL_CASE(shld::value_kind::LONG, jlong, CallLongMethodA, CallStaticLongMethodA,
+                  CallNonvirtualLongMethodA, static_cast<std::uint64_t>(v))
+        CALL_CASE(shld::value_kind::FLOAT, jfloat, CallFloatMethodA,
+                  CallStaticFloatMethodA, CallNonvirtualFloatMethodA, bits_of(v))
+        CALL_CASE(shld::value_kind::DOUBLE, jdouble, CallDoubleMethodA,
+                  CallStaticDoubleMethodA, CallNonvirtualDoubleMethodA, bits_of(v))
+        case shld::value_kind::OBJ: {
+            if (is_static) ref = env_->CallStaticObjectMethodA(cls, mid, argv_j);
+            else if (op == INVOKE_DIRECT || op == INVOKE_SUPER)
+                ref = env_->CallNonvirtualObjectMethodA(receiver, cls, mid, argv_j);
+            else ref = env_->CallObjectMethodA(receiver, mid, argv_j);
+            break;
+        }
+        default:
+            return fail_flow(Status::kInvalidOpcode);
+    }
+#undef CALL_CASE
+    if (jni_failed(flow)) {
+        if (ref != nullptr) env_->DeleteLocalRef(ref);
+        return flow;
+    }
+    if (ret == shld::value_kind::OBJ) {
+        set_pending_ref(ref);
+    } else {
+        set_pending_scalar(raw, ret);
+    }
+    pc_ += 6 + argc;
+    return Flow::kContinue;
 }
 
 void throw_runtime_exception(JNIEnv* env, const char* message) noexcept {
@@ -319,20 +1494,18 @@ Status VmpInterpreter::execute(const container::VmpProgram& program,
         result.status = Status::kInvalidArgument;
         return result.status;
     }
-
     const std::size_t start_reg = meta->registers_size - meta->ins_size;
     if (arg_count > meta->ins_size || start_reg + arg_count > meta->registers_size) {
         result.status = Status::kRegisterOutOfBounds;
         return result.status;
     }
-
-    std::vector<VReg> regs(meta->registers_size);
-    FrameGuard guard(env, regs);
+    Frame frame;
+    frame.regs.resize(meta->registers_size);
     for (std::size_t i = 0; i < arg_count; ++i) {
-        regs[start_reg + i].set_i32(args[i]);
+        frame.regs[start_reg + i].set_i32(args[i]);
     }
-
-    return run_bytecode(program, *meta, regs, env, max_steps, result);
+    Runner runner(program, *meta, frame, env, max_steps, result);
+    return runner.run();
 }
 
 Status VmpInterpreter::execute_jni(JNIEnv* env,
@@ -346,102 +1519,133 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
         result.status = Status::kInvalidArgument;
         return result.status;
     }
-
     const container::MethodMeta* meta = program.methods.find_method(method_id);
-    if (meta == nullptr) {
-        result.status = Status::kInvalidMethod;
-        throw_runtime_exception(env, status_to_string(result.status));
-        return result.status;
-    }
-    if (meta->registers_size > container::kMaxVmpRegisters ||
+    if (meta == nullptr || meta->registers_size > container::kMaxVmpRegisters ||
         meta->ins_size > meta->registers_size) {
         result.status = Status::kInvalidMethod;
         throw_runtime_exception(env, status_to_string(result.status));
         return result.status;
     }
-
-    std::vector<VReg> regs(meta->registers_size);
-    FrameGuard guard(env, regs);
-
+    Frame frame;
+    frame.regs.resize(meta->registers_size);
     std::size_t reg_idx = meta->registers_size - meta->ins_size;
+    auto fail = [&](Status status, const char* message) {
+        result.status = status;
+        throw_runtime_exception(env, message);
+        // Release refs already placed in the frame.
+        Runner cleanup(program, *meta, frame, env, 0, result);
+        return status;
+    };
     if (!meta->is_static()) {
-        if (reg_idx >= regs.size()) {
-            result.status = Status::kRegisterOutOfBounds;
-            throw_runtime_exception(env, status_to_string(result.status));
-            return result.status;
+        if (reg_idx >= frame.regs.size()) {
+            return fail(Status::kRegisterOutOfBounds, "receiver slot out of bounds");
         }
-        jobject local_thiz = (thiz != nullptr) ? env->NewLocalRef(thiz) : nullptr;
-        regs[reg_idx].set_ref(local_thiz);
+        jobject local_thiz = thiz != nullptr ? env->NewLocalRef(thiz) : nullptr;
+        frame.regs[reg_idx].set_ref(local_thiz);
         ++reg_idx;
     }
-
     if (meta->param_count > 0) {
         if (args == nullptr ||
-            env->GetArrayLength(args) < static_cast<jsize>(meta->param_count)) {
-            result.status = Status::kInvalidArgument;
-            throw_runtime_exception(env, status_to_string(result.status));
-            return result.status;
+            env->GetArrayLength(args) < static_cast<jsize>(meta->param_count) ||
+            meta->param_kinds_rel_off + meta->param_count >
+                program.methods.param_kinds.size()) {
+            return fail(Status::kInvalidArgument, "argument array too short");
         }
-
-        jclass int_cls = env->FindClass("java/lang/Integer");
-        jmethodID int_val_mid =
-            (int_cls != nullptr) ? env->GetMethodID(int_cls, "intValue", "()I") : nullptr;
-        if (int_cls != nullptr) {
-            env->DeleteLocalRef(int_cls);
-        }
-        if (env->ExceptionCheck() == JNI_TRUE || int_val_mid == nullptr) {
-            result.status = Status::kJniException;
-            return result.status;
-        }
-
+        struct Unbox {
+            const char* wrapper;
+            const char* method;
+            const char* sig;
+        };
+        static const Unbox kUnbox[] = {
+            {nullptr, nullptr, nullptr},                       // OBJ
+            {"java/lang/Boolean", "booleanValue", "()Z"},      // BOOL
+            {"java/lang/Byte", "byteValue", "()B"},            // BYTE
+            {"java/lang/Character", "charValue", "()C"},       // CHAR
+            {"java/lang/Short", "shortValue", "()S"},          // SHORT
+            {"java/lang/Integer", "intValue", "()I"},          // INT
+            {"java/lang/Long", "longValue", "()J"},            // LONG
+            {"java/lang/Float", "floatValue", "()F"},          // FLOAT
+            {"java/lang/Double", "doubleValue", "()D"},        // DOUBLE
+            {nullptr, nullptr, nullptr},                       // VOID
+        };
         for (std::uint8_t i = 0; i < meta->param_count; ++i) {
-            if (reg_idx >= regs.size()) {
-                result.status = Status::kRegisterOutOfBounds;
-                throw_runtime_exception(env, status_to_string(result.status));
-                return result.status;
-            }
             const std::uint8_t kind =
                 program.methods.param_kinds[meta->param_kinds_rel_off + i];
+            const bool wide = kind == shld::value_kind::LONG ||
+                              kind == shld::value_kind::DOUBLE;
+            if (reg_idx + (wide ? 2 : 1) > frame.regs.size() || kind > shld::value_kind::DOUBLE) {
+                return fail(Status::kRegisterOutOfBounds, "parameter slot out of bounds");
+            }
             jobject boxed = env->GetObjectArrayElement(args, static_cast<jsize>(i));
             if (env->ExceptionCheck() == JNI_TRUE) {
-                if (boxed != nullptr) {
-                    env->DeleteLocalRef(boxed);
-                }
+                if (boxed != nullptr) env->DeleteLocalRef(boxed);
                 result.status = Status::kJniException;
+                Runner cleanup(program, *meta, frame, env, 0, result);
                 return result.status;
             }
-            if (kind == shld::value_kind::INT || kind == shld::value_kind::BOOL ||
-                kind == shld::value_kind::BYTE || kind == shld::value_kind::CHAR ||
-                kind == shld::value_kind::SHORT) {
-                if (boxed == nullptr) {
-                    result.status = Status::kInvalidArgument;
-                    throw_runtime_exception(env, "null boxed primitive argument");
-                    return result.status;
-                }
-                const jint val = env->CallIntMethodA(boxed, int_val_mid, nullptr);
+            if (kind == shld::value_kind::OBJ) {
+                frame.regs[reg_idx].set_ref(boxed);
+                ++reg_idx;
+                continue;
+            }
+            if (boxed == nullptr) {
+                return fail(Status::kInvalidArgument, "null boxed primitive argument");
+            }
+            const Unbox& unbox = kUnbox[kind];
+            jclass wrapper = env->FindClass(unbox.wrapper);
+            jmethodID mid = wrapper != nullptr
+                                ? env->GetMethodID(wrapper, unbox.method, unbox.sig)
+                                : nullptr;
+            if (wrapper != nullptr) env->DeleteLocalRef(wrapper);
+            if (mid == nullptr || env->ExceptionCheck() == JNI_TRUE) {
                 env->DeleteLocalRef(boxed);
-                if (env->ExceptionCheck() == JNI_TRUE) {
-                    result.status = Status::kJniException;
-                    return result.status;
-                }
-                regs[reg_idx].set_i32(val);
-                ++reg_idx;
-            } else if (kind == shld::value_kind::OBJ) {
-                regs[reg_idx].set_ref(boxed);
-                ++reg_idx;
-            } else {
-                if (boxed != nullptr) {
-                    env->DeleteLocalRef(boxed);
-                }
-                result.status = Status::kInvalidArgument;
-                throw_runtime_exception(env, "unsupported M1.1 parameter kind");
+                result.status = Status::kJniException;
+                Runner cleanup(program, *meta, frame, env, 0, result);
                 return result.status;
             }
+            std::uint64_t raw = 0;
+            switch (kind) {
+                case shld::value_kind::BOOL:
+                    raw = env->CallBooleanMethodA(boxed, mid, nullptr);
+                    break;
+                case shld::value_kind::BYTE:
+                    raw = static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                        env->CallByteMethodA(boxed, mid, nullptr)));
+                    break;
+                case shld::value_kind::CHAR:
+                    raw = env->CallCharMethodA(boxed, mid, nullptr);
+                    break;
+                case shld::value_kind::SHORT:
+                    raw = static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                        env->CallShortMethodA(boxed, mid, nullptr)));
+                    break;
+                case shld::value_kind::INT:
+                    raw = static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                        env->CallIntMethodA(boxed, mid, nullptr)));
+                    break;
+                case shld::value_kind::LONG:
+                    raw = static_cast<std::uint64_t>(env->CallLongMethodA(boxed, mid, nullptr));
+                    break;
+                case shld::value_kind::FLOAT:
+                    raw = bits_of(env->CallFloatMethodA(boxed, mid, nullptr));
+                    break;
+                default:  // DOUBLE
+                    raw = bits_of(env->CallDoubleMethodA(boxed, mid, nullptr));
+                    break;
+            }
+            env->DeleteLocalRef(boxed);
+            if (env->ExceptionCheck() == JNI_TRUE) {
+                result.status = Status::kJniException;
+                Runner cleanup(program, *meta, frame, env, 0, result);
+                return result.status;
+            }
+            frame.regs[reg_idx].set_raw(raw, kind);
+            reg_idx += wide ? 2 : 1;
         }
     }
-
-    const Status exec_status = run_bytecode(program, *meta, regs, env, max_steps, result);
-    if (exec_status != Status::kOk) {
+    Runner runner(program, *meta, frame, env, max_steps, result);
+    const Status exec_status = runner.run();
+    if (exec_status != Status::kOk && env->ExceptionCheck() != JNI_TRUE) {
         throw_runtime_exception(env, status_to_string(exec_status));
     }
     return exec_status;

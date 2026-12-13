@@ -2,6 +2,7 @@
 
 #include <jni.h>
 
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -21,6 +22,11 @@ struct MockClassObject : _jclass {
 
 struct MockObjectArray : _jobjectArray {
     std::vector<jobject> elements;
+};
+
+struct MockPrimArray : _jobjectArray {
+    std::vector<jobject> elements;
+    std::vector<std::uint8_t> bytes;
 };
 
 struct MockJniState {
@@ -128,7 +134,10 @@ inline jmethodID get_method_id(JNIEnv* /*env*/, jclass clazz, const char* name, 
         sig != nullptr && std::strcmp(sig, "()I") == 0) {
         return int_value_method_id();
     }
-    return nullptr;
+    static int dummy_tag = 2;
+    (void)name;
+    (void)sig;
+    return reinterpret_cast<_jmethodID*>(&dummy_tag);
 }
 
 inline jint call_int_method_a(JNIEnv* /*env*/, jobject obj, jmethodID method_id, const jvalue* /*args*/) {
@@ -160,6 +169,29 @@ inline jobject get_object_array_element(JNIEnv* /*env*/, jobjectArray array, jsi
     return new_local_ref(nullptr, elem);
 }
 
+
+inline jobject make_owned_object() {
+    auto* st = mock_state_slot();
+    auto obj = std::make_unique<_jobject>();
+    jobject ptr = obj.get();
+    st->owned_objects.push_back(std::move(obj));
+    ++st->live_local_refs;
+    ++st->total_local_refs_created;
+    return ptr;
+}
+
+inline jobjectArray make_mock_array(jsize length, std::size_t elem_bytes) {
+    auto* st = mock_state_slot();
+    auto arr = std::make_unique<MockPrimArray>();
+    arr->elements.assign(length > 0 ? static_cast<std::size_t>(length) : 0, nullptr);
+    arr->bytes.assign(arr->elements.size() * elem_bytes, 0);
+    jobjectArray ptr = arr.get();
+    st->owned_objects.push_back(std::move(arr));
+    ++st->live_local_refs;
+    ++st->total_local_refs_created;
+    return ptr;
+}
+
 inline jint register_natives(JNIEnv* /*env*/,
                              jclass /*clazz*/,
                              const JNINativeMethod* methods,
@@ -177,23 +209,248 @@ class MockJniHarness final {
 public:
     MockJniHarness() noexcept {
         mock_state_slot() = &state;
-        jni_table = {
-            detail::find_class,
-            detail::get_superclass,
-            detail::throw_new,
-            detail::exception_occurred,
-            detail::exception_check,
-            detail::exception_clear,
-            detail::new_global_ref,
-            detail::delete_global_ref,
-            detail::new_local_ref,
-            detail::delete_local_ref,
-            detail::is_same_object,
-            detail::get_method_id,
-            detail::call_int_method_a,
-            detail::get_array_length,
-            detail::get_object_array_element,
-            detail::register_natives,
+        jni_table.FindClass = detail::find_class;
+        jni_table.GetSuperclass = detail::get_superclass;
+        jni_table.ThrowNew = detail::throw_new;
+        jni_table.ExceptionOccurred = detail::exception_occurred;
+        jni_table.ExceptionCheck = detail::exception_check;
+        jni_table.ExceptionClear = detail::exception_clear;
+        jni_table.NewGlobalRef = detail::new_global_ref;
+        jni_table.DeleteGlobalRef = detail::delete_global_ref;
+        jni_table.NewLocalRef = detail::new_local_ref;
+        jni_table.DeleteLocalRef = detail::delete_local_ref;
+        jni_table.IsSameObject = detail::is_same_object;
+        jni_table.GetMethodID = detail::get_method_id;
+        jni_table.CallIntMethodA = detail::call_int_method_a;
+        jni_table.GetArrayLength = detail::get_array_length;
+        jni_table.GetObjectArrayElement = detail::get_object_array_element;
+        jni_table.RegisterNatives = detail::register_natives;
+        jni_table.Throw = [](JNIEnv*, jthrowable) -> jint { mock_state_slot()->has_exception = true; return 0; };
+        jni_table.IsInstanceOf = [](JNIEnv*, jobject obj, jclass) -> jboolean { return obj != nullptr ? JNI_TRUE : JNI_FALSE; };
+        jni_table.GetObjectClass = [](JNIEnv* env, jobject) -> jclass { return detail::find_class(env, "java/lang/Object"); };
+        jni_table.AllocObject = [](JNIEnv*, jclass) -> jobject { return detail::make_owned_object(); };
+        jni_table.NewObjectA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jobject { return detail::make_owned_object(); };
+        jni_table.GetStaticMethodID = [](JNIEnv*, jclass, const char*, const char*) -> jmethodID { static int tag = 3; return reinterpret_cast<_jmethodID*>(&tag); };
+        jni_table.GetFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { static int tag = 4; return reinterpret_cast<_jfieldID*>(&tag); };
+        jni_table.GetStaticFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { static int tag = 5; return reinterpret_cast<_jfieldID*>(&tag); };
+        jni_table.NewStringUTF = [](JNIEnv*, const char*) -> jstring { return static_cast<jstring>(detail::make_owned_object()); };
+        jni_table.NewObjectArray = [](JNIEnv*, jsize length, jclass, jobject) -> jobjectArray { return detail::make_mock_array(length, 0); };
+        jni_table.SetObjectArrayElement = [](JNIEnv*, jobjectArray array, jsize index, jobject value) {
+            auto* arr = static_cast<MockObjectArray*>(array);
+            if (arr != nullptr && index >= 0 &&
+                static_cast<std::size_t>(index) < arr->elements.size()) {
+                arr->elements[static_cast<std::size_t>(index)] = value;
+            }
+        };
+        jni_table.MonitorEnter = [](JNIEnv*, jobject) -> jint { return 0; };
+        jni_table.MonitorExit = [](JNIEnv*, jobject) -> jint { return 0; };
+        jni_table.GetByteArrayRegion = [](JNIEnv*, jbyteArray array, jsize start, jsize len, jbyte* buf) {
+            auto* arr = reinterpret_cast<MockPrimArray*>(array);
+            if (arr != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) <= arr->bytes.size()) {
+                std::memcpy(buf, arr->bytes.data() + start, static_cast<std::size_t>(len));
+            }
+        };
+        jni_table.CallVoidMethodA = [](JNIEnv*, jobject, jmethodID, const jvalue*) {};
+        jni_table.CallStaticVoidMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) {};
+        jni_table.CallNonvirtualVoidMethodA = [](JNIEnv*, jobject, jclass, jmethodID, const jvalue*) {};
+        jni_table.CallBooleanMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jboolean { return obj != nullptr ? static_cast<jboolean>(static_cast<MockIntObject*>(obj)->value) : jboolean{}; };
+        jni_table.CallStaticBooleanMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jboolean { return jboolean{}; };
+        jni_table.CallNonvirtualBooleanMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jboolean { return obj != nullptr ? static_cast<jboolean>(static_cast<MockIntObject*>(obj)->value) : jboolean{}; };
+        jni_table.CallByteMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jbyte { return obj != nullptr ? static_cast<jbyte>(static_cast<MockIntObject*>(obj)->value) : jbyte{}; };
+        jni_table.CallStaticByteMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jbyte { return jbyte{}; };
+        jni_table.CallNonvirtualByteMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jbyte { return obj != nullptr ? static_cast<jbyte>(static_cast<MockIntObject*>(obj)->value) : jbyte{}; };
+        jni_table.CallCharMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jchar { return obj != nullptr ? static_cast<jchar>(static_cast<MockIntObject*>(obj)->value) : jchar{}; };
+        jni_table.CallStaticCharMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jchar { return jchar{}; };
+        jni_table.CallNonvirtualCharMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jchar { return obj != nullptr ? static_cast<jchar>(static_cast<MockIntObject*>(obj)->value) : jchar{}; };
+        jni_table.CallShortMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jshort { return obj != nullptr ? static_cast<jshort>(static_cast<MockIntObject*>(obj)->value) : jshort{}; };
+        jni_table.CallStaticShortMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jshort { return jshort{}; };
+        jni_table.CallNonvirtualShortMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jshort { return obj != nullptr ? static_cast<jshort>(static_cast<MockIntObject*>(obj)->value) : jshort{}; };
+        jni_table.CallStaticIntMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jint { return jint{}; };
+        jni_table.CallNonvirtualIntMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jint { return obj != nullptr ? static_cast<jint>(static_cast<MockIntObject*>(obj)->value) : jint{}; };
+        jni_table.CallLongMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jlong { return obj != nullptr ? static_cast<jlong>(static_cast<MockIntObject*>(obj)->value) : jlong{}; };
+        jni_table.CallStaticLongMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jlong { return jlong{}; };
+        jni_table.CallNonvirtualLongMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jlong { return obj != nullptr ? static_cast<jlong>(static_cast<MockIntObject*>(obj)->value) : jlong{}; };
+        jni_table.CallFloatMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jfloat { return obj != nullptr ? static_cast<jfloat>(static_cast<MockIntObject*>(obj)->value) : jfloat{}; };
+        jni_table.CallStaticFloatMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jfloat { return jfloat{}; };
+        jni_table.CallNonvirtualFloatMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jfloat { return obj != nullptr ? static_cast<jfloat>(static_cast<MockIntObject*>(obj)->value) : jfloat{}; };
+        jni_table.CallDoubleMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jdouble { return obj != nullptr ? static_cast<jdouble>(static_cast<MockIntObject*>(obj)->value) : jdouble{}; };
+        jni_table.CallStaticDoubleMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jdouble { return jdouble{}; };
+        jni_table.CallNonvirtualDoubleMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jdouble { return obj != nullptr ? static_cast<jdouble>(static_cast<MockIntObject*>(obj)->value) : jdouble{}; };
+        jni_table.CallObjectMethodA = [](JNIEnv*, jobject, jmethodID, const jvalue*) -> jobject { return nullptr; };
+        jni_table.CallStaticObjectMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jobject { return nullptr; };
+        jni_table.CallNonvirtualObjectMethodA = [](JNIEnv*, jobject, jclass, jmethodID, const jvalue*) -> jobject { return nullptr; };
+        jni_table.GetBooleanField = [](JNIEnv*, jobject, jfieldID) -> jboolean { return jboolean{}; };
+        jni_table.SetBooleanField = [](JNIEnv*, jobject, jfieldID, jboolean) {};
+        jni_table.GetStaticBooleanField = [](JNIEnv*, jclass, jfieldID) -> jboolean { return jboolean{}; };
+        jni_table.SetStaticBooleanField = [](JNIEnv*, jclass, jfieldID, jboolean) {};
+        jni_table.GetByteField = [](JNIEnv*, jobject, jfieldID) -> jbyte { return jbyte{}; };
+        jni_table.SetByteField = [](JNIEnv*, jobject, jfieldID, jbyte) {};
+        jni_table.GetStaticByteField = [](JNIEnv*, jclass, jfieldID) -> jbyte { return jbyte{}; };
+        jni_table.SetStaticByteField = [](JNIEnv*, jclass, jfieldID, jbyte) {};
+        jni_table.GetCharField = [](JNIEnv*, jobject, jfieldID) -> jchar { return jchar{}; };
+        jni_table.SetCharField = [](JNIEnv*, jobject, jfieldID, jchar) {};
+        jni_table.GetStaticCharField = [](JNIEnv*, jclass, jfieldID) -> jchar { return jchar{}; };
+        jni_table.SetStaticCharField = [](JNIEnv*, jclass, jfieldID, jchar) {};
+        jni_table.GetShortField = [](JNIEnv*, jobject, jfieldID) -> jshort { return jshort{}; };
+        jni_table.SetShortField = [](JNIEnv*, jobject, jfieldID, jshort) {};
+        jni_table.GetStaticShortField = [](JNIEnv*, jclass, jfieldID) -> jshort { return jshort{}; };
+        jni_table.SetStaticShortField = [](JNIEnv*, jclass, jfieldID, jshort) {};
+        jni_table.GetIntField = [](JNIEnv*, jobject, jfieldID) -> jint { return jint{}; };
+        jni_table.SetIntField = [](JNIEnv*, jobject, jfieldID, jint) {};
+        jni_table.GetStaticIntField = [](JNIEnv*, jclass, jfieldID) -> jint { return jint{}; };
+        jni_table.SetStaticIntField = [](JNIEnv*, jclass, jfieldID, jint) {};
+        jni_table.GetLongField = [](JNIEnv*, jobject, jfieldID) -> jlong { return jlong{}; };
+        jni_table.SetLongField = [](JNIEnv*, jobject, jfieldID, jlong) {};
+        jni_table.GetStaticLongField = [](JNIEnv*, jclass, jfieldID) -> jlong { return jlong{}; };
+        jni_table.SetStaticLongField = [](JNIEnv*, jclass, jfieldID, jlong) {};
+        jni_table.GetFloatField = [](JNIEnv*, jobject, jfieldID) -> jfloat { return jfloat{}; };
+        jni_table.SetFloatField = [](JNIEnv*, jobject, jfieldID, jfloat) {};
+        jni_table.GetStaticFloatField = [](JNIEnv*, jclass, jfieldID) -> jfloat { return jfloat{}; };
+        jni_table.SetStaticFloatField = [](JNIEnv*, jclass, jfieldID, jfloat) {};
+        jni_table.GetDoubleField = [](JNIEnv*, jobject, jfieldID) -> jdouble { return jdouble{}; };
+        jni_table.SetDoubleField = [](JNIEnv*, jobject, jfieldID, jdouble) {};
+        jni_table.GetStaticDoubleField = [](JNIEnv*, jclass, jfieldID) -> jdouble { return jdouble{}; };
+        jni_table.SetStaticDoubleField = [](JNIEnv*, jclass, jfieldID, jdouble) {};
+        jni_table.GetObjectField = [](JNIEnv*, jobject, jfieldID) -> jobject { return nullptr; };
+        jni_table.SetObjectField = [](JNIEnv*, jobject, jfieldID, jobject) {};
+        jni_table.GetStaticObjectField = [](JNIEnv*, jclass, jfieldID) -> jobject { return nullptr; };
+        jni_table.SetStaticObjectField = [](JNIEnv*, jclass, jfieldID, jobject) {};
+        jni_table.NewBooleanArray = [](JNIEnv*, jsize length) -> jbooleanArray { return reinterpret_cast<jbooleanArray>(detail::make_mock_array(length, 1)); };
+        jni_table.GetBooleanArrayRegion = [](JNIEnv*, jbooleanArray array, jsize start, jsize len, jboolean* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 1 <= a->bytes.size()) {
+                std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 1,
+                            static_cast<std::size_t>(len) * 1);
+            }
+        };
+        jni_table.SetBooleanArrayRegion = [](JNIEnv*, jbooleanArray array, jsize start, jsize len, const jboolean* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 1 <= a->bytes.size()) {
+                std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 1, buf,
+                            static_cast<std::size_t>(len) * 1);
+            }
+        };
+        jni_table.NewByteArray = [](JNIEnv*, jsize length) -> jbyteArray { return reinterpret_cast<jbyteArray>(detail::make_mock_array(length, 1)); };
+        jni_table.GetByteArrayRegion = [](JNIEnv*, jbyteArray array, jsize start, jsize len, jbyte* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 1 <= a->bytes.size()) {
+                std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 1,
+                            static_cast<std::size_t>(len) * 1);
+            }
+        };
+        jni_table.SetByteArrayRegion = [](JNIEnv*, jbyteArray array, jsize start, jsize len, const jbyte* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 1 <= a->bytes.size()) {
+                std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 1, buf,
+                            static_cast<std::size_t>(len) * 1);
+            }
+        };
+        jni_table.NewCharArray = [](JNIEnv*, jsize length) -> jcharArray { return reinterpret_cast<jcharArray>(detail::make_mock_array(length, 2)); };
+        jni_table.GetCharArrayRegion = [](JNIEnv*, jcharArray array, jsize start, jsize len, jchar* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 2 <= a->bytes.size()) {
+                std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 2,
+                            static_cast<std::size_t>(len) * 2);
+            }
+        };
+        jni_table.SetCharArrayRegion = [](JNIEnv*, jcharArray array, jsize start, jsize len, const jchar* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 2 <= a->bytes.size()) {
+                std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 2, buf,
+                            static_cast<std::size_t>(len) * 2);
+            }
+        };
+        jni_table.NewShortArray = [](JNIEnv*, jsize length) -> jshortArray { return reinterpret_cast<jshortArray>(detail::make_mock_array(length, 2)); };
+        jni_table.GetShortArrayRegion = [](JNIEnv*, jshortArray array, jsize start, jsize len, jshort* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 2 <= a->bytes.size()) {
+                std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 2,
+                            static_cast<std::size_t>(len) * 2);
+            }
+        };
+        jni_table.SetShortArrayRegion = [](JNIEnv*, jshortArray array, jsize start, jsize len, const jshort* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 2 <= a->bytes.size()) {
+                std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 2, buf,
+                            static_cast<std::size_t>(len) * 2);
+            }
+        };
+        jni_table.NewIntArray = [](JNIEnv*, jsize length) -> jintArray { return reinterpret_cast<jintArray>(detail::make_mock_array(length, 4)); };
+        jni_table.GetIntArrayRegion = [](JNIEnv*, jintArray array, jsize start, jsize len, jint* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 4 <= a->bytes.size()) {
+                std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 4,
+                            static_cast<std::size_t>(len) * 4);
+            }
+        };
+        jni_table.SetIntArrayRegion = [](JNIEnv*, jintArray array, jsize start, jsize len, const jint* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 4 <= a->bytes.size()) {
+                std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 4, buf,
+                            static_cast<std::size_t>(len) * 4);
+            }
+        };
+        jni_table.NewLongArray = [](JNIEnv*, jsize length) -> jlongArray { return reinterpret_cast<jlongArray>(detail::make_mock_array(length, 8)); };
+        jni_table.GetLongArrayRegion = [](JNIEnv*, jlongArray array, jsize start, jsize len, jlong* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 8 <= a->bytes.size()) {
+                std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 8,
+                            static_cast<std::size_t>(len) * 8);
+            }
+        };
+        jni_table.SetLongArrayRegion = [](JNIEnv*, jlongArray array, jsize start, jsize len, const jlong* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 8 <= a->bytes.size()) {
+                std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 8, buf,
+                            static_cast<std::size_t>(len) * 8);
+            }
+        };
+        jni_table.NewFloatArray = [](JNIEnv*, jsize length) -> jfloatArray { return reinterpret_cast<jfloatArray>(detail::make_mock_array(length, 4)); };
+        jni_table.GetFloatArrayRegion = [](JNIEnv*, jfloatArray array, jsize start, jsize len, jfloat* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 4 <= a->bytes.size()) {
+                std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 4,
+                            static_cast<std::size_t>(len) * 4);
+            }
+        };
+        jni_table.SetFloatArrayRegion = [](JNIEnv*, jfloatArray array, jsize start, jsize len, const jfloat* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 4 <= a->bytes.size()) {
+                std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 4, buf,
+                            static_cast<std::size_t>(len) * 4);
+            }
+        };
+        jni_table.NewDoubleArray = [](JNIEnv*, jsize length) -> jdoubleArray { return reinterpret_cast<jdoubleArray>(detail::make_mock_array(length, 8)); };
+        jni_table.GetDoubleArrayRegion = [](JNIEnv*, jdoubleArray array, jsize start, jsize len, jdouble* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 8 <= a->bytes.size()) {
+                std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 8,
+                            static_cast<std::size_t>(len) * 8);
+            }
+        };
+        jni_table.SetDoubleArrayRegion = [](JNIEnv*, jdoubleArray array, jsize start, jsize len, const jdouble* buf) {
+            auto* a = reinterpret_cast<MockPrimArray*>(array);
+            if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
+                static_cast<std::size_t>(start + len) * 8 <= a->bytes.size()) {
+                std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 8, buf,
+                            static_cast<std::size_t>(len) * 8);
+            }
         };
         env.functions = &jni_table;
 

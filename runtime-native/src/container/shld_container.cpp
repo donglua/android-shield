@@ -37,41 +37,107 @@ Status parse_isa_section(const DecryptedSection& section, VmpIsaTable& out) noex
     return Status::kOk;
 }
 
-Status parse_pools_section(const DecryptedSection& section, VmpPoolsHeader& out) noexcept {
+Status parse_pools_section(const DecryptedSection& section, VmpPools& out) noexcept {
     const auto& bytes = section.plaintext;
     if (bytes.size() < kPoolHeaderSize) {
         return Status::kInvalidSection;
     }
     const std::uint8_t* p = bytes.data();
-    out.string_count = read_u32_le(p + 0);
-    out.type_count = read_u32_le(p + 4);
-    out.field_count = read_u32_le(p + 8);
-    out.method_count = read_u32_le(p + 12);
-    out.string_tbl_off = read_u32_le(p + 16);
-    out.type_tbl_off = read_u32_le(p + 20);
-    out.field_tbl_off = read_u32_le(p + 24);
-    out.method_tbl_off = read_u32_le(p + 28);
-    out.param_kinds_off = read_u32_le(p + 32);
-    out.param_kinds_len = read_u32_le(p + 36);
-    out.str_blob_off = read_u32_le(p + 40);
-    out.str_blob_len = read_u32_le(p + 44);
+    VmpPoolsHeader& h = out.header;
+    h.string_count = read_u32_le(p + 0);
+    h.type_count = read_u32_le(p + 4);
+    h.field_count = read_u32_le(p + 8);
+    h.method_count = read_u32_le(p + 12);
+    h.string_tbl_off = read_u32_le(p + 16);
+    h.type_tbl_off = read_u32_le(p + 20);
+    h.field_tbl_off = read_u32_le(p + 24);
+    h.method_tbl_off = read_u32_le(p + 28);
+    h.param_kinds_off = read_u32_le(p + 32);
+    h.param_kinds_len = read_u32_le(p + 36);
+    h.str_blob_off = read_u32_le(p + 40);
+    h.str_blob_len = read_u32_le(p + 44);
 
-    if (out.string_tbl_off < kPoolHeaderSize || out.type_tbl_off < kPoolHeaderSize ||
-        out.field_tbl_off < kPoolHeaderSize || out.method_tbl_off < kPoolHeaderSize ||
-        out.param_kinds_off < kPoolHeaderSize || out.str_blob_off < kPoolHeaderSize) {
+    if (h.string_tbl_off < kPoolHeaderSize || h.type_tbl_off < kPoolHeaderSize ||
+        h.field_tbl_off < kPoolHeaderSize || h.method_tbl_off < kPoolHeaderSize ||
+        h.param_kinds_off < kPoolHeaderSize || h.str_blob_off < kPoolHeaderSize) {
         return Status::kInvalidSection;
     }
-    if (!checked_range(out.string_tbl_off, static_cast<std::size_t>(out.string_count) * 8u,
+    if (!checked_range(h.string_tbl_off, static_cast<std::size_t>(h.string_count) * 8u,
                        bytes.size()) ||
-        !checked_range(out.type_tbl_off, static_cast<std::size_t>(out.type_count) * 8u,
+        !checked_range(h.type_tbl_off, static_cast<std::size_t>(h.type_count) * 8u,
                        bytes.size()) ||
-        !checked_range(out.field_tbl_off, static_cast<std::size_t>(out.field_count) * 16u,
+        !checked_range(h.field_tbl_off, static_cast<std::size_t>(h.field_count) * 16u,
                        bytes.size()) ||
-        !checked_range(out.method_tbl_off, static_cast<std::size_t>(out.method_count) * 24u,
+        !checked_range(h.method_tbl_off, static_cast<std::size_t>(h.method_count) * 24u,
                        bytes.size()) ||
-        !checked_range(out.param_kinds_off, out.param_kinds_len, bytes.size()) ||
-        !checked_range(out.str_blob_off, out.str_blob_len, bytes.size())) {
+        !checked_range(h.param_kinds_off, h.param_kinds_len, bytes.size()) ||
+        !checked_range(h.str_blob_off, h.str_blob_len, bytes.size())) {
         return Status::kInvalidSection;
+    }
+
+    out.plaintext = bytes;
+    out.strings.clear();
+    out.strings.reserve(h.string_count);
+    for (std::uint32_t i = 0; i < h.string_count; ++i) {
+        const std::uint8_t* e = p + h.string_tbl_off + static_cast<std::size_t>(i) * 8u;
+        PoolStringEntry entry;
+        entry.blob_off = read_u32_le(e + 0);
+        entry.byte_len = read_u32_le(e + 4);
+        // Each string is followed by a NUL terminator inside the blob.
+        if (!checked_range(entry.blob_off, static_cast<std::size_t>(entry.byte_len) + 1u,
+                           h.str_blob_len) ||
+            bytes[h.str_blob_off + entry.blob_off + entry.byte_len] != 0) {
+            return Status::kInvalidSection;
+        }
+        out.strings.push_back(entry);
+    }
+    out.types.clear();
+    out.types.reserve(h.type_count);
+    for (std::uint32_t i = 0; i < h.type_count; ++i) {
+        const std::uint8_t* e = p + h.type_tbl_off + static_cast<std::size_t>(i) * 8u;
+        PoolTypeEntry entry;
+        entry.desc_str_idx = read_u32_le(e + 0);
+        entry.findclass_str_idx = read_u32_le(e + 4);
+        if (entry.desc_str_idx >= h.string_count ||
+            entry.findclass_str_idx >= h.string_count) {
+            return Status::kInvalidSection;
+        }
+        out.types.push_back(entry);
+    }
+    out.fields.clear();
+    out.fields.reserve(h.field_count);
+    for (std::uint32_t i = 0; i < h.field_count; ++i) {
+        const std::uint8_t* e = p + h.field_tbl_off + static_cast<std::size_t>(i) * 16u;
+        PoolFieldEntry entry;
+        entry.owner_type_idx = read_u32_le(e + 0);
+        entry.name_str_idx = read_u32_le(e + 4);
+        entry.desc_str_idx = read_u32_le(e + 8);
+        entry.flags = read_u16_le(e + 12);
+        entry.value_kind = e[14];
+        if (entry.owner_type_idx >= h.type_count || entry.name_str_idx >= h.string_count ||
+            entry.desc_str_idx >= h.string_count) {
+            return Status::kInvalidSection;
+        }
+        out.fields.push_back(entry);
+    }
+    out.methods.clear();
+    out.methods.reserve(h.method_count);
+    for (std::uint32_t i = 0; i < h.method_count; ++i) {
+        const std::uint8_t* e = p + h.method_tbl_off + static_cast<std::size_t>(i) * 24u;
+        PoolMethodEntry entry;
+        entry.owner_type_idx = read_u32_le(e + 0);
+        entry.name_str_idx = read_u32_le(e + 4);
+        entry.desc_str_idx = read_u32_le(e + 8);
+        entry.param_kinds_rel_off = read_u32_le(e + 12);
+        entry.flags = read_u16_le(e + 16);
+        entry.ret_kind = e[18];
+        entry.param_count = e[19];
+        if (entry.owner_type_idx >= h.type_count || entry.name_str_idx >= h.string_count ||
+            entry.desc_str_idx >= h.string_count ||
+            !checked_range(entry.param_kinds_rel_off, entry.param_count, h.param_kinds_len)) {
+            return Status::kInvalidSection;
+        }
+        out.methods.push_back(entry);
     }
     return Status::kOk;
 }
