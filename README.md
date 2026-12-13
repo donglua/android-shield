@@ -41,7 +41,7 @@ android-shield/
 
 ## 当前状态
 
-已完成 Phase 1 里程碑 1.1：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换、基础 `VReg` / 算术 / 比较 / 分支解释器、桌面端 Mock JNI CTest 与跨语言 Golden 校验；`vmp-bridge.dex`、双 ABI `.so` 预编译以及 `protect`、`inspect`、`verify` 等加固流水线将在后续里程碑实现。
+主机端流水线已打通：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换；DEX 解析、规则匹配与资格判定、CFG/类型推断、VMP IR 降级与 SHLD 发射、Stub 生成、索引重映射与 DEX 序列化；APK 工作区装载、确定性对齐重打包、PEM/JKS 密钥库、v2/v3 签名与自检；`shield-cli protect` / `inspect` / `verify` 已串联并有构造夹具端到端测试。尚未完成：`vmp-bridge.dex` 与双 ABI `libshield.so` 预编译（注入点已预留，未提供时报告会明确标注）、PKCS#12 密钥库、真实样本 APK 与 `apksigner` 交叉校验、真机安装验证。
 
 ## 本地构建检查
 
