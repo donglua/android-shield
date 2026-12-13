@@ -1,0 +1,221 @@
+// Fixture source for vmp_fixture2.b64.txt (DEX v038).
+// Generated with: javac 21.0.12.1 (OpenJDK) --release 8, then
+// D8 8.5.35 (com.android.tools.r8.D8) --min-api 26.
+// Expected values in vmp_ref tests were captured by running the
+// same source on OpenJDK 21.0.12.1 (JVM), not hand-computed.
+package y;
+public class Fixture2 {
+    public static float sf; public static double sd; public static boolean sb;
+    public static byte sby; public static char sc; public static short ssh;
+    public static long sl; public static String sstr; public static int si = 11;
+    public float f; public double d; public boolean b; public byte by;
+    public char c; public short s; public long l; public String str; public int i;
+    public Fixture2() { i = 5; str = "init"; }
+    public interface Greeter { int greet(int n); default int twice(int n) { return greet(n) * 2; } }
+    public static class Impl implements Greeter { public int greet(int n) { return n + 100; } }
+    public static class Base { public int who() { return 1; } }
+    public static class Sub extends Base { public int who() { return 2; } public int viaSuper() { return super.who() + 10; } }
+    public static class MyExc extends RuntimeException { public MyExc(String m) { super(m); } }
+
+    public static int fieldBits() {
+        Fixture2 h = new Fixture2();
+        h.f = Float.intBitsToFloat(0x7fc00001); sf = -0.0f;
+        h.d = -0.0; sd = Double.longBitsToDouble(0x7ff8000000000001L);
+        int r = 0;
+        if (Float.floatToRawIntBits(h.f) == 0x7fc00001) r += 1;
+        if (Float.floatToRawIntBits(sf) == 0x80000000) r += 2;
+        if (Double.doubleToRawLongBits(h.d) == 0x8000000000000000L) r += 4;
+        if (Double.doubleToRawLongBits(sd) == 0x7ff8000000000001L) r += 8;
+        float[] fa = new float[1]; fa[0] = h.f;
+        double[] da = new double[1]; da[0] = sd;
+        if (Float.floatToRawIntBits(fa[0]) == 0x7fc00001) r += 16;
+        if (Double.doubleToRawLongBits(da[0]) == 0x7ff8000000000001L) r += 32;
+        return r;
+    }
+    public static int fieldKinds() {
+        Fixture2 h = new Fixture2();
+        h.b = true; h.by = -3; h.c = 'Z'; h.s = -300; h.l = 1234567890123L; h.i += si;
+        sb = true; sby = 4; sc = 'a'; ssh = 500; sl = -9L; sstr = "st";
+        return (h.b ? 1 : 0) + h.by + h.c + h.s + (int) (h.l % 1000) + h.i + h.str.length()
+             + (sb ? 2 : 0) + sby + sc + ssh + (int) sl + sstr.length();
+    }
+    public static int fieldNull() {
+        Fixture2 h = null; int r = 0;
+        try { r += h.i; } catch (NullPointerException e) { r += 1; }
+        try { h.i = 3; } catch (NullPointerException e) { r += 2; }
+        return r;
+    }
+    private int directPrivate(int n) { return n * 3; }
+    public static int invokes() {
+        Greeter g = new Impl();
+        Sub sub = new Sub(); Base base = sub;
+        Fixture2 self = new Fixture2();
+        return g.greet(1) + g.twice(2) + sub.who() + base.who() + sub.viaSuper()
+             + self.directPrivate(4) + staticHelper(5);
+    }
+    public static int staticHelper(int n) { return n + 1000; }
+    public static long manyWide(long a, double b, int c, long d, int e, int f2, int g, int h, int i2, int j) {
+        return a + (long) b + c + d + e + f2 + g + h + i2 + j;
+    }
+    public int manyVirtual(int a, int b, int c, int d, int e, int f2, int g, int h, int i2, int j, int k, int m) {
+        return i + a + b + c + d + e + f2 + g + h + i2 + j + k + m;
+    }
+    public static long callRange() {
+        long p0 = 1, p1 = 2, p2 = 3, p3 = 4, p4 = 5, p5 = 6, p6 = 7, p7 = 8, p8 = 9, p9 = 10;
+        long p10 = 11, p11 = 12, p12 = 13, p13 = 14, p14 = 15, p15 = 16, p16 = 17, p17 = 18;
+        Fixture2 self = new Fixture2();
+        long r = manyWide(p0, 2.5, (int) p2, p3, (int) p4, (int) p5, (int) p6, (int) p7, (int) p8, (int) p9);
+        r += self.manyVirtual((int) p10, (int) p11, (int) p12, (int) p13, (int) p14, (int) p15,
+                              (int) p16, (int) p17, 1, 2, 3, 4);
+        return r + p0 + p17;
+    }
+    public static int invokeNull() {
+        Greeter g = null; int r = 0;
+        try { r += g.greet(1); } catch (NullPointerException e) { r += 7; }
+        return r;
+    }
+    public static int arrayKinds() {
+        boolean[] bo = new boolean[2]; byte[] by = new byte[2]; char[] ch = new char[2];
+        short[] sh = new short[2]; int[] ia = new int[3]; long[] la = new long[2];
+        float[] fa = new float[2]; double[] da = new double[2]; String[] sa = new String[2];
+        bo[1] = true; by[1] = -5; ch[1] = 'q'; sh[1] = -700; ia[2] = 42; la[1] = 9000000000L;
+        fa[1] = 1.5f; da[1] = 2.5; sa[1] = "hey";
+        return (bo[1] ? 1 : 0) + by[1] + ch[1] + sh[1] + ia[2] + (int) (la[1] % 100)
+             + (int) fa[1] + (int) da[1] + sa[1].length() + ia.length + la.length;
+    }
+    public static int filledArrays(int a, int b) {
+        int[] vars = new int[] {a, b, a + b};
+        long[] lvars = new long[] {a, 20000000000L};
+        String[] strs = new String[] {"x", "yy", "zzz"};
+        Object[] objs = new Object[] {"o", Integer.valueOf(3)};
+        int[] lit = {10, 20, 30, 40};
+        long[] litL = {100L, 200L, 300L};
+        double[] litD = {1.25, 2.5, 3.75};
+        float[] litF = {0.5f, 1.5f};
+        byte[] litB = {1, -2, 3};
+        char[] litC = {'p', 'q'};
+        short[] litS = {1000, -2000};
+        boolean[] litBo = {true, false, true};
+        return vars[2] + (int) (lvars[1] % 100) + strs[2].length() + ((String) objs[0]).length()
+             + ((Integer) objs[1]).intValue() + lit[3] + (int) litL[2] + (int) litD[2]
+             + (int) litF[1] + litB[1] + litC[1] + litS[1] + (litBo[2] ? 1 : 0);
+    }
+    public static int arrayFaults() {
+        int r = 0; int[] a = new int[2];
+        try { r += a[5]; } catch (ArrayIndexOutOfBoundsException e) { r += 1; }
+        try { a[-1] = 1; } catch (ArrayIndexOutOfBoundsException e) { r += 2; }
+        try { int[] n = new int[-3]; r += n.length; } catch (NegativeArraySizeException e) { r += 4; }
+        try { int[] z = null; r += z.length; } catch (NullPointerException e) { r += 8; }
+        try { Object[] o = new String[1]; o[0] = Integer.valueOf(1); } catch (ArrayStoreException e) { r += 16; }
+        int[][] m = new int[2][3]; m[1][2] = 9; r += m[1][2] + m.length + m[0].length;
+        return r;
+    }
+    public static String stringOps(int n) {
+        String a = "hello";
+        String b = a + "-" + n + "-" + 1.5;
+        String made = new String("made");
+        return b + "|" + a.length() + a.charAt(1) + a.substring(1, 3) + a.equals("hello")
+             + a.isEmpty() + made + String.valueOf(n * 2) + a.indexOf("ll");
+    }
+    public static String LIT = "lit";
+    public static String lit() { return "lit"; }
+    public static int stringIdentity() {
+        int r = 0;
+        if (LIT == "lit") r += 1;
+        if ("lit" == lit()) r += 2;
+        if (LIT.equals(lit())) r += 4;
+        return r;
+    }
+    public static int multiCatch(int which) {
+        try {
+            if (which == 0) throw new IllegalArgumentException("a");
+            if (which == 1) throw new IllegalStateException("s");
+            if (which == 2) throw new MyExc("m");
+            return 0;
+        } catch (IllegalArgumentException e) { return 1; }
+          catch (MyExc e) { return 2 + e.getMessage().length(); }
+          catch (RuntimeException e) { return 4; }
+    }
+    public static String nestedFinally(int which) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            try {
+                sb.append('a');
+                if (which == 1) throw new IllegalStateException("x");
+                if (which == 2) return sb.append('r').toString();
+                sb.append('b');
+            } catch (IllegalStateException e) { sb.append('c'); }
+              finally { sb.append('f'); }
+            sb.append('d');
+        } finally { sb.append('g'); }
+        return sb.toString();
+    }
+    public static int catchAll(int which) {
+        try {
+            if (which == 0) throw new Error("e");
+            return 100 / which;
+        } catch (Throwable t) { return -1; }
+    }
+    public static int faultRouting(int which) {
+        try {
+            switch (which) {
+                case 0: return 10 / (which - which);
+                case 1: { String s = null; return s.length(); }
+                case 2: { Object o = "s"; return ((Integer) o).intValue(); }
+                case 3: { int[] a = new int[1]; return a[3]; }
+                case 4: { int[] a = new int[-1]; return a.length; }
+                default: return 0;
+            }
+        } catch (ArithmeticException e) { return 1; }
+          catch (NullPointerException e) { return 2; }
+          catch (ClassCastException e) { return 3; }
+          catch (ArrayIndexOutOfBoundsException e) { return 4; }
+          catch (NegativeArraySizeException e) { return 5; }
+    }
+    public static int uncaught() { throw new IllegalStateException("boom"); }
+    public synchronized int syncMethod() { return i + 1; }
+    public static synchronized int syncStatic() { return si + 1; }
+    public int syncBlock() { synchronized (this) { return i + 2; } }
+    public static int syncBlockStatic() { synchronized (Fixture2.class) { return si + 2; } }
+    public static long wideFloat() {
+        long r = 0;
+        float nan = Float.NaN;
+        if (nan < 1.0f) r += 1;
+        if (nan > 1.0f) r += 2;
+        if (nan == nan) r += 4;
+        if (-0.0 == 0.0) r += 8;
+        if (Double.doubleToRawLongBits(-0.0) != Double.doubleToRawLongBits(0.0)) r += 16;
+        r += (int) nan;                       // 0
+        r += (int) 1e30f == Integer.MAX_VALUE ? 32 : 0;
+        r += (long) -1e30 == Long.MIN_VALUE ? 64 : 0;
+        int min = Integer.MIN_VALUE;
+        r += (min / -1) == min ? 128 : 0;
+        r += (min % -1) == 0 ? 256 : 0;
+        r += (1 << 33) == 2 ? 512 : 0;
+        r += (1L << 65) == 2L ? 1024 : 0;
+        r += (-1 >>> 1) == Integer.MAX_VALUE ? 2048 : 0;
+        r += (byte) 300 == 44 ? 4096 : 0;
+        r += (char) -1 == 65535 ? 8192 : 0;
+        r += Float.isInfinite((float) 1e300) ? 16384 : 0;
+        r += Float.floatToRawIntBits(1.0f / 0.0f) == 0x7f800000 ? 32768 : 0;
+        r += (long) (3.99) + (int) (-3.99f);
+        return r;
+    }
+    public static int castOps() {
+        Object s = "str"; Object sub = new Sub(); Object arr = new String[2];
+        int r = 0;
+        if (s instanceof String) r += 1;
+        if (s instanceof CharSequence) r += 2;
+        if (sub instanceof Base) r += 4;
+        if (sub instanceof Sub) r += 8;
+        if (arr instanceof Object[]) r += 16;
+        if (arr instanceof String[]) r += 32;
+        if (arr instanceof Cloneable) r += 64;
+        Object nul = null;
+        if (nul instanceof String) r += 128;
+        String castNull = (String) nul; if (castNull == null) r += 256;
+        try { Integer bad = (Integer) s; r += bad.intValue(); }
+        catch (ClassCastException e) { r += 512; }
+        return r;
+    }
+}
