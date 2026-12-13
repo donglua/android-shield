@@ -86,6 +86,14 @@ if [[ ! -f "$toolchain" ]]; then
     exit 1
 fi
 command -v cmake >/dev/null || { echo "error: cmake not on PATH" >&2; exit 1; }
+llvm_strip=""
+llvm_readelf=""
+for candidate in "$ndk_home"/toolchains/llvm/prebuilt/*/bin/llvm-strip; do
+    [[ -x "$candidate" ]] && llvm_strip="$candidate"
+done
+for candidate in "$ndk_home"/toolchains/llvm/prebuilt/*/bin/llvm-readelf; do
+    [[ -x "$candidate" ]] && llvm_readelf="$candidate"
+done
 # Preflight: the NDK must ship libc++ headers (c++_static). NDK r19+
 # keeps them under the LLVM sysroot; older layouts used sources/.
 stl_header=""
@@ -139,7 +147,32 @@ build_abi() {
     cmake --build "$build_dir" --target shield
     mkdir -p "$dest_dir"
     cp "$build_dir/libshield.so" "$dest_dir/libshield.so"
-    echo "built $dest_dir/libshield.so"
+    if [[ -n "$llvm_strip" ]]; then
+        "$llvm_strip" --strip-all "$dest_dir/libshield.so"
+    else
+        echo "warning: llvm-strip not found under $ndk_home; libshield.so left unstripped" >&2
+    fi
+    if [[ "$page_size" == 16384 && -n "$llvm_readelf" ]]; then
+        # Every PT_LOAD must carry at least 16 KB p_align, or the
+        # APK fails 16 KB devices because of the injected runtime.
+        if ! "$llvm_readelf" -lW "$dest_dir/libshield.so" | awk '
+            function hexval(text,   value, i, digit) {
+                value = 0
+                sub(/^0x/, "", text)
+                for (i = 1; i <= length(text); i++) {
+                    digit = index("0123456789abcdef", tolower(substr(text, i, 1))) - 1
+                    value = value * 16 + digit
+                }
+                return value
+            }
+            $1 == "LOAD" { found = 1; if (hexval($NF) < 16384) bad = 1 }
+            END { exit !(found && !bad) }'; then
+            echo "error: $dest_dir/libshield.so PT_LOAD alignment below 16 KB" >&2
+            exit 1
+        fi
+    fi
+    size_bytes=$(wc -c < "$dest_dir/libshield.so" | tr -d ' ')
+    echo "built $dest_dir/libshield.so ($size_bytes bytes, stripped)"
 }
 
 build_abi arm64-v8a 16384

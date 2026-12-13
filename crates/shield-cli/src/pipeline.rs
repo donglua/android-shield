@@ -20,12 +20,13 @@ use std::fmt;
 use shield_apk::align::audit_alignment;
 use shield_apk::axml::manifest_info;
 use shield_apk::digest::{sha256, to_hex};
-use shield_apk::elf_audit::audit_elf64;
+use shield_apk::elf_audit::{audit_elf64, ElfViolation};
 use shield_apk::keystore::SigningKey;
 use shield_apk::signer::{sign_apk, SignOptions};
 use shield_apk::signing_block::{parse_signing_block, V2_BLOCK_ID, V3_BLOCK_ID, VERITY_PADDING_ID};
 use shield_apk::verify::verify_apk;
 use shield_apk::workspace::SHIELD_DAT_PATH;
+use shield_apk::zip_reader::dex_index;
 use shield_apk::{ApkError, ApkWorkspace, CompressionMethod, ZipArchive};
 use shield_core::shld::container::ShldHeader;
 use shield_core::shld::isa;
@@ -102,6 +103,42 @@ pub struct SkippedMethod {
     pub reason: SkipReason,
 }
 
+/// APK size accounting for a `protect` run, in compressed (as
+/// stored in the archive) bytes per category. `overhead` is
+/// everything that is not entry payload: local/central headers,
+/// alignment padding, and the signing block. The categories sum
+/// with overhead to the archive size, so the growth over the input
+/// is fully attributed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SizeBreakdown {
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub input_dex_bytes: u64,
+    pub output_dex_bytes: u64,
+    /// `assets/shield.dat` in the output (0 when not injected).
+    pub payload_bytes: u64,
+    /// Injected `libshield.so` entries in the output.
+    pub injected_native_bytes: u64,
+    pub input_other_bytes: u64,
+    pub output_other_bytes: u64,
+    pub input_overhead_bytes: u64,
+    pub output_overhead_bytes: u64,
+    /// Pre-existing 64-bit libraries that are not 16 KB compliant.
+    /// They are preserved byte-for-byte; the APK-level 16 KB
+    /// warning comes from these, not from the injected runtime.
+    pub preexisting_non_16kb_libraries: Vec<String>,
+    /// Whether every injected 64-bit `libshield.so` passed the
+    /// 16 KB ELF audit (vacuously true when none was injected).
+    pub shield_16kb_ok: bool,
+}
+
+impl SizeBreakdown {
+    /// Signed output-minus-input growth in bytes.
+    pub fn growth_bytes(&self) -> i64 {
+        self.output_bytes as i64 - self.input_bytes as i64
+    }
+}
+
 /// Outcome of a `protect` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtectReport {
@@ -127,6 +164,9 @@ pub struct ProtectReport {
     /// Non-fatal observations (missing runtime pieces, ELF audit
     /// findings on pre-existing libraries, ...).
     pub warnings: Vec<String>,
+    /// Size accounting: input/output totals and per-category
+    /// compressed bytes (see [`SizeBreakdown`]).
+    pub sizes: SizeBreakdown,
 }
 
 /// Inputs to [`protect`].
@@ -461,6 +501,10 @@ pub fn protect(
         include_rules: config.rules.include.iter().map(render_rule).collect(),
         exclude_rules: config.rules.exclude.iter().map(render_rule).collect(),
         warnings: input_warnings,
+        sizes: SizeBreakdown {
+            shield_16kb_ok: true,
+            ..SizeBreakdown::default()
+        },
     };
     if config.vmp_enabled
         && config.rules_source == crate::config::RulesSource::Default
@@ -837,22 +881,62 @@ pub fn protect(
         );
     }
 
-    // ELF audit of pre-existing 64-bit libraries: warn by default,
-    // per the graded gate in docs/shield-apk.md section 6.2.
+    // ELF audit of 64-bit libraries, per the graded gate in
+    // docs/shield-apk.md section 6.2: pre-existing libraries are
+    // preserved byte-for-byte and only warned about, while the
+    // injected libshield.so must be 16 KB compliant or packaging
+    // stops (a non-compliant runtime library would make the whole
+    // APK fail 16 KB devices for a fixable build reason).
     for entry in workspace.entries() {
         if let Some(abi) = shield_apk::zip_reader::native_lib_abi(&entry.name) {
             if shield_apk::align::is_64bit_abi(abi) {
-                match audit_elf64(&entry.data, entry.name.ends_with("/libshield.so")) {
+                let is_shield = entry.name.ends_with("/libshield.so");
+                match audit_elf64(&entry.data, is_shield) {
                     Ok(violations) if !violations.is_empty() => {
+                        let page_violations: Vec<&ElfViolation> = violations
+                            .iter()
+                            .filter(|v| {
+                                !matches!(
+                                    v,
+                                    ElfViolation::UnexpectedExport { .. }
+                                        | ElfViolation::MissingDynamicSymbols
+                                )
+                            })
+                            .collect();
+                        if is_shield && !page_violations.is_empty() {
+                            report.sizes.shield_16kb_ok = false;
+                            return Err(message(format!(
+                                "{}: injected libshield.so is not 16 KB compliant: {:?};                                  rebuild it with scripts/build-native.sh                                  (-Wl,-z,max-page-size=16384) and re-run protect",
+                                entry.name, page_violations
+                            )));
+                        }
+                        if !is_shield && !page_violations.is_empty() {
+                            report
+                                .sizes
+                                .preexisting_non_16kb_libraries
+                                .push(entry.name.clone());
+                        }
                         report.warnings.push(format!(
-                            "{}: {} ELF 16 KB audit finding(s): {:?}",
+                            "{}: {} ELF 16 KB audit finding(s): {:?}{}",
                             entry.name,
                             violations.len(),
-                            violations
+                            violations,
+                            if is_shield {
+                                ""
+                            } else {
+                                " (pre-existing library, preserved as-is)"
+                            }
                         ));
                     }
                     Ok(_) => {}
                     Err(e) => {
+                        if is_shield {
+                            report.sizes.shield_16kb_ok = false;
+                            return Err(message(format!(
+                                "{}: ELF audit could not run on injected libshield.so: {e}",
+                                entry.name
+                            )));
+                        }
                         report
                             .warnings
                             .push(format!("{}: ELF audit could not run: {e}", entry.name));
@@ -866,7 +950,132 @@ pub fn protect(
     let signed = sign_apk(&unsigned, options.signing_key, &SignOptions::default())?;
     // Self-verify before handing the artifact back.
     verify_apk(&signed, Some(&report.signer_certificate_sha256))?;
+    report.sizes = size_breakdown(
+        input,
+        &input_archive,
+        &signed,
+        &report.injected_native_libraries,
+        std::mem::take(&mut report.sizes.preexisting_non_16kb_libraries),
+        report.sizes.shield_16kb_ok,
+    )?;
     Ok((signed, report))
+}
+
+/// Attribute archive bytes to categories by compressed entry size.
+/// Overhead is the remainder (headers, alignment padding, signing
+/// block), so input and output growth is fully explained.
+fn size_breakdown(
+    input: &[u8],
+    input_archive: &ZipArchive,
+    signed: &[u8],
+    injected_native_libraries: &[String],
+    preexisting_non_16kb_libraries: Vec<String>,
+    shield_16kb_ok: bool,
+) -> Result<SizeBreakdown, PipelineError> {
+    fn categorize(
+        archive: &ZipArchive,
+        total: u64,
+        injected: &[String],
+    ) -> (u64, u64, u64, u64, u64) {
+        let (mut dex, mut payload, mut native, mut other) = (0u64, 0u64, 0u64, 0u64);
+        for entry in &archive.entries {
+            let size = u64::from(entry.compressed_size);
+            if dex_index(&entry.name).is_some() {
+                dex += size;
+            } else if entry.name == SHIELD_DAT_PATH {
+                payload += size;
+            } else if injected.iter().any(|name| name == &entry.name) {
+                native += size;
+            } else {
+                other += size;
+            }
+        }
+        let overhead = total.saturating_sub(dex + payload + native + other);
+        (dex, payload, native, other, overhead)
+    }
+    let input_total = input.len() as u64;
+    let output_total = signed.len() as u64;
+    let (input_dex, _, _, input_other, input_overhead) =
+        categorize(input_archive, input_total, &[]);
+    let output_archive = ZipArchive::parse(signed)?;
+    let (output_dex, payload, native, output_other, output_overhead) =
+        categorize(&output_archive, output_total, injected_native_libraries);
+    Ok(SizeBreakdown {
+        input_bytes: input_total,
+        output_bytes: output_total,
+        input_dex_bytes: input_dex,
+        output_dex_bytes: output_dex,
+        payload_bytes: payload,
+        injected_native_bytes: native,
+        input_other_bytes: input_other,
+        output_other_bytes: output_other,
+        input_overhead_bytes: input_overhead,
+        output_overhead_bytes: output_overhead,
+        preexisting_non_16kb_libraries,
+        shield_16kb_ok,
+    })
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_delta(after: u64, before: u64) -> String {
+    let delta = after as i64 - before as i64;
+    if delta >= 0 {
+        format!("+{}", format_bytes(delta as u64))
+    } else {
+        format!("-{}", format_bytes(delta.unsigned_abs()))
+    }
+}
+
+/// Human-readable size summary for the protect console output: the
+/// total growth and which category it came from.
+pub fn size_summary(report: &ProtectReport) -> String {
+    let sizes = &report.sizes;
+    let percent = if sizes.input_bytes > 0 {
+        sizes.growth_bytes() as f64 * 100.0 / sizes.input_bytes as f64
+    } else {
+        0.0
+    };
+    let mut out = format!(
+        "size: {} -> {} ({} {:+.1}%)\n  dex {} -> {} ({}), payload {}, libshield {}, other {} -> {} ({}), overhead {} -> {} ({})\n",
+        format_bytes(sizes.input_bytes),
+        format_bytes(sizes.output_bytes),
+        format_delta(sizes.output_bytes, sizes.input_bytes),
+        percent,
+        format_bytes(sizes.input_dex_bytes),
+        format_bytes(sizes.output_dex_bytes),
+        format_delta(sizes.output_dex_bytes, sizes.input_dex_bytes),
+        format_bytes(sizes.payload_bytes),
+        format_bytes(sizes.injected_native_bytes),
+        format_bytes(sizes.input_other_bytes),
+        format_bytes(sizes.output_other_bytes),
+        format_delta(sizes.output_other_bytes, sizes.input_other_bytes),
+        format_bytes(sizes.input_overhead_bytes),
+        format_bytes(sizes.output_overhead_bytes),
+        format_delta(sizes.output_overhead_bytes, sizes.input_overhead_bytes),
+    );
+    if !sizes.preexisting_non_16kb_libraries.is_empty() {
+        out.push_str(&format!(
+            "  16 KB: libshield.so {}, {} pre-existing librar{} not 16 KB compliant (preserved as-is): {}\n",
+            if sizes.shield_16kb_ok { "OK" } else { "NOT compliant" },
+            sizes.preexisting_non_16kb_libraries.len(),
+            if sizes.preexisting_non_16kb_libraries.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
+            sizes.preexisting_non_16kb_libraries.join(", "),
+        ));
+    }
+    out
 }
 
 /// JSON string escaping for report generation.
@@ -930,7 +1139,7 @@ pub fn report_json(report: &ProtectReport) -> String {
     }
     out.push_str("\n  ],\n");
     out.push_str(&format!(
-        "  \"rules_source\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"warnings\": [{}]\n}}\n",
+        "  \"rules_source\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
         json_escape(&report.rules_source),
         report
             .include_rules
@@ -957,6 +1166,25 @@ pub fn report_json(report: &ProtectReport) -> String {
             .collect::<Vec<_>>()
             .join(", "),
         json_escape(&report.signer_certificate_sha256),
+        report.sizes.input_bytes,
+        report.sizes.output_bytes,
+        report.sizes.growth_bytes(),
+        report.sizes.input_dex_bytes,
+        report.sizes.output_dex_bytes,
+        report.sizes.payload_bytes,
+        report.sizes.injected_native_bytes,
+        report.sizes.input_other_bytes,
+        report.sizes.output_other_bytes,
+        report.sizes.input_overhead_bytes,
+        report.sizes.output_overhead_bytes,
+        report.sizes.shield_16kb_ok,
+        report
+            .sizes
+            .preexisting_non_16kb_libraries
+            .iter()
+            .map(|name| format!("\"{}\"", json_escape(name)))
+            .collect::<Vec<_>>()
+            .join(", "),
         report
             .warnings
             .iter()
@@ -1404,6 +1632,21 @@ mod tests {
             let code = method.code.as_ref().unwrap();
             assert!(code.insns.len() > 3, "stub expected, got {:?}", code.insns);
         }
+
+        // Size accounting attributes every output byte.
+        let sizes = &report.sizes;
+        assert_eq!(sizes.output_bytes, signed.len() as u64);
+        assert_eq!(
+            sizes.output_dex_bytes
+                + sizes.payload_bytes
+                + sizes.injected_native_bytes
+                + sizes.output_other_bytes
+                + sizes.output_overhead_bytes,
+            sizes.output_bytes
+        );
+        assert!(sizes.payload_bytes > 0);
+        assert!(size_summary(&report).contains("size:"));
+        assert!(report_json(&report).contains("\"sizes\""));
 
         // Report and mapping render the protected methods.
         assert!(report_json(&report).contains("\"method_id\": 0"));

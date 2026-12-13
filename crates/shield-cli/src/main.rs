@@ -24,7 +24,7 @@ use shield_apk::ApkWorkspace;
 use shield_dex::rules::R8Mapping;
 
 use config::Config;
-use pipeline::{inspect, mapping_text, protect, report_json, verify, ProtectOptions};
+use pipeline::{inspect, mapping_text, protect, report_json, size_summary, verify, ProtectOptions};
 
 const USAGE: &str = "\
 shield-cli <command> [options]
@@ -419,6 +419,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     for warning in &report.warnings {
         out.push_str(&format!("warning: {warning}\n"));
     }
+    out.push_str(&size_summary(&report));
     out.push_str(&format!("wrote {output_path} ({} bytes)\n", signed.len()));
     Ok(out)
 }

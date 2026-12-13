@@ -5,6 +5,12 @@
 //! entries and any existing Signing Block are dropped, section 3.1)
 //! and verifies CRC-32. Entry order is preserved; injected entries
 //! append in injection order, so repacking is deterministic.
+//! Unchanged `DEFLATED` entries keep their original compressed
+//! stream and are copied verbatim at write time: recompressing
+//! untouched native libraries/resources/assets cannot beat the
+//! original toolchain's encoder and historically inflated output
+//! by double-digit percentages. Any mutation drops the retained
+//! stream.
 //!
 //! Compression policy is applied at write time (section 3.1):
 //! `resources.arsc`, `assets/shield.dat`, and injected
@@ -62,6 +68,9 @@ pub struct WorkspaceEntry {
     pub data: Vec<u8>,
     pub central_extra: Vec<u8>,
     pub local_extra: Vec<u8>,
+    /// Original DEFLATE stream while `data` is untouched; cleared
+    /// by every mutation. `None` for stored or new entries.
+    pub original_compressed: Option<Vec<u8>>,
 }
 
 /// The mutable APK model shared by pipeline passes.
@@ -110,6 +119,8 @@ impl ApkWorkspace {
                 data,
                 central_extra: entry.central_extra.clone(),
                 local_extra: entry.local_extra.clone(),
+                original_compressed: (entry.method == CompressionMethod::Deflated)
+                    .then(|| raw.to_vec()),
             });
         }
         Ok(ApkWorkspace {
@@ -162,6 +173,7 @@ impl ApkWorkspace {
                 reason: "cannot replace a missing entry".to_string(),
             })?;
         entry.data = data;
+        entry.original_compressed = None;
         Ok(())
     }
 
@@ -172,6 +184,7 @@ impl ApkWorkspace {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.name == name) {
             entry.method = method;
             entry.data = data;
+            entry.original_compressed = None;
         } else {
             self.entries.push(WorkspaceEntry {
                 name: name.to_string(),
@@ -179,6 +192,7 @@ impl ApkWorkspace {
                 data,
                 central_extra: Vec::new(),
                 local_extra: Vec::new(),
+                original_compressed: None,
             });
         }
     }
@@ -206,6 +220,7 @@ impl ApkWorkspace {
             data: bridge_dex,
             central_extra: Vec::new(),
             local_extra: Vec::new(),
+            original_compressed: None,
         });
         name
     }
@@ -267,12 +282,22 @@ impl ApkWorkspace {
                 } else {
                     entry.method
                 };
+                // Verbatim copy only when the policy method still
+                // matches the original stream's method.
+                let precompressed = if method == CompressionMethod::Deflated
+                    && entry.method == CompressionMethod::Deflated
+                {
+                    entry.original_compressed.clone()
+                } else {
+                    None
+                };
                 WriteEntry {
                     name: entry.name.clone(),
                     method,
                     data: entry.data.clone(),
                     central_extra: entry.central_extra.clone(),
                     local_extra: entry.local_extra.clone(),
+                    precompressed,
                 }
             })
             .collect()
@@ -382,6 +407,52 @@ mod tests {
         // Round-trip: reloading the repacked APK is stable.
         let reloaded = ApkWorkspace::load(&bytes).unwrap();
         assert_eq!(reloaded.repack().unwrap(), bytes);
+    }
+
+    #[test]
+    fn unchanged_deflated_entries_copy_original_stream_verbatim() {
+        // A DEFLATE stream no encoder here would produce: stored
+        // blocks around highly compressible data. Repacking an
+        // untouched entry must copy it byte-for-byte instead of
+        // recompressing (recompression of untouched libraries and
+        // resources is what inflated protected APKs).
+        let data = vec![b'x'; 5000];
+        let mut stream = vec![0b0000_0001u8];
+        stream.extend_from_slice(&5000u16.to_le_bytes());
+        stream.extend_from_slice(&(!5000u16).to_le_bytes());
+        stream.extend_from_slice(&data);
+        let mut entry = WriteEntry::new(
+            "lib/arm64-v8a/libbig.so",
+            CompressionMethod::Deflated,
+            data.clone(),
+        );
+        entry.precompressed = Some(stream.clone());
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "classes.dex",
+                CompressionMethod::Deflated,
+                b"dex\n035\0".repeat(64),
+            ),
+            entry,
+        ])
+        .unwrap();
+
+        let workspace = ApkWorkspace::load(&apk).unwrap();
+        let repacked = workspace.repack().unwrap();
+        let archive = ZipArchive::parse(&repacked).unwrap();
+        let so = archive.entry("lib/arm64-v8a/libbig.so").unwrap();
+        assert_eq!(&repacked[so.data_range()], stream.as_slice());
+
+        // Mutating the entry drops the retained stream and the new
+        // payload is compressed normally (far below stored size).
+        let mut workspace = ApkWorkspace::load(&apk).unwrap();
+        workspace
+            .replace_entry("lib/arm64-v8a/libbig.so", data)
+            .unwrap();
+        let repacked = workspace.repack().unwrap();
+        let archive = ZipArchive::parse(&repacked).unwrap();
+        let so = archive.entry("lib/arm64-v8a/libbig.so").unwrap();
+        assert!(so.compressed_size < 500);
     }
 
     #[test]

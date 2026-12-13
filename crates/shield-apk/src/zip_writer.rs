@@ -39,6 +39,14 @@ pub struct WriteEntry {
     /// `extra` field retained for the Local File Header; alignment
     /// padding is appended after its valid TLV records.
     pub local_extra: Vec<u8>,
+    /// Original DEFLATE stream for an unchanged entry, copied
+    /// verbatim instead of recompressing. Recompressing untouched
+    /// entries (native libraries, resources, assets) with any
+    /// encoder other than the original toolchain's only grows the
+    /// archive; the compressed bytes are position-independent, so
+    /// alignment padding can still change around them. Only valid
+    /// with `CompressionMethod::Deflated`.
+    pub precompressed: Option<Vec<u8>>,
 }
 
 impl WriteEntry {
@@ -49,6 +57,7 @@ impl WriteEntry {
             data,
             central_extra: Vec::new(),
             local_extra: Vec::new(),
+            precompressed: None,
         }
     }
 }
@@ -125,6 +134,10 @@ pub fn write_zip(entries: &[WriteEntry]) -> Result<Vec<u8>, ApkError> {
         // fall back to STORED instead of growing under DEFLATE.
         let (method, compressed) = match entry.method {
             CompressionMethod::Stored => (CompressionMethod::Stored, entry.data.clone()),
+            CompressionMethod::Deflated if entry.precompressed.is_some() => (
+                CompressionMethod::Deflated,
+                entry.precompressed.clone().expect("checked above"),
+            ),
             CompressionMethod::Deflated => {
                 let compressed = deflate(&entry.data);
                 if compressed.len() >= entry.data.len()
