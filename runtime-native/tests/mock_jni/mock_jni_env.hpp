@@ -52,6 +52,11 @@ inline _jmethodID* int_value_method_id() noexcept {
     return reinterpret_cast<_jmethodID*>(&tag);
 }
 
+inline _jmethodID* intern_method_id() noexcept {
+    static int tag = 6;
+    return reinterpret_cast<_jmethodID*>(&tag);
+}
+
 inline _jthrowable* dummy_throwable() noexcept {
     static _jthrowable obj{};
     return &obj;
@@ -133,6 +138,10 @@ inline jmethodID get_method_id(JNIEnv* /*env*/, jclass clazz, const char* name, 
     auto* mock_cls = static_cast<MockClassObject*>(clazz);
     if (mock_cls != nullptr) {
         mock_state_slot()->last_get_method_owner = mock_cls->name;
+    }
+    if (name != nullptr && std::strcmp(name, "intern") == 0 &&
+        sig != nullptr && std::strcmp(sig, "()Ljava/lang/String;") == 0) {
+        return intern_method_id();
     }
     if (mock_cls != nullptr && mock_cls->name == "java/lang/Integer" &&
         name != nullptr && std::strcmp(name, "intValue") == 0 &&
@@ -286,7 +295,14 @@ public:
         jni_table.CallDoubleMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jdouble { return obj != nullptr ? static_cast<jdouble>(static_cast<MockIntObject*>(obj)->value) : jdouble{}; };
         jni_table.CallStaticDoubleMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jdouble { return jdouble{}; };
         jni_table.CallNonvirtualDoubleMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jdouble { return obj != nullptr ? static_cast<jdouble>(static_cast<MockIntObject*>(obj)->value) : jdouble{}; };
-        jni_table.CallObjectMethodA = [](JNIEnv*, jobject, jmethodID, const jvalue*) -> jobject { return nullptr; };
+        jni_table.CallObjectMethodA = [](JNIEnv*, jobject obj, jmethodID method_id, const jvalue*) -> jobject {
+            // String.intern(): canonical form is the receiver in
+            // the mock heap; identity is then cache-driven.
+            if (method_id == intern_method_id()) {
+                return detail::new_local_ref(nullptr, obj);
+            }
+            return nullptr;
+        };
         jni_table.CallStaticObjectMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jobject { return nullptr; };
         jni_table.CallNonvirtualObjectMethodA = [](JNIEnv*, jobject, jclass, jmethodID, const jvalue*) -> jobject { return nullptr; };
         jni_table.GetBooleanField = [](JNIEnv*, jobject, jfieldID) -> jboolean { return jboolean{}; };

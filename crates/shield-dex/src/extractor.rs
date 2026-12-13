@@ -578,6 +578,15 @@ pub trait Symbols {
     fn string_value(&self, _string_idx: u32) -> Option<String> {
         None
     }
+    /// Raw MUTF-8 bytes of a string constant. The pool must carry
+    /// these verbatim: the decoded form rewrites unpaired
+    /// surrogates to U+FFFD, which would corrupt the constant and
+    /// collide distinct constants. Default derives from the
+    /// decoded value (exact when no unpaired surrogate exists).
+    fn string_mutf8(&self, string_idx: u32) -> Option<Vec<u8>> {
+        self.string_value(string_idx)
+            .map(|v| crate::mutf8::encode_mutf8(&v))
+    }
 }
 
 impl Symbols for DexFile {
@@ -612,6 +621,11 @@ impl Symbols for DexFile {
     }
     fn string_value(&self, string_idx: u32) -> Option<String> {
         self.string(string_idx).map(str::to_string)
+    }
+    fn string_mutf8(&self, string_idx: u32) -> Option<Vec<u8>> {
+        self.strings
+            .get(string_idx as usize)
+            .map(|s| s.mutf8.clone())
     }
 }
 

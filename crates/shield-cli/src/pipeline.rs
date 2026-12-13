@@ -54,7 +54,7 @@ const ACC_STATIC: u32 = 0x0008;
 /// Marker embedded in libshield.so (`kNativeAbiMarker` in
 /// `runtime-native/include/shield/vmp_interpreter.hpp`); bump
 /// both together when the payload/interpreter contract changes.
-const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-4";
+const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-5";
 
 /// Pipeline failure. Messages never contain passwords or key material.
 #[derive(Debug)]
@@ -338,6 +338,11 @@ impl Symbols for MergedSymbols<'_> {
     fn string_value(&self, string_idx: u32) -> Option<String> {
         self.locate(&self.string_offsets, string_idx, |dex, idx| {
             Symbols::string_value(dex, idx)
+        })
+    }
+    fn string_mutf8(&self, string_idx: u32) -> Option<Vec<u8>> {
+        self.locate(&self.string_offsets, string_idx, |dex, idx| {
+            Symbols::string_mutf8(dex, idx)
         })
     }
 }

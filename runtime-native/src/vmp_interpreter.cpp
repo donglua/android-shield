@@ -903,9 +903,11 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
         case CONST_STR: {
             if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
             if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
-            const char* text = program_.pools.string_at(read_u32_le(c + 2));
+            const std::uint32_t pool_idx = read_u32_le(c + 2);
+            const char* text = program_.pools.string_at(pool_idx);
             if (text == nullptr) return fail_flow(Status::kInvalidOpcode);
-            jstring str = env_->NewStringUTF(text);
+            // Interned + cached: identity must match ART literals.
+            jobject str = runtime::interned_string(env_, pool_idx, text);
             if (jni_failed(flow)) return flow;
             store_ref(c[1], str);
             pc_ += 6;

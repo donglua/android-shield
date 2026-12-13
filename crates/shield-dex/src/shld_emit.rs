@@ -103,7 +103,9 @@ struct Pools {
 
 impl Pools {
     fn string(&mut self, value: &str) -> u32 {
-        let bytes = encode_mutf8(value);
+        self.string_bytes(encode_mutf8(value))
+    }
+    fn string_bytes(&mut self, bytes: Vec<u8>) -> u32 {
         if let Some(&idx) = self.string_map.get(&bytes) {
             return idx;
         }
@@ -146,13 +148,15 @@ impl Pools {
         if let Some(&idx) = self.dex_string_map.get(&string_idx) {
             return Ok(idx);
         }
-        let value = symbols
-            .string_value(string_idx)
+        // Raw MUTF-8, not the decoded value: unpaired surrogates
+        // must reach the pool byte-for-byte (see Symbols).
+        let bytes = symbols
+            .string_mutf8(string_idx)
             .ok_or(EmitError::MissingSymbol {
                 what: "string",
                 index: string_idx,
             })?;
-        let idx = self.string(&value);
+        let idx = self.string_bytes(bytes);
         self.dex_string_map.insert(string_idx, idx);
         Ok(idx)
     }
@@ -702,6 +706,15 @@ mod tests {
         fn string_value(&self, idx: u32) -> Option<String> {
             (idx == 7).then(|| "hello".to_string())
         }
+        fn string_mutf8(&self, idx: u32) -> Option<Vec<u8>> {
+            // Two distinct unpaired-surrogate constants; their
+            // decoded forms both collapse to U+FFFD.
+            match idx {
+                8 => Some(vec![0xed, 0xa0, 0x80]),
+                9 => Some(vec![0xed, 0xb0, 0x80]),
+                _ => self.string_value(idx).map(|v| encode_mutf8(&v)),
+            }
+        }
     }
 
     fn method() -> ExtractedMethod {
@@ -860,5 +873,29 @@ mod tests {
                 index: 99
             })
         ));
+    }
+    #[test]
+    fn emit_pool_preserves_unpaired_surrogate_bytes() {
+        let mut m = method();
+        m.instrs[0].op = IrOp::ConstString {
+            dst: 0,
+            string_idx: 8,
+        };
+        m.instrs.insert(
+            1,
+            IrInstr {
+                orig_pc: 3,
+                op: IrOp::ConstString {
+                    dst: 0,
+                    string_idx: 9,
+                },
+            },
+        );
+        let s = emit_sections(&[m], &Syms, &OpcodePermutation::identity()).unwrap();
+        // Raw bytes reach the pool verbatim and stay distinct;
+        // the U+FFFD encoding must not appear.
+        assert!(s.pools.windows(4).any(|w| w == [0xed, 0xa0, 0x80, 0]));
+        assert!(s.pools.windows(4).any(|w| w == [0xed, 0xb0, 0x80, 0]));
+        assert!(!s.pools.windows(3).any(|w| w == [0xef, 0xbf, 0xbd]));
     }
 }

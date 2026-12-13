@@ -25,4 +25,14 @@ Status load_payload(const std::uint8_t* data, std::size_t size) noexcept;
 const container::VmpProgram* loaded_program() noexcept;
 Status load_status() noexcept;
 
+// Interned const-string for a pool entry: returns a new local
+// reference to the canonical (interned) String for `mutf8`, so
+// identity comparisons against literals and intern() results
+// behave as in ART. Cached per pool index as a global reference;
+// the cached bytes are verified so a reloaded payload with a
+// different pool cannot serve a stale string. Returns nullptr
+// with a JNI exception pending on failure.
+jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
+                        const char* mutf8) noexcept;
+
 }  // namespace shield::runtime

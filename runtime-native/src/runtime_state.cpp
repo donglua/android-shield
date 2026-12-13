@@ -2,6 +2,8 @@
 
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 
 #include <shield/root_key.hpp>
 
@@ -80,6 +82,80 @@ const container::VmpProgram* loaded_program() noexcept {
 
 Status load_status() noexcept {
     return status_slot();
+}
+
+namespace {
+
+struct InternedEntry {
+    std::string mutf8;
+    jobject global = nullptr;
+};
+
+std::unordered_map<std::uint32_t, InternedEntry>& interned_cache() {
+    static std::unordered_map<std::uint32_t, InternedEntry> cache;
+    return cache;
+}
+
+std::mutex& interned_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+}  // namespace
+
+jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
+                        const char* mutf8) noexcept {
+    if (env == nullptr || mutf8 == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(interned_mutex());
+    auto& cache = interned_cache();
+    const auto it = cache.find(pool_idx);
+    if (it != cache.end() && it->second.mutf8 == mutf8 &&
+        it->second.global != nullptr) {
+        return env->NewLocalRef(it->second.global);
+    }
+    jstring fresh = env->NewStringUTF(mutf8);
+    if (fresh == nullptr) {
+        return nullptr;
+    }
+    // Canonicalize through String.intern() so identity matches
+    // literals already interned by ART and later intern() calls.
+    jobject canonical = fresh;
+    jclass string_cls = env->FindClass("java/lang/String");
+    if (string_cls != nullptr) {
+        jmethodID intern = env->GetMethodID(
+            string_cls, "intern", "()Ljava/lang/String;");
+        if (intern != nullptr) {
+            jobject result = env->CallObjectMethodA(fresh, intern, nullptr);
+            if (result != nullptr) {
+                canonical = result;
+            }
+        }
+        env->DeleteLocalRef(string_cls);
+    }
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->DeleteLocalRef(fresh);
+        if (canonical != fresh) {
+            env->DeleteLocalRef(canonical);
+        }
+        return nullptr;
+    }
+    jobject global = env->NewGlobalRef(canonical);
+    if (canonical != fresh) {
+        env->DeleteLocalRef(fresh);
+    }
+    if (global == nullptr) {
+        env->DeleteLocalRef(canonical);
+        return nullptr;
+    }
+    if (it != cache.end() && it->second.global != nullptr) {
+        env->DeleteGlobalRef(it->second.global);
+    }
+    cache[pool_idx] = InternedEntry{std::string(mutf8), global};
+    // `canonical` itself is the local reference handed to the
+    // caller; the cache holds its own global reference.
+    return canonical;
 }
 
 }  // namespace shield::runtime

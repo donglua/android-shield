@@ -25,11 +25,10 @@
 //!   and the exception hierarchy for catch matching. Any other
 //!   JDK method returns [`RefError::UnsupportedMethod`] instead
 //!   of being approximated.
-//! - `const-string` allocates a fresh object per execution,
-//!   mirroring the device interpreter. String identity (`==`
-//!   against a literal or an `intern()` result) is therefore
-//!   *not* equivalent to ART; that known gap is locked by a test
-//!   rather than hidden (see `docs/vmp-audit.md` §2.6).
+//! - `const-string` yields the interned canonical object,
+//!   mirroring the device interpreter's intern cache, so string
+//!   identity (`==` against a literal or an `intern()` result)
+//!   matches ART.
 //! - `monitor-enter`/`monitor-exit` are never emitted (the whole
 //!   method is skipped at eligibility time), so the executor
 //!   reports them unsupported if they ever appear.
@@ -260,6 +259,8 @@ pub struct RefWorld {
     heap: Vec<HeapObj>,
     statics: HashMap<(String, String, String), u64>,
     initialized: HashSet<String>,
+    /// Interned string content -> canonical heap handle.
+    interned: HashMap<String, u64>,
     steps: u64,
     depth: usize,
 }
@@ -275,6 +276,7 @@ impl RefWorld {
             heap: Vec::new(),
             statics: HashMap::new(),
             initialized: HashSet::new(),
+            interned: HashMap::new(),
             steps: 0,
             depth: 0,
         }
@@ -346,7 +348,10 @@ impl RefWorld {
                             EncodedValue::Boolean(v) => u64::from(*v),
                             EncodedValue::String(idx) => dex
                                 .string(*idx)
-                                .map(|s| world.alloc(HeapObj::Str(s.to_string())))
+                                .map(|s| {
+                                    let s = s.to_string();
+                                    world.intern_string(&s)
+                                })
                                 .unwrap_or(0),
                             EncodedValue::Type(idx) => dex
                                 .type_descriptor(*idx)
@@ -370,6 +375,15 @@ impl RefWorld {
             );
         }
         world
+    }
+
+    fn intern_string(&mut self, value: &str) -> u64 {
+        if let Some(&handle) = self.interned.get(value) {
+            return handle;
+        }
+        let handle = self.alloc(HeapObj::Str(value.to_string()));
+        self.interned.insert(value.to_string(), handle);
+        handle
     }
 
     fn alloc(&mut self, obj: HeapObj) -> u64 {
@@ -972,10 +986,13 @@ impl RefWorld {
                     };
                     Ok(self.alloc(HeapObj::Str(format!("{a}{b}"))))
                 }
-                // intern() returns the receiver itself; combined with
-                // fresh const-string allocation this keeps the known
-                // identity gap visible instead of masking it.
-                ("Ljava/lang/String;", "intern", "()Ljava/lang/String;") => Ok(receiver),
+                ("Ljava/lang/String;", "intern", "()Ljava/lang/String;") => {
+                    let value = match self.obj(receiver) {
+                        Some(HeapObj::Str(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    Ok(self.intern_string(&value))
+                }
                 ("Ljava/lang/String;", "valueOf", _) => {
                     let text = self.format_value(&param_descs[0], arg(0));
                     Ok(self.alloc(HeapObj::Str(text)))
@@ -1441,13 +1458,12 @@ impl RefWorld {
                     set_reg!(dst, 0);
                 }
                 0x07 => {
-                    // CONST_STR: fresh allocation per execution,
-                    // mirroring the device interpreter (known
-                    // identity gap, docs/vmp-audit.md §2.6).
+                    // CONST_STR: interned canonical object,
+                    // mirroring the device interpreter.
                     let dst = rd_u8(&mut pc)?;
                     let string_idx = rd_u32(&mut pc)?;
                     let value = self.pool_string(string_idx).unwrap_or_default();
-                    let handle = self.alloc(HeapObj::Str(value));
+                    let handle = self.intern_string(&value);
                     set_reg!(dst, handle);
                 }
                 0x08 => {
@@ -2814,16 +2830,11 @@ mod tests {
             ),
             "hello-7-1.5|5eeltruefalsemade142"
         );
-        // Known gap, locked not hidden: JVM returns 7 (literal
-        // identity + intern identity + equals); the interpreter
-        // allocates a fresh string per const-string, so only
-        // equals holds and the reference executor must reproduce
-        // the interpreter's 4, not ART's 7 (docs/vmp-audit.md
-        // §2.6). If string interning is implemented, this test
-        // must be updated to 7 in the same change.
+        // Literal identity + intern identity + equals: the JVM
+        // expectation is 7 and interned const-string must match.
         assert_eq!(
             call(&mut world, "Ly/Fixture2;", "stringIdentity", "()I", &[]),
-            RefValue::I32(4)
+            RefValue::I32(7)
         );
     }
 
