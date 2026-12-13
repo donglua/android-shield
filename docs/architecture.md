@@ -156,6 +156,11 @@ shield-cli protect \
   --mapping-out vmp-mapping.txt \
   --report report.json
 
+# 交互式补齐：stdin 为终端时，缺失的 input / keystore / 口令（隐藏
+# 输入）/ alias（从 keystore 列出选择）逐项提示，dist/ 预编译产物
+# 提示确认；非终端不提示、缺参报错，--no-interactive 显式关闭。
+shield-cli protect
+
 # 检查加固产物与载荷段信息
 shield-cli inspect --input app-protected.apk
 

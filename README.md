@@ -83,3 +83,9 @@ cargo run --release -p shield-cli -- protect \
 `--include <glob>` / `--exclude <glob>`（可重复）与 `--mode` 可覆盖
 配置文件对应字段；`report.json` 的 `rules_source` 记录生效规则来源
 （`default` / `config` / `cli`）。完整配置见 `docs/architecture.md` §5。
+
+终端交互运行时，缺失的必填项会逐项提示输入（输入 APK、keystore、
+隐藏输入的口令、从 keystore 列出的 alias 中选择），`dist/` 下已有
+预编译产物时会提示确认使用；因此只运行 `shield-cli protect` 也可
+完成加固。非终端（CI/管道）不提示，缺参直接报错；`--no-interactive`
+可显式关闭提示。显式参数始终优先，交互只补缺失项。
