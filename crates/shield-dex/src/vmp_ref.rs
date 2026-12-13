@@ -53,12 +53,32 @@ fn u16_at(b: &[u8], off: usize) -> Result<u16, RefError> {
         .ok_or(RefError::Truncated)
 }
 
+/// Resolve a pool type index to its descriptor via the
+/// `SEC_VMP_POOLS` layout (§7.2), for typed-catch matching.
+fn catch_descriptor(pools: &[u8], type_idx: u32) -> Option<String> {
+    let type_count = u32_at(pools, 4).ok()? as usize;
+    if type_idx as usize >= type_count {
+        return None;
+    }
+    let string_tbl_off = u32_at(pools, 16).ok()? as usize;
+    let type_tbl_off = u32_at(pools, 20).ok()? as usize;
+    let str_blob_off = u32_at(pools, 40).ok()? as usize;
+    let desc_str_idx = u32_at(pools, type_tbl_off + type_idx as usize * 8).ok()? as usize;
+    let blob_rel = u32_at(pools, string_tbl_off + desc_str_idx * 8).ok()? as usize;
+    let len = u32_at(pools, string_tbl_off + desc_str_idx * 8 + 4).ok()? as usize;
+    let bytes = pools.get(str_blob_off + blob_rel..str_blob_off + blob_rel + len)?;
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
 /// Execute method `method_id` from an emitted `SEC_VMP_METHODS`
 /// section. `args` fill the parameter slots
 /// (`registers_size - ins_size ..`) in order, wide values taking
 /// one slot here (the following slot is left zero, §5.1).
+/// `pools_section` resolves typed catch handlers for the
+/// division-by-zero fault (ArithmeticException and supertypes).
 pub fn execute(
     methods_section: &[u8],
+    pools_section: &[u8],
     perm: &OpcodePermutation,
     method_id: usize,
     args: &[RefValue],
@@ -137,14 +157,25 @@ pub fn execute(
             *pc += 4;
             Ok(v)
         };
-        // Division by zero and explicit throw route to catch-all
-        // handlers covering the faulting instruction.
+        // Division by zero routes to handlers covering the
+        // faulting instruction whose catch type is catch-all or
+        // ArithmeticException/a supertype (resolved via pools).
         macro_rules! fault {
             () => {
-                match tries
-                    .iter()
-                    .find(|(s, e, _, catch)| *s <= start && start < *e && *catch == u32::MAX)
-                {
+                match tries.iter().find(|(s, e, _, catch)| {
+                    *s <= start
+                        && start < *e
+                        && (*catch == u32::MAX
+                            || matches!(
+                                catch_descriptor(pools_section, *catch).as_deref(),
+                                Some(
+                                    "Ljava/lang/ArithmeticException;"
+                                        | "Ljava/lang/RuntimeException;"
+                                        | "Ljava/lang/Exception;"
+                                        | "Ljava/lang/Throwable;"
+                                )
+                            ))
+                }) {
                     Some((_, _, handler, _)) => {
                         pc = *handler;
                         continue;
@@ -483,7 +514,7 @@ mod tests {
         let m = lower_method(&code, &sig, &NoSyms).unwrap();
         let perm = OpcodePermutation::from_seed(9);
         let sections = emit_sections(&[m], &NoSyms, &perm).unwrap();
-        execute(&sections.methods, &perm, 0, args).unwrap()
+        execute(&sections.methods, &sections.pools, &perm, 0, args).unwrap()
     }
 
     fn code(insns: Vec<u16>, registers: u16, ins: u16) -> CodeItem {
@@ -580,5 +611,160 @@ mod tests {
             catch_all_addr: Some(5),
         }];
         assert_eq!(run(c, &[], "I", &[]), RefValue::I32(-1));
+    }
+
+    fn decode_b64(encoded: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let (mut acc, mut nbits) = (0u32, 0u32);
+        for c in encoded.bytes().filter(|b| !b.is_ascii_whitespace()) {
+            let v = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                _ => panic!("bad base64"),
+            };
+            acc = (acc << 6) | u32::from(v);
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                bytes.push((acc >> nbits) as u8);
+            }
+        }
+        bytes
+    }
+
+    /// Real dx-produced fixture (source in
+    /// `test_fixtures/vmp_fixture.java.txt`, javac --release 8 +
+    /// dx --min-sdk-version=26): every eligible method must lower,
+    /// pass IR wire validation, and emit; pure scalar methods
+    /// execute on the host reference executor and match the JVM
+    /// results for the same inputs. Object/field/invoke/array
+    /// methods are covered by lowering+validation here and by
+    /// the C++ mock-JNI tests on the interpreter side.
+    #[test]
+    fn equivalence_real_dx_fixture() {
+        use crate::extractor::Symbols as _;
+        use crate::model::DexFile;
+        use crate::rules::check_eligibility;
+        let bytes = decode_b64(include_str!("test_fixtures/vmp_fixture.b64.txt"));
+        let dex = DexFile::parse(&bytes).unwrap();
+        let mut lowered = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for (ci, class_def) in dex.class_defs.iter().enumerate() {
+            let Some(data) = &dex.class_data[ci] else {
+                continue;
+            };
+            let class_desc = dex
+                .type_descriptor(class_def.class_idx)
+                .unwrap()
+                .to_string();
+            for encoded in data.direct_methods.iter().chain(&data.virtual_methods) {
+                let sig = dex.method(encoded.method_idx).unwrap();
+                if check_eligibility(&sig.name, encoded.access_flags, encoded.code.as_ref())
+                    .is_err()
+                {
+                    skipped.push(sig.name.clone());
+                    continue;
+                }
+                let signature = Signature {
+                    is_static: encoded.access_flags & 0x0008 != 0,
+                    this_descriptor: Some(class_desc.clone()),
+                    params: sig.params.clone(),
+                    return_descriptor: sig.return_descriptor.clone(),
+                };
+                match lower_method(encoded.code.as_ref().unwrap(), &signature, &dex) {
+                    Ok(m) => {
+                        names.push(sig.name.clone());
+                        lowered.push(m);
+                    }
+                    Err(e) => skipped.push(format!("{}:{e}", sig.name)),
+                }
+            }
+        }
+        // Constructors/clinit, the abstract interface method, the
+        // synchronized method, and the lambda (invoke-custom) are
+        // the only expected skips.
+        assert!(
+            skipped.iter().all(|s| s.starts_with("<init>")
+                || s.starts_with("<clinit>")
+                || s.starts_with("greet")
+                || s.starts_with("monitor")
+                || s.starts_with("lambdaUse")),
+            "unexpected skips: {skipped:?}"
+        );
+        assert!(lowered.len() >= 20, "lowered {} methods", lowered.len());
+        let perm = OpcodePermutation::from_seed(1234);
+        let sections = emit_sections(&lowered, &dex, &perm).unwrap();
+        let run_named = |name: &str, args: &[RefValue]| -> RefValue {
+            let id = names.iter().position(|n| n == name).unwrap();
+            execute(&sections.methods, &sections.pools, &perm, id, args)
+                .unwrap_or_else(|e| panic!("{name} id={id} err={e} ir={:?}", lowered[id].instrs))
+        };
+        assert_eq!(
+            run_named("arith", &[RefValue::I32(10), RefValue::I32(3)]),
+            RefValue::I32(111)
+        );
+        assert_eq!(
+            run_named("arithL", &[RefValue::I64(100), RefValue::I64(7)]),
+            RefValue::I64(-112)
+        );
+        assert_eq!(
+            run_named("arithF", &[RefValue::F32(1.5), RefValue::F32(0.5)]),
+            RefValue::I32(1_076_887_552)
+        );
+        assert_eq!(
+            run_named("arithD", &[RefValue::F64(1.5), RefValue::F64(0.5)]),
+            RefValue::I64(4_613_374_868_287_651_840)
+        );
+        assert_eq!(
+            run_named(
+                "casts",
+                &[
+                    RefValue::I32(65),
+                    RefValue::I64(1000),
+                    RefValue::F32(2.5),
+                    RefValue::F64(3.5)
+                ]
+            ),
+            RefValue::I32(3405)
+        );
+        assert_eq!(
+            run_named(
+                "cmps",
+                &[
+                    RefValue::I64(1),
+                    RefValue::I64(2),
+                    RefValue::F32(1.0),
+                    RefValue::F32(2.0),
+                    RefValue::F64(3.0),
+                    RefValue::F64(2.0)
+                ]
+            ),
+            RefValue::I32(457)
+        );
+        assert_eq!(
+            run_named("switchPacked", &[RefValue::I32(2)]),
+            RefValue::I32(12)
+        );
+        assert_eq!(
+            run_named("switchSparse", &[RefValue::I32(7)]),
+            RefValue::I32(2)
+        );
+        assert_eq!(
+            run_named("tryCatch", &[RefValue::I32(0)]),
+            RefValue::I32(-1)
+        );
+        assert_eq!(
+            run_named("tryCatch", &[RefValue::I32(4)]),
+            RefValue::I32(25)
+        );
+        assert_eq!(
+            run_named("highRegs", &[RefValue::I32(1)]),
+            RefValue::I32(350)
+        );
     }
 }

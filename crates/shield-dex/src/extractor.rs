@@ -66,7 +66,10 @@ pub(crate) fn decode_regs(insns: &[u16], insn: &Instruction) -> Vec<u16> {
         0x01 | 0x04 | 0x07 | 0x21 | 0x7b..=0x8f | 0xb0..=0xcf => vec![a4, b4],
         // 11n / 11x: A only
         0x12 => vec![a4],
-        0x0e..=0x11 | 0x1d | 0x1e | 0x27 => vec![a8],
+        // 11x: move-result*, move-exception, return*, monitor-*,
+        // throw. Omitting 0x0a..=0x0d here silently lowered every
+        // move-result/move-exception destination to v0.
+        0x0a..=0x11 | 0x1d | 0x1e | 0x27 => vec![a8],
         // 22x: AA, BBBB
         0x02 | 0x05 | 0x08 => vec![a8, insns[pc + 1]],
         // 32x: AAAA, BBBB
@@ -1149,11 +1152,15 @@ pub fn analyze_types(
             slots.push(RegType::Unknown);
         }
     }
-    if slots.len() > n_regs {
-        return Err(malformed(0, "parameter slots exceed registers_size"));
+    if slots.len() > code.ins_size as usize || code.ins_size as usize > n_regs {
+        return Err(malformed(0, "parameter slots exceed ins_size"));
     }
-    let start = n_regs - slots.len();
-    entry_regs[start..].copy_from_slice(&slots);
+    // Parameter area is the last ins_size registers (§5.1); the
+    // interpreter places this+params at registers_size - ins_size,
+    // so entry typing must use the same base even if a code item
+    // declares trailing unused input slots.
+    let start = n_regs - code.ins_size as usize;
+    entry_regs[start..start + slots.len()].copy_from_slice(&slots);
 
     let mut infer = Infer {
         code,
@@ -1652,14 +1659,32 @@ impl IrOp {
             IrOp::Return { kind: Ref, .. } => 0x13,
             IrOp::Return { .. } => 0x11,
             IrOp::Goto { .. } => 0x14,
-            IrOp::If { obj: false, zero: false, .. } => 0x15,
-            IrOp::If { obj: false, zero: true, .. } => 0x16,
-            IrOp::If { obj: true, zero: false, .. } => 0x17,
-            IrOp::If { obj: true, zero: true, .. } => 0x18,
+            IrOp::If {
+                obj: false,
+                zero: false,
+                ..
+            } => 0x15,
+            IrOp::If {
+                obj: false,
+                zero: true,
+                ..
+            } => 0x16,
+            IrOp::If {
+                obj: true,
+                zero: false,
+                ..
+            } => 0x17,
+            IrOp::If {
+                obj: true,
+                zero: true,
+                ..
+            } => 0x18,
             IrOp::Switch { .. } => 0x19,
             IrOp::Throw { .. } => 0x1a,
             IrOp::MoveException { .. } => 0x1b,
-            IrOp::BinOp { kind, op, lhs, rhs, .. } => {
+            IrOp::BinOp {
+                kind, op, lhs, rhs, ..
+            } => {
                 if matches!(lhs, Operand::Imm(_)) || matches!(rhs, Operand::Imm(_)) {
                     0x43 // BIN_I32_IMM
                 } else {
@@ -1674,7 +1699,11 @@ impl IrOp {
             }
             IrOp::Cmp { .. } => 0x40,
             IrOp::Unary { op, .. } => {
-                if op.sub_code().1 { 0x42 } else { 0x41 }
+                if op.sub_code().1 {
+                    0x42
+                } else {
+                    0x41
+                }
             }
             IrOp::NewInstance { .. } => 0x50,
             IrOp::NewObject { .. } => 0x51,
@@ -1902,7 +1931,7 @@ pub fn lower_method(
             });
         }
     }
-    Ok(ExtractedMethod {
+    let method = ExtractedMethod {
         registers_size: code.registers_size,
         ins_size: code.ins_size,
         is_static: sig.is_static,
@@ -1912,7 +1941,185 @@ pub fn lower_method(
         instrs: out,
         tries,
         has_string_uninit,
-    })
+    };
+    validate_ir(&method, symbols)?;
+    Ok(method)
+}
+
+/// Pre-emission wire validation (§5.5): every invariant the C++
+/// interpreter faults on at runtime — register operands inside
+/// the frame, branch/switch/try targets on instruction
+/// boundaries, invoke argument-slot counts matching the callee
+/// signature (wide parameters take two slots), condition codes
+/// in range — is checked here over the lowered IR. A failure
+/// skips the method instead of shipping bytecode that crashes
+/// on device. This is the host half of the emit/interpreter
+/// contract; `docs/shield-dex.md` §5.5 is the checklist.
+fn validate_ir(method: &ExtractedMethod, symbols: &dyn Symbols) -> Result<(), ExtractError> {
+    let fail = || ExtractError::Skip(SkipReason::ValidationFailed);
+    if method.registers_size == 0
+        || method.registers_size > crate::rules::MAX_REGISTERS
+        || method.ins_size > method.registers_size
+        || method.instrs.is_empty()
+    {
+        return Err(fail());
+    }
+    let param_slots: usize = method
+        .param_descriptors
+        .iter()
+        .map(|p| if RegType::is_wide_descriptor(p) { 2 } else { 1 })
+        .sum();
+    if param_slots + usize::from(!method.is_static) > method.ins_size as usize {
+        return Err(fail());
+    }
+    let boundaries: std::collections::BTreeSet<usize> =
+        method.instrs.iter().map(|i| i.orig_pc).collect();
+    if boundaries.len() != method.instrs.len() {
+        return Err(fail());
+    }
+    let reg_ok = |r: u16| r < method.registers_size;
+    let slots_of = |params: &[String]| -> usize {
+        params
+            .iter()
+            .map(|p| if RegType::is_wide_descriptor(p) { 2 } else { 1 })
+            .sum()
+    };
+    for instr in &method.instrs {
+        let mut regs: Vec<u16> = Vec::new();
+        match &instr.op {
+            IrOp::Nop | IrOp::ReturnVoid => {}
+            IrOp::Move { dst, src, .. } => regs.extend([*dst, *src]),
+            IrOp::Const32 { dst, .. }
+            | IrOp::Const64 { dst, .. }
+            | IrOp::ConstNull { dst }
+            | IrOp::ConstString { dst, .. }
+            | IrOp::ConstClass { dst, .. }
+            | IrOp::NewInstance { dst, .. }
+            | IrOp::MoveException { dst }
+            | IrOp::MoveResult { dst, .. } => regs.push(*dst),
+            IrOp::Return { src, .. } | IrOp::Throw { src } => regs.push(*src),
+            IrOp::Goto { target_pc } => {
+                if !boundaries.contains(target_pc) {
+                    return Err(fail());
+                }
+            }
+            IrOp::If {
+                cond,
+                lhs,
+                rhs,
+                target_pc,
+                zero,
+                ..
+            } => {
+                if *cond > 5 || !boundaries.contains(target_pc) || (*zero && rhs.is_some()) {
+                    return Err(fail());
+                }
+                regs.push(*lhs);
+                if let Some(rhs) = rhs {
+                    regs.push(*rhs);
+                }
+            }
+            IrOp::Switch {
+                src,
+                cases,
+                default_pc,
+            } => {
+                if !boundaries.contains(default_pc)
+                    || cases.iter().any(|(_, t)| !boundaries.contains(t))
+                {
+                    return Err(fail());
+                }
+                regs.push(*src);
+            }
+            IrOp::Cmp { dst, lhs, rhs, .. } => regs.extend([*dst, *lhs, *rhs]),
+            IrOp::BinOp { dst, lhs, rhs, .. } => {
+                regs.push(*dst);
+                for operand in [lhs, rhs] {
+                    if let Operand::Reg(r) = operand {
+                        regs.push(*r);
+                    }
+                }
+            }
+            IrOp::Unary { dst, src, .. } => regs.extend([*dst, *src]),
+            IrOp::NewObject {
+                dst,
+                method_idx,
+                args,
+                ..
+            } => {
+                let sig = symbols.method(*method_idx).ok_or_else(fail)?;
+                if sig.name != "<init>"
+                    || args.first() != Some(dst)
+                    || args.len() != 1 + slots_of(&sig.params)
+                {
+                    return Err(fail());
+                }
+                regs.push(*dst);
+                regs.extend(args.iter().copied());
+            }
+            IrOp::CheckCast { reg, .. } => regs.push(*reg),
+            IrOp::InstanceOf { dst, src, .. } => regs.extend([*dst, *src]),
+            IrOp::NewArray { dst, size, .. } => regs.extend([*dst, *size]),
+            IrOp::ArrayLength { dst, src } => regs.extend([*dst, *src]),
+            IrOp::ArrayGet {
+                dst, array, index, ..
+            } => regs.extend([*dst, *array, *index]),
+            IrOp::ArrayPut {
+                value,
+                array,
+                index,
+                ..
+            } => regs.extend([*value, *array, *index]),
+            IrOp::FillArray { array, width, data } => {
+                if !matches!(width, 1 | 2 | 4 | 8) || data.len() % (*width as usize) != 0 {
+                    return Err(fail());
+                }
+                regs.push(*array);
+            }
+            IrOp::FilledNewArray { args, .. } => {
+                if args.len() > u8::MAX as usize {
+                    return Err(fail());
+                }
+                regs.extend(args.iter().copied());
+            }
+            IrOp::FieldGet { obj, dst, .. } => {
+                regs.push(*dst);
+                if let Some(obj) = obj {
+                    regs.push(*obj);
+                }
+            }
+            IrOp::FieldPut { obj, value, .. } => {
+                regs.push(*value);
+                if let Some(obj) = obj {
+                    regs.push(*obj);
+                }
+            }
+            IrOp::Invoke {
+                kind,
+                method_idx,
+                args,
+            } => {
+                let sig = symbols.method(*method_idx).ok_or_else(fail)?;
+                let receiver = usize::from(*kind != InvokeKind::Static);
+                if args.len() != receiver + slots_of(&sig.params) || args.len() > u8::MAX as usize {
+                    return Err(fail());
+                }
+                regs.extend(args.iter().copied());
+            }
+        }
+        if regs.iter().any(|&r| !reg_ok(r)) {
+            return Err(fail());
+        }
+    }
+    for t in &method.tries {
+        if !boundaries.contains(&t.start_pc)
+            || !boundaries.contains(&t.handler_pc)
+            || t.end_pc < t.start_pc
+        {
+            return Err(fail());
+        }
+    }
+    Ok(())
 }
 
 fn lower_one(
@@ -2038,10 +2245,22 @@ fn lower_one(
             size: r(1),
             type_idx: index(code)?,
         },
-        0x24 | 0x25 => IrOp::FilledNewArray {
-            type_idx: index(code)?,
-            args: regs.clone(),
-        },
+        0x24 | 0x25 => {
+            // The Dalvik argument count is in words: a wide (J/D)
+            // element occupies two register slots, but the IR (and
+            // the interpreter) list one register per element.
+            let type_idx = index(code)?;
+            let desc = symbols
+                .type_descriptor(type_idx)
+                .ok_or_else(|| malformed(pc, "type index out of range"))?;
+            let wide = matches!(desc.as_bytes().get(1), Some(b'J' | b'D'));
+            let args = if wide {
+                regs.iter().step_by(2).copied().collect()
+            } else {
+                regs.clone()
+            };
+            IrOp::FilledNewArray { type_idx, args }
+        }
         0x26 => {
             let payload_pc = pc as i64 + decode_u32(insns, pc) as i32 as i64;
             let payload_pc = check_payload(insns, pc, payload_pc, PayloadKind::FillArrayData)?;
@@ -2793,30 +3012,53 @@ mod tests {
                 0x00a6, 0x0201, // add-float
                 0x03ab, 0x0504, // add-double
                 0x0048, 0x0201, // aget-byte
-                0x1055, 0,      // iget-boolean v0, v1, field 0
-                0x0065, 1,      // sget-char v0, field 1
+                0x1055, 0, // iget-boolean v0, v1, field 0
+                0x0065, 1, // sget-char v0, field 1
                 0x000e,
             ],
             6,
         );
         let m = lower_method(&c, &static_sig(&[]), &symbols()).unwrap();
         let o = ops(&m);
-        assert!(matches!(o[0], IrOp::BinOp { kind: BinKind::F32, .. }));
+        assert!(matches!(
+            o[0],
+            IrOp::BinOp {
+                kind: BinKind::F32,
+                ..
+            }
+        ));
         assert_eq!(o[0].canonical_opcode(), Some(0x36));
-        assert!(matches!(o[1], IrOp::BinOp { kind: BinKind::F64, .. }));
+        assert!(matches!(
+            o[1],
+            IrOp::BinOp {
+                kind: BinKind::F64,
+                ..
+            }
+        ));
         assert_eq!(o[1].canonical_opcode(), Some(0x3b));
         assert!(matches!(
             o[2],
-            IrOp::ArrayGet { kind: ValueKind::Byte, .. }
+            IrOp::ArrayGet {
+                kind: ValueKind::Byte,
+                ..
+            }
         ));
         assert!(matches!(
             o[3],
-            IrOp::FieldGet { kind: ValueKind::Bool, obj: Some(1), .. }
+            IrOp::FieldGet {
+                kind: ValueKind::Bool,
+                obj: Some(1),
+                ..
+            }
         ));
         assert_eq!(o[3].canonical_opcode(), Some(0x60));
         assert!(matches!(
             o[4],
-            IrOp::FieldGet { kind: ValueKind::Char, obj: None, .. }
+            IrOp::FieldGet {
+                kind: ValueKind::Char,
+                obj: None,
+                ..
+            }
         ));
         assert_eq!(o[4].canonical_opcode(), Some(0x62));
         assert_eq!(ValueKind::Bool.code(), 1);

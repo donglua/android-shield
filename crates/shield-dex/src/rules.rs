@@ -39,6 +39,11 @@ pub enum SkipReason {
     AmbiguousZeroType,
     DexIndexOverflow,
     UnsupportedDexFeature,
+    /// Lowered IR failed the pre-emission wire validation
+    /// (register/target/argument-count bounds); the method is
+    /// left unvirtualized rather than shipping bytecode the
+    /// interpreter would fault on.
+    ValidationFailed,
 }
 
 impl SkipReason {
@@ -54,6 +59,7 @@ impl SkipReason {
             SkipReason::AmbiguousZeroType => "AMBIGUOUS_ZERO_TYPE",
             SkipReason::DexIndexOverflow => "DEX_INDEX_OVERFLOW",
             SkipReason::UnsupportedDexFeature => "UNSUPPORTED_DEX_FEATURE",
+            SkipReason::ValidationFailed => "VALIDATION_FAILED",
         }
     }
 }
