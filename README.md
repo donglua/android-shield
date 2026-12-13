@@ -62,3 +62,24 @@ android-shield/
 ```
 
 两个脚本均支持 `--check` 干跑校验（只校验工具链并打印将执行的命令）。产物分别输出到 `dist/native/<abi>/libshield.so` 与 `dist/bridge/vmp-bridge.dex`，经 `shield-cli protect --bridge-dex / --native-lib-dir` 注入。
+
+## 最简加固命令
+
+配置文件可选。无 `--config` 时规则默认取 APK manifest 的应用包名
+（include `<包名>.*`，exclude 运行时包 `com.shield.rt.*`），`--output`
+默认同目录 `<输入>-protected.apk`，`report.json` 与 `vmp-mapping.txt`
+默认落在 output 同目录：
+
+```bash
+cargo run --release -p shield-cli -- protect \
+  --input app.apk \
+  --bridge-dex dist/bridge/vmp-bridge.dex \
+  --native-lib-dir dist/native \
+  --keystore release.p12 \
+  --ks-pass env:SHIELD_KS_PASS \
+  --ks-key-alias release
+```
+
+`--include <glob>` / `--exclude <glob>`（可重复）与 `--mode` 可覆盖
+配置文件对应字段；`report.json` 的 `rules_source` 记录生效规则来源
+（`default` / `config` / `cli`）。完整配置见 `docs/architecture.md` §5。

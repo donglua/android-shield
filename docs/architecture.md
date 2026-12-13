@@ -125,8 +125,25 @@ Nonce 与密钥派生约定：
 
 ## 5. CLI 接口与配置约定
 
+配置文件可选。无 `--config` 时规则默认取 APK manifest 的应用包名
+（include `<包名>.*`，exclude 运行时包 `com.shield.rt.*`，mode `fast`，
+VMP 启用）；`--output` 默认同目录 `<输入>-protected.apk`，
+`report.json` 与 `vmp-mapping.txt` 默认落在 output 同目录。
+`--include <glob>` / `--exclude <glob>`（可重复）与 `--mode` 覆盖
+配置文件对应字段，CLI 优先；`report.json` 的 `rules_source` 记录
+生效规则来源（`default` / `config` / `cli`）及生效规则列表。
+
 ```bash
-# 执行加固（未混淆包可省略 --r8-mapping；口令推荐使用 env:/file: 避免泄露于 CI 日志与 ps 进程表）
+# 最简加固（无配置文件）
+shield-cli protect \
+  --input app.apk \
+  --bridge-dex dist/bridge/vmp-bridge.dex \
+  --native-lib-dir dist/native \
+  --keystore release.p12 \
+  --ks-pass env:SHIELD_KS_PASS \
+  --ks-key-alias release
+
+# 完整参数（未混淆包可省略 --r8-mapping；口令推荐使用 env:/file: 避免泄露于 CI 日志与 ps 进程表）
 shield-cli protect \
   --input app.apk \
   --output app-protected.apk \
