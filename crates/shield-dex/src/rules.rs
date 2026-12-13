@@ -1140,7 +1140,7 @@ pub fn check_const_string_remap(dex: &DexFile, string_remap: &[u32]) -> Result<(
 pub fn check_invoke_super_interface(dex: &DexFile, code: &CodeItem) -> Result<(), SkipReason> {
     let insns = opcode::scan(&code.insns).map_err(|_| SkipReason::UnsupportedOpcode)?;
     for insn in insns {
-        if insn.payload.is_some() || !matches!(insn.opcode, 0x6f | 0x7c) {
+        if insn.payload.is_some() || !matches!(insn.opcode, 0x6f | 0x75) {
             continue;
         }
         let operands = opcode::index_operands(&code.insns, insn.pc)
@@ -1836,6 +1836,12 @@ com.example.Unrenamed -> com.example.Unrenamed:
         // invoke-virtual to the same interface is fine.
         let virtual_code = code(1, vec![0x106e, 0, 0, 0x000e]);
         assert_eq!(check_invoke_super_interface(&dex, &virtual_code), Ok(()));
+        // invoke-super/range (0x75) is the range form, same rule.
+        let super_range_code = code(1, vec![0x0175, 0, 0, 0x000e]);
+        assert_eq!(
+            check_invoke_super_interface(&dex, &super_range_code),
+            Err(SkipReason::InvokeSuperInterfaceDefault)
+        );
 
         assert_eq!(check_dex_features(&dex), Ok(()));
         dex.map_list.push(crate::header::MapItem {

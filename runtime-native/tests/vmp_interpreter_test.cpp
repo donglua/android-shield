@@ -539,6 +539,78 @@ int test_register_fault_diagnostics_and_const_class() {
     return 0;
 }
 
+// invoke-super to an interface default method: the method
+// reference owner is the interface, while the declaring class's
+// superclass is java/lang/Object. Resolution must use the owner
+// for both GetMethodID and CallNonvirtual, never GetSuperclass
+// of the declaring class.
+int test_invoke_super_interface_default_owner() {
+    shield::testing::MockJniHarness jni;
+    jni.jni_table.CallNonvirtualIntMethodA =
+        [](JNIEnv*, jobject, jclass clazz, jmethodID, const jvalue*) -> jint {
+        auto* mock_cls = static_cast<shield::testing::MockClassObject*>(clazz);
+        if (mock_cls != nullptr) {
+            shield::testing::mock_state_slot()->last_nonvirtual_owner = mock_cls->name;
+        }
+        return 7;
+    };
+
+    std::vector<std::uint8_t> code;
+    code.push_back(shld::opcode::NEW_INSTANCE);
+    code.push_back(1);            // dst v1
+    push_u32_le(code, 0);         // type 0 (impl)
+    code.push_back(shld::opcode::INVOKE_SUPER);
+    push_u32_le(code, 0);         // pool method 0 (owner = interface)
+    code.push_back(1);            // argc (receiver only)
+    code.push_back(1);            // argv v1
+    code.push_back(shld::opcode::MOVE_RESULT_32);
+    code.push_back(0);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+    auto prog = make_single_method_program(2, 0, code, false);
+
+    const char* strings[] = {"Lx/Impl;", "x/Impl", "Lx/Factory;", "x/Factory",
+                             "create", "()I"};
+    std::vector<std::uint8_t> blob;
+    for (const char* text : strings) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+    }
+    prog.pools.header.str_blob_off = 48;
+    prog.pools.plaintext.assign(48, 0);
+    prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+    prog.pools.header.param_kinds_off =
+        static_cast<std::uint32_t>(prog.pools.plaintext.size());
+    shield::container::PoolTypeEntry impl;
+    impl.desc_str_idx = 0;
+    impl.findclass_str_idx = 1;
+    prog.pools.types.push_back(impl);
+    shield::container::PoolTypeEntry factory;
+    factory.desc_str_idx = 2;
+    factory.findclass_str_idx = 3;
+    prog.pools.types.push_back(factory);
+    shield::container::PoolMethodEntry method;
+    method.owner_type_idx = 1;  // interface, not Object
+    method.name_str_idx = 4;
+    method.desc_str_idx = 5;
+    method.param_kinds_rel_off = 0;
+    method.flags = 0x0004;  // interface
+    method.ret_kind = shld::value_kind::INT;
+    method.param_count = 0;
+    prog.pools.methods.push_back(method);
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) == shield::Status::kOk);
+    CHECK(res.i32_value == 7);
+    CHECK(jni.state.last_get_method_owner == "x/Factory");
+    CHECK(jni.state.last_nonvirtual_owner == "x/Factory");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -558,6 +630,9 @@ int main() {
         return 1;
     }
     if (test_register_fault_diagnostics_and_const_class() != 0) {
+        return 1;
+    }
+    if (test_invoke_super_interface_default_owner() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";

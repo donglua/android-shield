@@ -38,6 +38,8 @@ struct MockJniState {
     std::string exception_message;
     std::vector<std::unique_ptr<_jobject>> owned_objects;
     std::vector<std::string> registered_method_names;
+    std::string last_get_method_owner;
+    std::string last_nonvirtual_owner;
 };
 
 inline MockJniState*& mock_state_slot() noexcept {
@@ -129,6 +131,9 @@ inline jboolean is_same_object(JNIEnv* /*env*/, jobject ref1, jobject ref2) {
 
 inline jmethodID get_method_id(JNIEnv* /*env*/, jclass clazz, const char* name, const char* sig) {
     auto* mock_cls = static_cast<MockClassObject*>(clazz);
+    if (mock_cls != nullptr) {
+        mock_state_slot()->last_get_method_owner = mock_cls->name;
+    }
     if (mock_cls != nullptr && mock_cls->name == "java/lang/Integer" &&
         name != nullptr && std::strcmp(name, "intValue") == 0 &&
         sig != nullptr && std::strcmp(sig, "()I") == 0) {
@@ -267,7 +272,11 @@ public:
         jni_table.CallStaticShortMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jshort { return jshort{}; };
         jni_table.CallNonvirtualShortMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jshort { return obj != nullptr ? static_cast<jshort>(static_cast<MockIntObject*>(obj)->value) : jshort{}; };
         jni_table.CallStaticIntMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jint { return jint{}; };
-        jni_table.CallNonvirtualIntMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jint { return obj != nullptr ? static_cast<jint>(static_cast<MockIntObject*>(obj)->value) : jint{}; };
+        jni_table.CallNonvirtualIntMethodA = [](JNIEnv*, jobject obj, jclass clazz, jmethodID, const jvalue*) -> jint {
+            auto* mock_cls = static_cast<MockClassObject*>(clazz);
+            if (mock_cls != nullptr) mock_state_slot()->last_nonvirtual_owner = mock_cls->name;
+            return obj != nullptr ? static_cast<jint>(static_cast<MockIntObject*>(obj)->value) : jint{};
+        };
         jni_table.CallLongMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jlong { return obj != nullptr ? static_cast<jlong>(static_cast<MockIntObject*>(obj)->value) : jlong{}; };
         jni_table.CallStaticLongMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jlong { return jlong{}; };
         jni_table.CallNonvirtualLongMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jlong { return obj != nullptr ? static_cast<jlong>(static_cast<MockIntObject*>(obj)->value) : jlong{}; };

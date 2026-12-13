@@ -1463,33 +1463,21 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
         return Flow::kContinue;
     }
 
-    jclass cls = nullptr;
-    jmethodID mid = nullptr;
-    if (op == INVOKE_SUPER) {
-        // Anchor on the declaring class, never GetObjectClass(this).
-        jclass declaring = resolve_class(meta_.declaring_class_idx);
-        if (declaring == nullptr) {
-            if (jni_failed(flow)) return flow;
-            return fail_flow(Status::kInvalidOpcode);
-        }
-        cls = env_->GetSuperclass(declaring);
-        if (cls == nullptr) {
-            if (jni_failed(flow)) return flow;
-            return fail_flow(Status::kInvalidOpcode);
-        }
-        // Keep the superclass ref for the frame lifetime via cache
-        // under a synthetic key.
-        class_cache_[0xffffff00u + static_cast<std::uint32_t>(class_cache_.size())] = cls;
-        mid = env_->GetMethodID(cls, name, desc);
-    } else {
-        cls = resolve_class(method->owner_type_idx);
-        if (cls == nullptr) {
-            if (jni_failed(flow)) return flow;
-            return fail_flow(Status::kInvalidOpcode);
-        }
-        mid = is_static ? env_->GetStaticMethodID(cls, name, desc)
-                        : env_->GetMethodID(cls, name, desc);
+    // Resolve on the method reference's owner class for every
+    // invoke kind. For invoke-super the owner is the superclass
+    // named by the reference, or the interface for a default
+    // method call (Interface.super.m()); deriving the superclass
+    // of the declaring class instead resolves interface defaults
+    // on java/lang/Object and fails with NoSuchMethodError.
+    // CallNonvirtual with the owner class preserves super/direct
+    // semantics without virtual dispatch through the receiver.
+    jclass cls = resolve_class(method->owner_type_idx);
+    if (cls == nullptr) {
+        if (jni_failed(flow)) return flow;
+        return fail_flow(Status::kInvalidOpcode);
     }
+    jmethodID mid = is_static ? env_->GetStaticMethodID(cls, name, desc)
+                              : env_->GetMethodID(cls, name, desc);
     if (mid == nullptr) {
         if (jni_failed(flow)) return flow;
         return fail_flow(Status::kInvalidOpcode);
