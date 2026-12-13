@@ -85,7 +85,8 @@ cargo run --release -p shield-cli -- protect \
 （`default` / `config` / `cli`）。完整配置见 `docs/architecture.md` §5。
 
 终端交互运行时，缺失的必填项会逐项提示输入（输入 APK、keystore、
-隐藏输入的口令、从 keystore 列出的 alias 中选择），`dist/` 下已有
+隐藏输入的库口令与私钥口令——私钥口令提前询问，留空表示与库口令
+相同——以及从 keystore 列出的 alias 中选择），`dist/` 下已有
 预编译产物时会提示确认使用；因此只运行 `shield-cli protect` 也可
 完成加固。非终端（CI/管道）不提示，缺参直接报错；`--no-interactive`
 可显式关闭提示。显式参数始终优先，交互只补缺失项。

@@ -47,7 +47,9 @@ protect options:
   --keystore <path>        JKS or PKCS#12 keystore (detected by content)
   --ks-pass <source>       Keystore password: env:VAR | file:PATH | pass:VALUE
   --ks-key-alias <alias>   Key entry alias
-  --key-pass <source>      Key password source (default: keystore password)
+  --key-pass <source>      Key password: env:VAR | file:PATH | pass:VALUE
+                           (alias: --key-password; default: keystore
+                           password)
   --cert <pem>             PEM certificate chain (with --key)
   --key <pem>              PEM private key (with --cert)
   --bridge-dex <path>      Precompiled vmp-bridge.dex to append
@@ -57,7 +59,9 @@ protect options:
   --no-interactive         Never prompt for missing values
 
 When stdin is a terminal, missing protect values (input, keystore,
-password, alias) are asked interactively; prebuilts under dist/ are
+passwords, alias) are asked interactively, including the key
+password up front (empty answer: same as the keystore password);
+prebuilts under dist/ are
 offered for confirmation. Non-terminal stdin never prompts.
 
 inspect options:
@@ -184,12 +188,20 @@ fn resolve_password(spec: &str, what: &str) -> Result<Vec<u8>, String> {
     source.resolve().map_err(|e| e.to_string())
 }
 
+/// Key password from `--key-pass` / `--key-password`, if given.
+fn key_password_option(options: &Options) -> Result<Option<Vec<u8>>, String> {
+    match opt(options, "key-pass").or_else(|| opt(options, "key-password")) {
+        Some(spec) => Ok(Some(resolve_password(spec, "key password")?)),
+        None => Ok(None),
+    }
+}
+
 fn load_signing_key(
     options: &Options,
     keystore_path: Option<&str>,
     mut store_password: Option<Vec<u8>>,
     alias: Option<&str>,
-    interactive: bool,
+    prompted_key_password: Option<Vec<u8>>,
 ) -> Result<SigningKey, String> {
     if let Some(keystore_path) = keystore_path {
         let bytes = read_file(keystore_path)?;
@@ -197,36 +209,18 @@ fn load_signing_key(
         let mut store_password = store_password
             .take()
             .ok_or_else(|| "--ks-pass is required".to_string())?;
-        let mut key_password = match opt(options, "key-pass") {
-            Some(spec) => Some(resolve_password(spec, "key password")?),
-            None => None,
+        // Precedence: --key-pass/--key-password, then the
+        // interactively entered key password, then (inside the
+        // loaders) the store password.
+        let mut key_password = match key_password_option(options)? {
+            Some(password) => Some(password),
+            None => prompted_key_password,
         };
-        let load = |key_password: Option<&[u8]>| {
-            if is_jks {
-                load_jks(&bytes, &store_password, key_password, alias)
-            } else {
-                load_pkcs12(&bytes, &store_password, key_password, alias)
-            }
+        let result = if is_jks {
+            load_jks(&bytes, &store_password, key_password.as_deref(), alias)
+        } else {
+            load_pkcs12(&bytes, &store_password, key_password.as_deref(), alias)
         };
-        let mut result = load(key_password.as_deref());
-        // The store password passed integrity/MAC but private key
-        // decryption failed and no separate key password was
-        // given: the key password likely differs from the store
-        // password. In interactive mode ask for it (hidden input)
-        // and retry once instead of failing.
-        if interactive
-            && key_password.is_none()
-            && matches!(&result, Err(error) if error.to_string().contains("private key decryption failed"))
-        {
-            eprintln!(
-                "note: private key decryption failed with the store password; \
-                 the key password may differ"
-            );
-            let mut prompted =
-                prompt::Prompter::ask_secret(&mut prompt::TerminalPrompter, "Key password")?;
-            result = load(Some(&prompted));
-            prompted.fill(0);
-        }
         store_password.fill(0);
         if let Some(password) = &mut key_password {
             password.fill(0);
@@ -236,9 +230,9 @@ fn load_signing_key(
     if let (Some(cert), Some(key)) = (opt(options, "cert"), opt(options, "key")) {
         let cert_pem = read_text(cert)?;
         let key_pem = read_text(key)?;
-        let mut key_password = match opt(options, "key-pass") {
-            Some(spec) => Some(resolve_password(spec, "key password")?),
-            None => None,
+        let mut key_password = match key_password_option(options)? {
+            Some(password) => Some(password),
+            None => prompted_key_password,
         };
         let result = load_pem_with_password(&cert_pem, &key_pem, key_password.as_deref());
         if let Some(password) = &mut key_password {
@@ -309,18 +303,15 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
             keystore: opt(options, "keystore"),
             pem_signing: opt(options, "cert").is_some() && opt(options, "key").is_some(),
             store_password: store_password.clone(),
+            key_password: key_password_option(options)?,
             alias: opt(options, "ks-key-alias"),
             bridge_dex: opt(options, "bridge-dex"),
             native_lib_dir: opt(options, "native-lib-dir"),
         };
-        let key_password = match opt(options, "key-pass") {
-            Some(spec) => Some(resolve_password(spec, "key password")?),
-            None => None,
-        };
         filled = prompt::fill_missing(
             &current,
             &mut prompt::TerminalPrompter,
-            &|keystore, password| list_key_aliases(keystore, password, key_password.as_deref()),
+            &|keystore, password, key| list_key_aliases(keystore, password, key),
             &|path| std::path::Path::new(path).exists(),
         )?;
         if store_password.is_none() {
@@ -375,7 +366,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         opt(options, "keystore").or(filled.keystore.as_deref()),
         store_password,
         opt(options, "ks-key-alias").or(filled.alias.as_deref()),
-        interactive,
+        filled.key_password.clone(),
     )?;
     let bridge_dex = match opt(options, "bridge-dex").or(filled.bridge_dex.as_deref()) {
         Some(path) => Some(read_file(path)?),
@@ -477,6 +468,20 @@ mod tests {
             sibling_path("app-protected.apk", "vmp-mapping.txt"),
             "vmp-mapping.txt"
         );
+    }
+
+    #[test]
+    fn key_password_alias_matches_key_pass() {
+        for name in ["key-pass", "key-password"] {
+            let args = vec![format!("--{name}"), "pass:secret".to_string()];
+            let options = parse_options(&args).unwrap();
+            assert_eq!(
+                key_password_option(&options).unwrap().as_deref(),
+                Some(b"secret".as_slice())
+            );
+        }
+        let options = parse_options(&[]).unwrap();
+        assert!(key_password_option(&options).unwrap().is_none());
     }
 
     #[test]
