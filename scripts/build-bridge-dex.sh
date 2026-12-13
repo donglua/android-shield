@@ -133,8 +133,13 @@ if [[ ${#sources[@]} -eq 0 ]]; then
     exit 1
 fi
 
+# Java 8 source/target is intentional: the bridge must stay within
+# the bytecode level d8 accepts for the minSdk 24 floor. Newer JDKs
+# warn that source/target 8 is obsolete; -Xlint:-options silences
+# only that options-category warning, other warnings still show.
+javac_opts=(-source 8 -target 8 -Xlint:-options)
 if [[ "$check_only" == 1 ]]; then
-    printf 'javac -source 8 -target 8 -bootclasspath %q -d %q' "$android_jar" "$classes_dir"
+    printf 'javac -source 8 -target 8 -Xlint:-options -bootclasspath %q -d %q' "$android_jar" "$classes_dir"
     printf ' %q' "${sources[@]}"
     printf '\n%q --min-api %q --output %q' "$d8_bin" "$api" "$dex_dir"
     printf ' %q' "$classes_dir/com/shield/rt/VmpRuntime.class"
@@ -144,7 +149,7 @@ fi
 
 rm -rf "$classes_dir" "$dex_dir"
 mkdir -p "$classes_dir" "$dex_dir" "$out_dir"
-javac -source 8 -target 8 -bootclasspath "$android_jar" \
+javac "${javac_opts[@]}" -bootclasspath "$android_jar" \
     -d "$classes_dir" "${sources[@]}"
 class_files=()
 while IFS= read -r line; do
