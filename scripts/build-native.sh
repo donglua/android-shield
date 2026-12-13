@@ -42,7 +42,23 @@ if [[ -z "$ndk_home" ]]; then
 fi
 toolchain="$ndk_home/build/cmake/android.toolchain.cmake"
 if [[ ! -f "$toolchain" ]]; then
-    echo "error: NDK CMake toolchain not found: $toolchain" >&2
+    # Some installers nest the NDK one level deeper, e.g.
+    # <ndk>/android-ndk-r29/build/cmake/android.toolchain.cmake;
+    # adopt that inner directory as the NDK root.
+    for candidate in \
+        "$ndk_home"/android-ndk-*/build/cmake/android.toolchain.cmake; do
+        if [[ -f "$candidate" ]]; then
+            toolchain="$candidate"
+            ndk_home="${candidate%/build/cmake/android.toolchain.cmake}"
+            echo "note: using nested NDK root: $ndk_home"
+            break
+        fi
+    done
+fi
+if [[ ! -f "$toolchain" ]]; then
+    echo "error: NDK CMake toolchain not found; searched:" >&2
+    echo "       $ndk_home/build/cmake/android.toolchain.cmake" >&2
+    echo "       $ndk_home/android-ndk-*/build/cmake/android.toolchain.cmake" >&2
     exit 1
 fi
 command -v cmake >/dev/null || { echo "error: cmake not on PATH" >&2; exit 1; }
