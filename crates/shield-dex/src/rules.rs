@@ -860,15 +860,32 @@ impl IndexCapacity {
     /// `21c` `const-string` operand, checked separately by
     /// [`check_const_string_remap`].
     pub fn check(&self) -> Result<(), SkipReason> {
-        let over = |current: usize, added: usize| current + added > MAX_INDEX_TABLE;
-        if over(self.types, self.additions.types)
-            || over(self.protos, self.additions.protos)
-            || over(self.fields, self.additions.fields)
-            || over(self.methods, self.additions.methods)
-        {
+        if self.overflow_detail().is_some() {
             Err(SkipReason::DexIndexOverflow)
         } else {
             Ok(())
+        }
+    }
+
+    /// Human-readable per-table overflow counts for `report.json`
+    /// warnings, or `None` when every table fits.
+    pub fn overflow_detail(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            ("type_ids", self.types, self.additions.types),
+            ("proto_ids", self.protos, self.additions.protos),
+            ("field_ids", self.fields, self.additions.fields),
+            ("method_ids", self.methods, self.additions.methods),
+        ]
+        .into_iter()
+        .filter(|(_, current, added)| current + added > MAX_INDEX_TABLE)
+        .map(|(table, current, added)| {
+            format!("{table} has {current} entries, stub injection adds {added}, limit is {MAX_INDEX_TABLE}")
+        })
+        .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("; "))
         }
     }
 }
@@ -881,6 +898,34 @@ impl IndexCapacity {
 /// (randomized bridge class names in hardened mode change the
 /// strings, not the counts).
 pub fn estimate_stub_additions(dex: &DexFile) -> IndexAdditions {
+    estimate_stub_additions_for(
+        dex,
+        &[
+            "V",
+            "Z",
+            "B",
+            "C",
+            "S",
+            "I",
+            "J",
+            "F",
+            "D",
+            "Ljava/lang/Object;",
+        ],
+        &["Z", "B", "C", "S", "I", "J", "F", "D"],
+    )
+}
+
+/// Like [`estimate_stub_additions`], but only for the bridge entry
+/// points the selected methods' stubs reference: `exec*` variants
+/// for `return_descriptors` and boxing `valueOf` for primitive
+/// `parameter_descriptors`. Must stay in lockstep with
+/// `remap::bridge_symbol_additions_for`.
+pub fn estimate_stub_additions_for(
+    dex: &DexFile,
+    return_descriptors: &[&str],
+    parameter_descriptors: &[&str],
+) -> IndexAdditions {
     const BRIDGE: &str = "Lcom/shield/rt/VmpRuntime;";
     let exec_returns = [
         "V",
@@ -972,6 +1017,16 @@ pub fn estimate_stub_additions(dex: &DexFile) -> IndexAdditions {
         "[Ljava/lang/Object;".to_string(),
     ];
     for (name, ret) in exec_names.iter().zip(exec_returns) {
+        let needed = if ret == "Ljava/lang/Object;" {
+            return_descriptors
+                .iter()
+                .any(|d| d.starts_with('L') || d.starts_with('['))
+        } else {
+            return_descriptors.contains(&ret)
+        };
+        if !needed {
+            continue;
+        }
         require_type(BRIDGE, &mut needed_strings, &mut needed_types);
         require_type(ret, &mut needed_strings, &mut needed_types);
         for param in &exec_params {
@@ -987,6 +1042,9 @@ pub fn estimate_stub_additions(dex: &DexFile) -> IndexAdditions {
         ));
     }
     for (class, prim) in boxing {
+        if !parameter_descriptors.contains(&prim) {
+            continue;
+        }
         require_type(class, &mut needed_strings, &mut needed_types);
         require_type(prim, &mut needed_strings, &mut needed_types);
         needed_strings.insert("valueOf".to_string());

@@ -82,7 +82,14 @@ pub struct RemapOutcome {
 pub enum RemapError {
     /// A table would exceed the 64K capacity rule, or a `21c`
     /// `const-string` operand would reach 65536 after reordering.
-    DexIndexOverflow,
+    /// Carries the offending table and counts so callers can report
+    /// exactly which table overflowed and by how much.
+    DexIndexOverflow {
+        table: &'static str,
+        current: usize,
+        added: usize,
+        limit: usize,
+    },
     /// The DEX carries a section phase 1 does not reorder
     /// (`hiddenapi_class_data_item` or a link section).
     UnsupportedDexFeature,
@@ -95,7 +102,15 @@ pub enum RemapError {
 impl fmt::Display for RemapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DexIndexOverflow => write!(f, "DEX index capacity exceeded after remapping"),
+            Self::DexIndexOverflow {
+                table,
+                current,
+                added,
+                limit,
+            } => write!(
+                f,
+                "DEX index capacity exceeded after remapping: {table} has {current} entries,                  stub injection adds {added}, limit is {limit}"
+            ),
             Self::UnsupportedDexFeature => {
                 write!(f, "DEX feature is not supported by remapping")
             }
@@ -112,7 +127,12 @@ impl std::error::Error for RemapError {}
 impl From<SkipReason> for RemapError {
     fn from(reason: SkipReason) -> Self {
         match reason {
-            SkipReason::DexIndexOverflow => Self::DexIndexOverflow,
+            SkipReason::DexIndexOverflow => Self::DexIndexOverflow {
+                table: "index_ids",
+                current: 0,
+                added: 0,
+                limit: rules::MAX_INDEX_TABLE,
+            },
             SkipReason::UnsupportedDexFeature => Self::UnsupportedDexFeature,
             _ => Self::BadCode { pc: 0 },
         }
@@ -135,6 +155,37 @@ fn shorty(return_descriptor: &str, parameters: &[String]) -> String {
 /// entry points on `bridge_descriptor`, `Object[]`, and the eight
 /// boxing `valueOf` methods.
 pub fn bridge_symbol_additions(bridge_descriptor: &str) -> SymbolAdditions {
+    bridge_symbol_additions_for(
+        bridge_descriptor,
+        &[
+            "V",
+            "Z",
+            "B",
+            "C",
+            "S",
+            "I",
+            "J",
+            "F",
+            "D",
+            "Ljava/lang/Object;",
+        ],
+        &["Z", "B", "C", "S", "I", "J", "F", "D"],
+    )
+}
+
+/// Symbol additions for only the bridge entry points a DEX's stubs
+/// actually reference: `exec*` variants for `return_descriptors`
+/// (reference returns collapse to `execObject`) and boxing
+/// `valueOf` methods for the primitive `parameter_descriptors`.
+/// Injecting the full contract into a DEX near the 64K table limit
+/// can overflow `method_ids`/`proto_ids`/`type_ids` for symbols no
+/// stub uses; existing references are deduplicated by
+/// [`remap_dex`] either way.
+pub fn bridge_symbol_additions_for(
+    bridge_descriptor: &str,
+    return_descriptors: &[&str],
+    parameter_descriptors: &[&str],
+) -> SymbolAdditions {
     let exec = [
         ("execVoid", "V"),
         ("execBoolean", "Z"),
@@ -167,6 +218,16 @@ pub fn bridge_symbol_additions(bridge_descriptor: &str) -> SymbolAdditions {
         ..Default::default()
     };
     for (name, ret) in exec {
+        let needed = if ret == "Ljava/lang/Object;" {
+            return_descriptors
+                .iter()
+                .any(|d| d.starts_with('L') || d.starts_with('['))
+        } else {
+            return_descriptors.contains(&ret)
+        };
+        if !needed {
+            continue;
+        }
         additions.methods.push(MethodSpec {
             class_descriptor: bridge_descriptor.to_string(),
             name: name.to_string(),
@@ -177,6 +238,9 @@ pub fn bridge_symbol_additions(bridge_descriptor: &str) -> SymbolAdditions {
         });
     }
     for (class, prim) in boxing {
+        if !parameter_descriptors.contains(&prim) {
+            continue;
+        }
         additions.methods.push(MethodSpec {
             class_descriptor: class.to_string(),
             name: "valueOf".to_string(),
@@ -192,6 +256,36 @@ pub fn bridge_symbol_additions(bridge_descriptor: &str) -> SymbolAdditions {
 /// Resolve the stub bridge indices in a remapped DEX. Returns `None`
 /// when any contract symbol is absent.
 pub fn bridge_symbols(dex: &DexFile, bridge_descriptor: &str) -> Option<BridgeSymbols> {
+    bridge_symbols_for(
+        dex,
+        bridge_descriptor,
+        &[
+            "V",
+            "Z",
+            "B",
+            "C",
+            "S",
+            "I",
+            "J",
+            "F",
+            "D",
+            "Ljava/lang/Object;",
+        ],
+        &["Z", "B", "C", "S", "I", "J", "F", "D"],
+    )
+}
+
+/// Like [`bridge_symbols`], but only the entry points selected by
+/// `return_descriptors` / `parameter_descriptors` (same selection
+/// as [`bridge_symbol_additions_for`]) must be present; unselected
+/// slots are left as 0 and must not be referenced by generated
+/// stubs, which only use the selected entry points.
+pub fn bridge_symbols_for(
+    dex: &DexFile,
+    bridge_descriptor: &str,
+    return_descriptors: &[&str],
+    parameter_descriptors: &[&str],
+) -> Option<BridgeSymbols> {
     let type_index = |descriptor: &str| {
         dex.types
             .iter()
@@ -245,11 +339,22 @@ pub fn bridge_symbols(dex: &DexFile, bridge_descriptor: &str) -> Option<BridgeSy
     ];
     let mut exec_methods = [0u32; 10];
     for (slot, (name, ret)) in exec_methods.iter_mut().zip(exec) {
-        *slot = method_index(bridge_descriptor, name, ret, &exec_params)?;
+        let needed = if ret == "Ljava/lang/Object;" {
+            return_descriptors
+                .iter()
+                .any(|d| d.starts_with('L') || d.starts_with('['))
+        } else {
+            return_descriptors.contains(&ret)
+        };
+        if needed {
+            *slot = method_index(bridge_descriptor, name, ret, &exec_params)?;
+        }
     }
     let mut boxing_methods = [0u32; 8];
     for (slot, (class, prim)) in boxing_methods.iter_mut().zip(boxing) {
-        *slot = method_index(class, "valueOf", class, &[prim])?;
+        if parameter_descriptors.contains(&prim) {
+            *slot = method_index(class, "valueOf", class, &[prim])?;
+        }
     }
     Some(BridgeSymbols {
         object_array_type: type_index("[Ljava/lang/Object;")?,
@@ -280,6 +385,7 @@ fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, Re
         .iter()
         .filter_map(|t| dex.string(t.descriptor_idx).map(str::to_string))
         .collect();
+    let existing_types = type_descriptors.len();
     type_descriptors.extend(additions.types.iter().cloned());
 
     let mut proto_specs: BTreeSet<ProtoSpec> = dex
@@ -296,6 +402,7 @@ fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, Re
             })
         })
         .collect();
+    let existing_protos = proto_specs.len();
     proto_specs.extend(additions.protos.iter().cloned());
 
     let mut field_specs: BTreeSet<FieldSpec> = dex
@@ -309,6 +416,7 @@ fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, Re
             })
         })
         .collect();
+    let existing_fields = field_specs.len();
     field_specs.extend(additions.fields.iter().cloned());
 
     let mut method_specs: BTreeSet<MethodSpec> = dex
@@ -330,6 +438,7 @@ fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, Re
             })
         })
         .collect();
+    let existing_methods = method_specs.len();
     method_specs.extend(additions.methods.iter().cloned());
 
     // Dependencies imply strings/types/protos.
@@ -350,12 +459,40 @@ fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, Re
     }
     string_values.extend(type_descriptors.iter().cloned());
 
-    if type_descriptors.len() > rules::MAX_INDEX_TABLE
-        || proto_specs.len() > rules::MAX_INDEX_TABLE
-        || field_specs.len() > rules::MAX_INDEX_TABLE
-        || method_specs.len() > rules::MAX_INDEX_TABLE
-    {
-        return Err(RemapError::DexIndexOverflow);
+    for (table, current, total, existing) in [
+        (
+            "type_ids",
+            dex.types.len(),
+            type_descriptors.len(),
+            existing_types,
+        ),
+        (
+            "proto_ids",
+            dex.protos.len(),
+            proto_specs.len(),
+            existing_protos,
+        ),
+        (
+            "field_ids",
+            dex.fields.len(),
+            field_specs.len(),
+            existing_fields,
+        ),
+        (
+            "method_ids",
+            dex.methods.len(),
+            method_specs.len(),
+            existing_methods,
+        ),
+    ] {
+        if total > rules::MAX_INDEX_TABLE {
+            return Err(RemapError::DexIndexOverflow {
+                table,
+                current,
+                added: total - existing,
+                limit: rules::MAX_INDEX_TABLE,
+            });
+        }
     }
 
     // Strings sort by UTF-16 code-unit order of their MUTF-8 form.
@@ -751,12 +888,26 @@ fn remap_code(
             if position == 0 && info.format == opcode::Format::F31c {
                 code.insns[insn.pc + 1] = (new & 0xffff) as u16;
                 code.insns[insn.pc + 2] = (new >> 16) as u16;
-            } else if position == 0 {
-                code.insns[insn.pc + 1] =
-                    u16::try_from(new).map_err(|_| RemapError::DexIndexOverflow)?;
             } else {
-                code.insns[insn.pc + 3] =
-                    u16::try_from(new).map_err(|_| RemapError::DexIndexOverflow)?;
+                let operand = u16::try_from(new).map_err(|_| RemapError::DexIndexOverflow {
+                    table: match kind {
+                        IndexKind::String => "string_ids",
+                        IndexKind::Type => "type_ids",
+                        IndexKind::Field => "field_ids",
+                        IndexKind::Method => "method_ids",
+                        IndexKind::Proto => "proto_ids",
+                        IndexKind::CallSite => "call_site_ids",
+                        IndexKind::MethodHandle => "method_handles",
+                    },
+                    current: new as usize,
+                    added: 0,
+                    limit: rules::MAX_INDEX_TABLE,
+                })?;
+                if position == 0 {
+                    code.insns[insn.pc + 1] = operand;
+                } else {
+                    code.insns[insn.pc + 3] = operand;
+                }
             }
         }
     }
@@ -817,7 +968,14 @@ pub fn remap_dex(dex: &DexFile, additions: &SymbolAdditions) -> Result<RemapOutc
         return Err(RemapError::UnsupportedDexFeature);
     }
     let tables = build_tables(dex, additions)?;
-    rules::check_const_string_remap(dex, &tables.table.strings)?;
+    rules::check_const_string_remap(dex, &tables.table.strings).map_err(|_| {
+        RemapError::DexIndexOverflow {
+            table: "string_ids (const-string 21c)",
+            current: dex.strings.len(),
+            added: tables.strings.len().saturating_sub(dex.strings.len()),
+            limit: 65_536,
+        }
+    })?;
     let table = tables.table;
     let call_sites_len = dex.call_sites.len();
     let method_handles_len = dex.method_handles.len();
@@ -1195,10 +1353,14 @@ mod tests {
             types: (0..65_536).map(|i| format!("Lcom/example/T{i};")).collect(),
             ..Default::default()
         };
-        assert_eq!(
+        assert!(matches!(
             remap_dex(&dex, &additions).unwrap_err(),
-            RemapError::DexIndexOverflow
-        );
+            RemapError::DexIndexOverflow {
+                table: "type_ids",
+                added,
+                ..
+            } if added > 65_000
+        ));
     }
 
     #[test]
@@ -1236,6 +1398,30 @@ mod tests {
                 std::cmp::Ordering::Less
             );
         }
+    }
+
+    #[test]
+    fn selective_bridge_additions_only_inject_needed_entry_points() {
+        let dex = fixture();
+        // int return + int parameter: execInt and Integer.valueOf only.
+        let additions = bridge_symbol_additions_for("Lcom/shield/rt/VmpRuntime;", &["I"], &["I"]);
+        assert_eq!(additions.methods.len(), 2);
+        let outcome = remap_dex(&dex, &additions).unwrap();
+        let symbols =
+            bridge_symbols_for(&outcome.dex, "Lcom/shield/rt/VmpRuntime;", &["I"], &["I"]).unwrap();
+        assert_eq!(
+            outcome
+                .dex
+                .string(outcome.dex.methods[symbols.exec_methods[5] as usize].name_idx),
+            Some("execInt")
+        );
+        // Full contract would add all 18 bridge/boxing methods.
+        assert_eq!(
+            bridge_symbol_additions("Lcom/shield/rt/VmpRuntime;")
+                .methods
+                .len(),
+            18
+        );
     }
 
     #[test]
