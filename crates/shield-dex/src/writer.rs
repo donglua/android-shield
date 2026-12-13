@@ -74,8 +74,10 @@ fn validate_tables(dex: &DexFile) -> Result<(), WriterError> {
         || dex
             .map_list
             .iter()
-            .any(|item| item.type_code == map_type::HIDDENAPI_CLASS_DATA_ITEM)
+            .any(|item| !map_type::is_known(item.type_code))
     {
+        // Hiddenapi and unmodeled sections would be dropped by the
+        // rewrite; refuse rather than lose them silently.
         return Err(WriterError::UnsupportedDexFeature);
     }
     if dex.types.len() > crate::rules::MAX_INDEX_TABLE

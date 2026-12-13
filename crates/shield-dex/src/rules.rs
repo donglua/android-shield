@@ -1157,21 +1157,38 @@ pub fn check_invoke_super_interface(dex: &DexFile, code: &CodeItem) -> Result<()
     Ok(())
 }
 
-/// §4.3 `UNSUPPORTED_DEX_FEATURE` for container features visible in
-/// the map list: a `hiddenapi_class_data_item` (`0xF000`) section
-/// whose flags are bound to `class_data_item` member order is not
-/// reordered in phase 1, so the DEX is skipped whole. (v41
-/// multi-container files are already rejected by the parser.)
+/// §4.3 `UNSUPPORTED_DEX_FEATURE`: the DEX is skipped whole when a
+/// rewrite would silently lose or corrupt data:
+/// - a `hiddenapi_class_data_item` (`0xF000`) section, whose flags
+///   are bound to `class_data_item` member order;
+/// - any map section type the model does not represent, which a
+///   rewrite would drop;
+/// - an unpaired surrogate in an identifier string (type
+///   descriptor, member name, shorty), whose decoded identity key
+///   would collide or be rewritten. String constants are exempt:
+///   they round-trip by raw bytes.
+/// (v41 multi-container files are already rejected by the parser.)
 pub fn check_dex_features(dex: &DexFile) -> Result<(), SkipReason> {
     if dex
         .map_list
         .iter()
-        .any(|item| item.type_code == crate::header::map_type::HIDDENAPI_CLASS_DATA_ITEM)
+        .any(|item| !crate::header::map_type::is_known(item.type_code))
     {
-        Err(SkipReason::UnsupportedDexFeature)
-    } else {
-        Ok(())
+        return Err(SkipReason::UnsupportedDexFeature);
     }
+    let identifier = |idx: u32| {
+        dex.strings
+            .get(idx as usize)
+            .is_some_and(|s| crate::mutf8::has_unpaired_surrogate(&s.mutf8))
+    };
+    if dex.types.iter().any(|t| identifier(t.descriptor_idx))
+        || dex.fields.iter().any(|f| identifier(f.name_idx))
+        || dex.methods.iter().any(|m| identifier(m.name_idx))
+        || dex.protos.iter().any(|p| identifier(p.shorty_idx))
+    {
+        return Err(SkipReason::UnsupportedDexFeature);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

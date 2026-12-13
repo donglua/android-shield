@@ -473,6 +473,20 @@ fn parse_encoded_value(
     let header = cursor.byte().map_err(|_| bad())?;
     let value_arg = (header >> 5) as usize;
     let value_type = header & 0x1f;
+    // value_arg is the payload byte count minus one; each type has a
+    // spec maximum. Wider payloads would truncate narrow types and
+    // underflow the float/double shifts below.
+    let max_value_arg = match value_type {
+        0x00 => 0,                    // byte
+        0x02 | 0x03 => 1,             // short, char
+        0x04 | 0x10 => 3,             // int, float
+        0x06 | 0x11 => 7,             // long, double
+        0x15..=0x1b => 3,             // index types
+        _ => 7,
+    };
+    if value_arg > max_value_arg {
+        return Err(bad());
+    }
     // Raw little-endian payload of value_arg + 1 bytes.
     let raw = |cursor: &mut Cursor<'_>| -> Result<u64, DexError> {
         let mut value: u64 = 0;

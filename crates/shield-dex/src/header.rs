@@ -64,10 +64,45 @@ pub mod map_type {
     pub const METHOD_HANDLE_ITEM: u16 = 0x0008;
     pub const MAP_LIST: u16 = 0x1000;
     pub const TYPE_LIST: u16 = 0x1001;
-    pub const STRING_DATA_ITEM: u16 = 0x2002;
+    pub const ANNOTATION_SET_REF_LIST: u16 = 0x1002;
+    pub const ANNOTATION_SET_ITEM: u16 = 0x1003;
     pub const CLASS_DATA_ITEM: u16 = 0x2000;
     pub const CODE_ITEM: u16 = 0x2001;
+    pub const STRING_DATA_ITEM: u16 = 0x2002;
+    pub const DEBUG_INFO_ITEM: u16 = 0x2003;
+    pub const ANNOTATION_ITEM: u16 = 0x2004;
+    pub const ENCODED_ARRAY_ITEM: u16 = 0x2005;
+    pub const ANNOTATIONS_DIRECTORY_ITEM: u16 = 0x2006;
     pub const HIDDENAPI_CLASS_DATA_ITEM: u16 = 0xf000;
+
+    /// True for section types this crate models. Anything else in
+    /// the map list would be silently dropped by a rewrite, so
+    /// callers must refuse instead.
+    pub fn is_known(type_code: u16) -> bool {
+        matches!(
+            type_code,
+            HEADER_ITEM
+                | STRING_ID_ITEM
+                | TYPE_ID_ITEM
+                | PROTO_ID_ITEM
+                | FIELD_ID_ITEM
+                | METHOD_ID_ITEM
+                | CLASS_DEF_ITEM
+                | CALL_SITE_ID_ITEM
+                | METHOD_HANDLE_ITEM
+                | MAP_LIST
+                | TYPE_LIST
+                | ANNOTATION_SET_REF_LIST
+                | ANNOTATION_SET_ITEM
+                | CLASS_DATA_ITEM
+                | CODE_ITEM
+                | STRING_DATA_ITEM
+                | DEBUG_INFO_ITEM
+                | ANNOTATION_ITEM
+                | ENCODED_ARRAY_ITEM
+                | ANNOTATIONS_DIRECTORY_ITEM
+        )
+    }
 }
 
 pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, DexError> {

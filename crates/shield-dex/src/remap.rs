@@ -963,7 +963,7 @@ pub fn remap_dex(dex: &DexFile, additions: &SymbolAdditions) -> Result<RemapOutc
         || dex
             .map_list
             .iter()
-            .any(|item| item.type_code == map_type::HIDDENAPI_CLASS_DATA_ITEM)
+            .any(|item| !map_type::is_known(item.type_code))
     {
         return Err(RemapError::UnsupportedDexFeature);
     }

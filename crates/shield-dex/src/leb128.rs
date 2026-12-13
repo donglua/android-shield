@@ -2,8 +2,10 @@
 //! validation, per `docs/shield-dex.md` section 1.
 //!
 //! DEX stores 32-bit values, so encodings are at most 5 bytes. Decoders
-//! reject truncated input, values that overflow 32 bits, and non-canonical
-//! encodings that use more bytes than the value requires.
+//! reject truncated input and values that overflow 32 bits. Padded
+//! (non-canonical) encodings within 5 bytes are accepted, matching ART
+//! tolerance for patching tools that reserve fixed-width LEB slots;
+//! the writer always emits canonical form.
 
 use std::fmt;
 
@@ -104,11 +106,7 @@ pub fn read_uleb128(bytes: &[u8], offset: usize) -> Result<(u32, usize), Leb128E
             return Err(Leb128Error::Overflow);
         }
     }
-    let value = result as u32;
-    if pos - offset != uleb128_len(value) {
-        return Err(Leb128Error::NonCanonical);
-    }
-    Ok((value, pos))
+    Ok((result as u32, pos))
 }
 
 /// Read a ULEB128p1 value: stored 0 decodes to `None`, anything else to
@@ -141,14 +139,7 @@ pub fn read_sleb128(bytes: &[u8], offset: usize) -> Result<(i32, usize), Leb128E
     if result < i64::from(i32::MIN) || result > i64::from(i32::MAX) {
         return Err(Leb128Error::Overflow);
     }
-    let value = result as i32;
-    // Canonical form is the shortest encoding that round-trips.
-    let mut encoded = Vec::new();
-    write_sleb128(&mut encoded, value);
-    if encoded.len() != pos - offset {
-        return Err(Leb128Error::NonCanonical);
-    }
-    Ok((value, pos))
+    Ok((result as i32, pos))
 }
 
 #[cfg(test)]
@@ -217,14 +208,14 @@ mod tests {
     }
 
     #[test]
-    fn uleb128_rejects_non_canonical() {
+    fn uleb128_accepts_padded_encodings() {
+        // Patching tools reserve fixed-width LEB slots; ART tolerates
+        // the padding and the writer re-emits canonical form.
+        assert_eq!(read_uleb128(&[0x80, 0x00], 0).unwrap(), (0, 2));
+        assert_eq!(read_uleb128(&[0xff, 0x00], 0).unwrap(), (0x7f, 2));
         assert_eq!(
-            read_uleb128(&[0x80, 0x00], 0),
-            Err(Leb128Error::NonCanonical)
-        );
-        assert_eq!(
-            read_uleb128(&[0xff, 0x00], 0),
-            Err(Leb128Error::NonCanonical)
+            read_uleb128(&[0x81, 0x80, 0x80, 0x80, 0x00], 0).unwrap(),
+            (1, 5)
         );
     }
 
@@ -258,19 +249,16 @@ mod tests {
     #[test]
     fn sleb128_rejects_bad_encodings() {
         assert_eq!(read_sleb128(&[0x80], 0), Err(Leb128Error::Truncated));
-        assert_eq!(
-            read_sleb128(&[0x80, 0x00], 0),
-            Err(Leb128Error::NonCanonical)
-        );
+        assert_eq!(read_sleb128(&[0x80, 0x00], 0).unwrap(), (0, 2));
         // Value beyond i32 range (2^31).
         assert_eq!(
             read_sleb128(&[0x80, 0x80, 0x80, 0x80, 0x08], 0),
             Err(Leb128Error::Overflow)
         );
-        // Sign-extended padding of -1 is non-canonical, not overflow.
+        // Sign-extended padding of -1 is accepted like ART.
         assert_eq!(
-            read_sleb128(&[0xff, 0xff, 0xff, 0xff, 0x7f], 0),
-            Err(Leb128Error::NonCanonical)
+            read_sleb128(&[0xff, 0xff, 0xff, 0xff, 0x7f], 0).unwrap(),
+            (-1, 5)
         );
         assert_eq!(
             read_sleb128(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01], 0),

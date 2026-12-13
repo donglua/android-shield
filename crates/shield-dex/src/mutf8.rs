@@ -142,6 +142,31 @@ pub fn decode_mutf8(bytes: &[u8]) -> Result<String, Mutf8Error> {
         .collect())
 }
 
+/// True when the MUTF-8 bytes contain a surrogate code unit that
+/// is not part of a well-formed pair. Such strings round-trip by
+/// raw bytes, but identity keys built from the decoded form would
+/// collide, so identifier positions must be gated on this.
+pub fn has_unpaired_surrogate(bytes: &[u8]) -> bool {
+    let Ok(units) = decode_utf16_units(bytes) else {
+        return false;
+    };
+    let mut i = 0;
+    while i < units.len() {
+        match units[i] {
+            0xd800..=0xdbff => {
+                if units.get(i + 1).is_some_and(|u| (0xdc00..=0xdfff).contains(u)) {
+                    i += 2;
+                } else {
+                    return true;
+                }
+            }
+            0xdc00..=0xdfff => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// Number of UTF-16 code units in a MUTF-8 byte string (the `utf16_size`
 /// stored in `string_data_item`).
 pub fn utf16_len(bytes: &[u8]) -> Result<usize, Mutf8Error> {
