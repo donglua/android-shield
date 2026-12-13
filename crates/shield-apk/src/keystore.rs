@@ -703,14 +703,41 @@ pub fn parse_jks(bytes: &[u8], store_password: &[u8]) -> Result<Vec<JksEntry>, A
     Ok(entries)
 }
 
-/// Decrypt a SunKeyProtector-protected private key: the protected
-/// bytes are `salt(20) || XOR(plain, keystream) || checksum(20)`,
-/// where the keystream blocks are `SHA-1(password || salt)` then
+/// JavaSoft proprietary key-protection OID
+/// (`1.3.6.1.4.1.42.2.17.1.1`) as DER content bytes.
+const KEY_PROTECTOR_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x2a, 0x02, 0x11, 0x01, 0x01];
+
+/// Decrypt a SunKeyProtector-protected private key. As stored by
+/// OpenJDK `JavaKeyStore`, the protected bytes are an
+/// `EncryptedPrivateKeyInfo` DER structure
+/// (`SEQUENCE { SEQUENCE { OID 1.3.6.1.4.1.42.2.17.1.1 },
+/// OCTET STRING }`) whose octet string holds
+/// `salt(20) || XOR(plain, keystream) || checksum(20)`, where the
+/// keystream blocks are `SHA-1(password || salt)` then
 /// `SHA-1(password || previous block)`, and the checksum is
 /// `SHA-1(password || plain)`; the password uses Java `char[]`
-/// (UTF-16BE) encoding. Returns the plain PKCS#8 bytes; the caller
-/// zeroizes them after parsing.
+/// (UTF-16BE) encoding in every digest. Returns the plain PKCS#8
+/// bytes; the caller zeroizes them after parsing.
 fn decrypt_protected_key(protected: &[u8], key_password: &[u8]) -> Result<Vec<u8>, ApkError> {
+    let bad = ApkError::BadKeystore {
+        reason: "malformed EncryptedPrivateKeyInfo in JKS private key entry",
+    };
+    let (sequence, rest) = read_der(protected).map_err(|_| bad.clone())?;
+    if sequence.tag != 0x30 || !rest.is_empty() {
+        return Err(bad);
+    }
+    let fields = der_children(sequence.content).map_err(|_| bad.clone())?;
+    if fields.len() != 2 || fields[0].tag != 0x30 || fields[1].tag != 0x04 {
+        return Err(bad);
+    }
+    let algorithm = der_children(fields[0].content).map_err(|_| bad.clone())?;
+    let oid = algorithm.first().ok_or_else(|| bad.clone())?;
+    if oid.tag != 0x06 || oid.content != KEY_PROTECTOR_OID {
+        return Err(ApkError::UnsupportedKey {
+            reason: "unsupported JKS private key protection algorithm",
+        });
+    }
+    let protected = fields[1].content;
     if protected.len() < 40 {
         return Err(ApkError::BadKeystore {
             reason: "protected JKS private key too short",
@@ -813,7 +840,8 @@ pub(crate) mod test_support {
     // Generated with an independent JKS writer following the
     // OpenJDK JavaKeyStore algorithm around the PEM fixtures
     // above (integrity digest: password in UTF-16BE, phrase in
-    // UTF-8). Never use for real signing.
+    // UTF-8; protected key wrapped in EncryptedPrivateKeyInfo
+    // DER with the JavaSoft OID). Never use for real signing.
     pub const TEST_JKS_B64: &str = include_str!("test_fixtures/test.jks.b64.txt");
     // Same store with a non-ASCII (CJK) private key alias, as
     // produced by keytool when the alias is not ASCII.
@@ -887,8 +915,10 @@ mod tests {
             JksEntry::PrivateKey(entry) => {
                 assert_eq!(entry.alias, "shield-test");
                 assert_eq!(entry.timestamp_ms, 1_765_000_000_000);
-                // Salt + encrypted PKCS#8 + checksum, still encrypted.
-                assert_eq!(entry.protected_key.len(), 20 + 1219 + 20);
+                // EncryptedPrivateKeyInfo DER wrapping
+                // salt + encrypted PKCS#8 + checksum, still encrypted.
+                assert_eq!(entry.protected_key.len(), 22 + 20 + 1219 + 20);
+                assert_eq!(entry.protected_key[0], 0x30);
                 assert_eq!(entry.certificates.len(), 1);
             }
             other => panic!("expected private key entry, got {other:?}"),
