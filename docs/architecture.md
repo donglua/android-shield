@@ -125,22 +125,118 @@ Nonce 与密钥派生约定：
 
 ## 5. CLI 接口与配置约定
 
-配置文件可选。无 `--config` 时规则默认取 APK manifest 的应用包名，
-收窄到核心业务包：include `<包名>.*`（三方库在自有包名下，天然不入选；
-被 shade/relocate 进应用包的库与业务代码不可区分，需显式 `--exclude`），
-exclude 运行时包 `com.shield.rt.*`、Jetpack Compose `androidx.compose.*`、
-UI 层（包名段 `ui`/`compose`/`activity`/`activities`/`fragment`/`fragments`/
-`view`/`views`/`widget`/`widgets`/`screen`/`screens`，及包内任意位置的
-`*Activity` / `*Fragment` 类名）与生成代码（`databinding` 包、`R`、`BR`、
-`BuildConfig`），mode `fast`，VMP 启用。protect 控制台打印生效的
-include/exclude 清单与 coverage，`report.json` 同步记录。扩大覆盖用显式
-`--include <glob>`（以用户为准，默认 exclude 不再叠加，仅运行时包与
-Compose 强制排除保留）；`--exclude` 单独使用时在默认清单上继续收窄。
-`--output` 默认同目录 `<输入>-protected.apk`，
+配置文件可选。带逐项注释的完整示例为仓库根目录
+`shield-config.example.yaml`，`protect --init-config` 在当前目录
+生成可编辑副本 `shield-config.yaml`（已存在时拒绝覆盖，生成名已
+加入 `.gitignore`）。`--output` 默认同目录 `<输入>-protected.apk`，
 `report.json` 与 `vmp-mapping.txt` 默认落在 output 同目录。
-`--include <glob>` / `--exclude <glob>`（可重复）与 `--mode` 覆盖
-配置文件对应字段，CLI 优先；`report.json` 的 `rules_source` 记录
-生效规则来源（`default` / `config` / `cli`）及生效规则列表。
+
+### 5.1 规则来源：默认 / 配置文件 / 命令行
+
+include/exclude 的起点由规则来源决定，三者不做隐式叠加：
+
+| 场景 | include | exclude | `rules_source` |
+| :--- | :--- | :--- | :--- |
+| 无 `--config`、无 `--include`（可带 `--exclude`） | manifest 包名 `<包名>.*` | 默认清单（见下）；`--exclude` 在其上追加收窄 | `default`，带 `--exclude` 时 `cli` |
+| 传 `--config` | 文件原文 | 文件原文 | `config` |
+| 传 `--include` 和/或 `--exclude` | 传了则整体替换，未传保留原值 | 传了则整体替换，未传保留原值 | `cli` |
+
+- **默认清单**：include 为应用包 `<包名>.*`（三方库在自有包名下
+  天然不入选；被 shade/relocate 进应用包的库与业务代码不可区分，
+  需显式 `--exclude`）；exclude 为运行时包 `com.shield.rt.*`、
+  Jetpack Compose `androidx.compose.*`、UI 层（包名段 `ui` /
+  `compose` / `activity` / `activities` / `fragment` / `fragments` /
+  `view` / `views` / `widget` / `widgets` / `screen` / `screens`
+  的直接与嵌套层级，及包内任意位置的 `*Activity` / `*Fragment`
+  类名含内部类）与生成代码（`databinding` 包、`R`、`BR`、
+  `BuildConfig`）。manifest 包名读不到时默认规则为空、不选任何
+  方法，`report.json` 给出警告。
+- **配置文件完全替换默认规则**，不叠加默认 UI/生成代码排除；
+  示例文件的 exclude 已按默认清单写全，删行即放行对应代码。
+  空配置文件同样是配置来源：include 为空，不选任何方法。
+- **命令行逐字段替换**：`--include` / `--exclude`（可重复）各自
+  整体替换对应列表，未传的字段保留配置文件（或默认）的值；
+  `annotations` 无命令行对应项，始终保留配置文件的值。
+  无配置文件时传 `--include`，默认规则不再生成（UI 排除不叠加）；
+  任一命令行覆盖后，运行时包与 Compose 两条排除自动补回。
+  `--mode` 同理覆盖配置文件字段。
+- protect 控制台先打印实际生效的 include/exclude 清单再打印
+  coverage；`report.json` 的 `rules_source`、`include_rules`、
+  `exclude_rules` 同步记录。改完规则以这两处为准核对。
+
+### 5.2 选中公式、优先级与规则语法
+
+```
+选中 = (annotations 命中 ∪ include 命中) \ exclude 命中
+```
+
+exclude 永远优先：命中任一 exclude 即不选，哪怕 include 写得更
+具体；规则之间无先后顺序，也没有「更具体者胜」。annotations 与
+include 取并集，任一命中即可入选，同样受 exclude 约束。
+
+两类代码与规则无关、始终不虚拟化：
+
+- **Jetpack Compose**：`androidx.compose.*` 与业务 `@Composable`
+  （按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons`
+  合成类识别）命中规则也保持明文，计入
+  `coverage.compose_excluded_methods`。UI 层其余代码没有强制
+  排除，靠默认/示例 exclude 清单，删行即被选中。
+- **无字节码体或不可转发的方法**：构造器 `<init>`、`<clinit>`、
+  `native`、`abstract`。被规则选中也会跳过并记入跳过原因，
+  不计入虚拟化数（见 `docs/shield-dex.md` §4.3）。
+
+每条规则形如 `类名通配[#方法名通配[(参数描述符)返回值描述符]]`：
+
+| 写法 | 含义 |
+| :--- | :--- |
+| `com.example.app.*` | 包内全部类（含子包、内部类）的全部方法 |
+| `com.example.app.security.*` | 只选 `security` 包（含子包） |
+| `com.example.app.Signer` | 指定类的全部方法（无 `#` 后缀） |
+| `com.example.app.Signer#sign` | 指定方法，任意参数（任意重载） |
+| `com.example.app.Signer#sign(*)` | 同上，`(*)` 显式表示任意参数 |
+| `com.example.app.Signer#sign()` | 只选无参的 `sign()` |
+| `com.example.app.Signer#sign([BLjava/lang/String;)[B` | 精确签名，参数与返回值均为 Dalvik 描述符 |
+| `com.example.app.*Repository#save*` | 类名与方法名都可用通配 |
+
+通配符 `*` 匹配任意长度字符（包括 `.` 与 `$`，故
+`com.example.app.*` 覆盖子包与内部类；末尾 `.` 是字面量，
+`com.example.app*` 还会误伤 `com.example.application` 等同前缀
+包，不要这样写），`?` 匹配恰好一个字符，其余字符按字面匹配且
+大小写敏感。类名写点分形式，斜杠形式与描述符形式
+（`Lcom/example/app/Signer;`）也可识别并归一化；内部类用 `$`
+连接。参数部分省略、写 `(*)` 或只写方法名都表示任意参数；写了
+具体描述符必须与 DEX 参数列表逐字相等（不是 Java 类型名），
+返回值描述符可省略、写了必须相等。混淆包以 DEX 中实际名称
+为准；传 `--r8-mapping` 后可用原始名书写，混淆名同时有效。
+
+`annotations` 写注解类型全限定名，支持通配；只认运行时可见
+注解（`RuntimeVisibleAnnotations`，R8 需保留注解类与
+`-keepattributes RuntimeVisibleAnnotations`）：方法级注解选中
+该方法，类级注解选中该类全部非 synthetic 方法。
+
+常见写法：只选核心包时 include 只列
+`com.example.app.security.*`、`com.example.app.risk.*` 等业务包；
+排除某个包时在 exclude 追加 `com.example.app.legacy.*` 即可，
+无需改 include；只选某个类的方法时 include 只写一条
+`com.example.app.security.Signer#sign(*)`。
+
+### 5.3 配置字段
+
+配置文件是 YAML 子集：只支持缩进映射、`- item` 字符串列表、
+普通或引号标量与 `#` 注释；不支持 tab、锚点、流式集合
+（`[ ]` / `{ }`）与多行字符串。未知键、重复键、拼错的键直接
+报错，不静默忽略。省略字段取默认值。
+
+| 字段 | 取值与默认值 | 语义 |
+| :--- | :--- | :--- |
+| `version` | 只支持 `1` | 配置格式版本，其他值报错 |
+| `mode` | 只支持 `fast`，默认 `fast` | 保护模式；其他值（如 `hardened`）报错，不降级执行 |
+| `abiFilter` | `auto`（默认）/ `arm64-only` | 只影响 `libshield.so` 注入哪些 ABI，不删除原有原生库：APK 已含原生库时向其已有每个 ABI 注入，本字段不生效；无原生库时 `auto` 注入 `arm64-v8a` + `armeabi-v7a`，`arm64-only` 只注入 `arm64-v8a`（产物不能在纯 32 位设备运行） |
+| `vmp.enabled` | `true`（默认）/ `false` | `false` 时不选中、不虚拟化任何方法并给出警告；重打包、签名照常，显式传入的 bridge dex / native 库仍注入 |
+| `vmp.rules.annotations` | 列表，默认空 | 按注解选方法，见 §5.2 |
+| `vmp.rules.include` | 列表，默认空 | 入选范围，见 §5.2 |
+| `vmp.rules.exclude` | 列表，默认空 | 排除范围，优先于 include 与 annotations |
+| `vmp.skipUnsupported` | `true`（默认）/ `false` | `true` 时无法虚拟化的选中方法跳过、保留原字节码、原因写入 `report.json`；`false` 时字节码降级阶段失败整单报错（适合 CI 要求选中即保护），但资格校验跳过（构造器/clinit、native/abstract、寄存器超限、不支持指令等）与整 DEX 跳过（索引溢出、不支持的 DEX 特性）两种取值下都只跳过记录 |
 
 ```bash
 # 最简加固（无配置文件）
@@ -178,27 +274,25 @@ shield-cli inspect --input app-protected.apk
 shield-cli verify --input app-protected.apk
 ```
 
-配置文件 `shield-config.yaml` 示例：
+配置文件最小示例（完整注释版见 `shield-config.example.yaml`）：
 
 ```yaml
 version: 1
 mode: fast
-abiFilter: auto # auto | arm64-only（仅对纯 Java/Kotlin 无原生库 APK 生效）
+abiFilter: auto
 
 vmp:
   enabled: true
   rules:
     annotations:
-      - com.example.VmpProtect
+      - com.example.app.VmpProtect
     include:
-      - com.example.security.Signer#sign(*)
-      - com.example.risk.*#*
+      - com.example.app.security.Signer#sign(*)
+      - com.example.app.risk.*
     exclude:
-      - com.example.risk.HotLoop#fastCalc(*)
+      - com.example.app.risk.HotLoop#fastCalc(*)
   skipUnsupported: true
-
-# 后续扩展配置块占位
-# dexEncrypt: { enabled: false }
-# soProtect:  { enabled: false }
-# rasp:       { antiDebug: false, antiHook: false, certSha256: "" }
 ```
+
+后续扩展配置块（`dexEncrypt`、`soProtect`、`rasp`）尚未实现，
+当前写入配置文件会按未知键报错。

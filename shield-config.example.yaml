@@ -4,65 +4,189 @@
 # （在当前目录生成 shield-config.yaml，已存在时拒绝覆盖）
 # 使用：shield-cli protect --config shield-config.yaml --input app.apk ...
 #
-# 配置文件可选。不传 --config 时，规则按 APK manifest 包名默认生成：
-# include 整个应用包，exclude 运行时包、Jetpack Compose、UI 层与
-# 生成代码。传入配置文件后，规则按本文件原文生效，不再叠加默认
-# UI 排除（业务 @Composable 的内置检测始终生效），因此下方 exclude
-# 已写明常用排除项，删除前请确认影响。
+# 本文件是 YAML 子集：只支持缩进映射、`- item` 字符串列表、普通或
+# 引号标量与 # 注释；不支持 tab、锚点、流式集合（[ ] / { }）和
+# 多行字符串。未知键、重复键、拼错的键都会报错，不会静默忽略。
+# 省略的字段取默认值：mode: fast、abiFilter: auto、
+# vmp.enabled: true、vmp.skipUnsupported: true，规则列表默认为空。
 #
-# 规则语法：类名通配符，可选 #方法名(参数) 后缀；* 匹配任意字符。
-#   com.example.app.*              包下全部类（全部方法）
-#   com.example.app.security.*#*   包下全部类的全部方法
-#   com.example.app.Signer#sign(*) 指定类的指定方法
-#   com.example.app.Signer#sign    同上，省略参数表示任意参数
-# exclude 优先于 include。构造器、clinit、native/abstract 方法
-# 始终不虚拟化，与规则无关。
+# ============ 规则来源：默认 / 配置文件 / 命令行 ============
+#
+# 配置文件可选，三种来源互斥地决定 include/exclude 的起点：
+#
+# 1. 不传 --config、也不传 --include（默认规则）：按 APK manifest
+#    包名生成，include 为 <包名>.*，exclude 为运行时包、Jetpack
+#    Compose、UI 层与生成代码（即下方 exclude 清单换成实际包名）。
+#    此时单独传 --exclude 只是在默认清单上继续追加收窄，
+#    默认排除不会被替换掉。
+# 2. 传 --config（本文件）：规则按文件原文生效，完全替换默认
+#    规则，不叠加默认 UI/生成代码排除。下方 exclude 已按默认
+#    清单写全，删掉哪一行，对应代码就可能被 include 选中。
+#    空配置文件同样是配置来源：include 为空，不选任何方法。
+# 3. 传 --include / --exclude（命令行）：逐字段替换。传了
+#    --include 就替换 include 列表，传了 --exclude 就替换
+#    exclude 列表，未传的字段保留配置文件（或默认）的值；
+#    annotations 没有命令行对应项，始终保留配置文件的值。
+#    无配置文件时传 --include，默认规则不再生成（UI 排除也不
+#    叠加）；命令行覆盖后，运行时包 com.shield.rt.* 与
+#    androidx.compose.* 两条排除会被自动补回。
+#
+# protect 控制台会先打印实际生效的 include/exclude 清单，
+# report.json 的 rules_source 记录来源（default / config / cli），
+# include_rules / exclude_rules 记录生效列表。改完规则先看这两处
+# 确认，再看 coverage 的选中/虚拟化/跳过计数。
+#
+# ============ 选中公式与优先级 ============
+#
+#   选中 = (annotations 命中 ∪ include 命中) \ exclude 命中
+#
+# exclude 永远优先：只要命中任一 exclude 就不选，哪怕 include
+# 写得更具体；规则之间没有先后顺序，也没有「更具体者胜」。
+# annotations 与 include 是并集关系，任一命中即可入选，
+# 但同样受 exclude 约束。
+#
+# 两类代码与规则无关、始终不虚拟化：
+# - Jetpack Compose：androidx.compose.*、业务 @Composable
+#   （按 Composer 参数、@Composable 注解、ComposableSingletons
+#   合成类识别）命中规则也保持明文，计入 coverage 的
+#   compose_excluded_methods。UI 层其余代码没有这种强制排除，
+#   靠下方 exclude 清单；删掉对应行就会被选中。
+# - 无字节码体或不可转发的方法：构造器 <init>、<clinit>、
+#   native、abstract。它们即使被规则选中也会跳过并记入
+#   report.json 的跳过原因，不计入虚拟化数。
+#
+# ============ 规则语法 ============
+#
+# 每条规则形如 类名通配[#方法名通配[(参数描述符)返回值描述符]]：
+#
+#   com.example.app.*                  包内全部类（含子包、内部类）
+#                                      的全部方法
+#   com.example.app.security.*         只选 security 包（含子包）
+#   com.example.app.Signer             指定类的全部方法（无 # 后缀）
+#   com.example.app.Signer#sign        指定方法，任意参数（任意重载）
+#   com.example.app.Signer#sign(*)     同上，(*) 显式表示任意参数
+#   com.example.app.Signer#sign()      只选无参的 sign()
+#   com.example.app.Signer#sign([BLjava/lang/String;)[B
+#                                      精确签名：参数与返回值都是
+#                                      Dalvik 描述符，不是 Java 类型名
+#   com.example.app.*Repository#save*  类名/方法名都可用通配
+#
+# 通配符：* 匹配任意长度字符（包括 . 和 $，所以 com.example.app.*
+# 覆盖子包与内部类；注意末尾的 . 是字面量，com.example.app* 还会
+# 误伤 com.example.application 这类同前缀包，不要这样写）；
+# ? 匹配恰好一个字符。其余字符按字面匹配，大小写敏感。
+# 类名写点分形式；斜杠形式 com/example/app/Signer 与描述符形式
+# Lcom/example/app/Signer; 也可识别并归一化。内部类用 $ 连接，
+# 如 com.example.app.Outer$Inner。
+# 参数部分省略、写 (*) 或只写方法名都表示任意参数；写了具体
+# 描述符则必须与 DEX 中的参数列表逐字相等，返回值描述符可省略，
+# 写了也必须相等。混淆包的类名/方法名以 DEX 中实际名称为准；
+# 传 --r8-mapping 后可用原始名书写，混淆名同时有效。
+#
+# 常见写法：
+# - 只选核心包：include 只写 com.example.app.security.* 与
+#   com.example.app.risk.*，验证通过后再逐步扩大。
+# - 排除某个包：include 写 com.example.app.*，exclude 追加
+#   com.example.app.legacy.*（exclude 优先，无需改 include）。
+# - 只选某个类的方法：include 只写
+#   com.example.app.security.Signer#sign(*) 一条。
 
-# 配置格式版本，目前只支持 1。
+# 配置格式版本，目前只支持 1；写其他值直接报错。
 version: 1
 
-# 保护模式，目前只支持 fast。
+# 保护模式，目前只支持 fast；其他值（如 hardened）直接报错，
+# 不会降级执行。命令行 --mode 可覆盖本字段。
 mode: fast
 
-# ABI 过滤：auto 保留 APK 原有 ABI；arm64-only 仅保留 arm64-v8a，
-# 只对无原生库或可接受裁剪的 APK 使用。默认 auto。
+# ABI 注入策略，只影响 libshield.so 注入哪些 ABI，不删除 APK
+# 原有原生库：APK 已含原生库时，向其已有的每个 ABI 注入，
+# 本字段不生效；APK 无原生库时，auto 同时注入 arm64-v8a 与
+# armeabi-v7a，arm64-only 只注入 arm64-v8a（省体积，但产物
+# 不能在纯 32 位设备上运行）。
 abiFilter: auto
 
 vmp:
-  # 是否启用方法虚拟化。false 时只重打包签名，不虚拟化任何方法。
+  # 是否启用方法虚拟化。false 时不选中、不虚拟化任何方法
+  # （report.json 给出警告），但重打包、签名照常进行，
+  # 显式传入的 bridge dex / native 库仍会注入。
   enabled: true
 
   rules:
-    # 按注解选方法：带此注解的方法（及类上注解覆盖的非 synthetic
-    # 方法）入选。没有对应注解时删掉本节或留空列表。
+    # 按注解选方法：写注解类型的全限定名，支持通配（如
+    # com.example.app.*Protect）。只认运行时可见注解
+    # （RuntimeVisibleAnnotations，R8 需保留注解类与
+    # -keepattributes RuntimeVisibleAnnotations）：方法级注解
+    # 选中该方法，类级注解选中该类全部非 synthetic 方法。
+    # 与 include 取并集，仍受 exclude 约束。没有对应注解时
+    # 删掉本节或留空列表；示例注解不存在时不产生任何选中。
     annotations:
       - com.example.app.VmpProtect
 
-    # 入选范围。把 com.example.app 换成目标应用的包名；
-    # 建议先只写核心业务包，验证通过后再逐步扩大。
+    # 入选范围。把 com.example.app 换成目标应用的包名。
+    # 当前写法配合下方 exclude 等价于默认核心包规则；
+    # 建议先收窄到核心业务包，验证通过后再逐步扩大。
     include:
       - com.example.app.*
-      # 只保护指定包/方法的写法示例（与上一行二选一时删掉上一行）：
-      # - com.example.app.security.*#*
+      # 只保护指定包/方法的写法示例（改用时删掉上一行）：
+      # - com.example.app.security.*
+      # - com.example.app.risk.*
       # - com.example.app.security.Signer#sign(*)
 
-    # 排除范围，优先于 include。以下为默认规则同款常用排除：
-    # UI 层、Compose、Activity/Fragment 与生成代码不虚拟化。
+    # 排除范围，优先于 include 与 annotations。以下为默认规则
+    # 同款完整清单：运行时包、Compose、UI 层包名段（直接子包与
+    # 任意嵌套层级各一条）、*Activity/*Fragment 类名（含内部类）
+    # 与生成代码。配置文件不叠加默认排除，删行即放行对应代码。
     exclude:
+      # 运行时桥接包：桩代码调用它，永远不能虚拟化。
+      - com.shield.rt.*
+      # Jetpack Compose 本体（业务 @Composable 另有内置识别）。
+      - androidx.compose.*
+      # UI 层包名段：<包名>.<段>.* 与 <包名>.*.<段>.*。
       - com.example.app.ui.*
       - com.example.app.*.ui.*
       - com.example.app.compose.*
+      - com.example.app.*.compose.*
+      - com.example.app.activity.*
+      - com.example.app.*.activity.*
+      - com.example.app.activities.*
+      - com.example.app.*.activities.*
+      - com.example.app.fragment.*
+      - com.example.app.*.fragment.*
+      - com.example.app.fragments.*
+      - com.example.app.*.fragments.*
+      - com.example.app.view.*
+      - com.example.app.*.view.*
+      - com.example.app.views.*
+      - com.example.app.*.views.*
+      - com.example.app.widget.*
+      - com.example.app.*.widget.*
+      - com.example.app.widgets.*
+      - com.example.app.*.widgets.*
+      - com.example.app.screen.*
+      - com.example.app.*.screen.*
+      - com.example.app.screens.*
+      - com.example.app.*.screens.*
+      # Activity/Fragment 类名（任意包层级，含内部类）。
       - com.example.app.*Activity
+      - com.example.app.*Activity$*
       - com.example.app.*Fragment
+      - com.example.app.*Fragment$*
+      # 生成代码：DataBinding、R、BR、BuildConfig。
       - com.example.app.databinding.*
+      - com.example.app.*.databinding.*
       - com.example.app.R
       - com.example.app.R$*
       - com.example.app.BR
       - com.example.app.BuildConfig
-      - androidx.compose.*
-      # 热点方法单独排除示例：
+      # 按包/热点方法单独排除示例：
+      # - com.example.app.legacy.*
       # - com.example.app.risk.HotLoop#fastCalc(*)
 
-  # 不支持的方法跳过并写入 report.json（true，默认）；
-  # false 时任一入选方法不支持即整单失败。
+  # 选中方法无法虚拟化时的处理。true（默认）：跳过该方法，
+  # 保留原字节码，原因写入 report.json。false：方法降级
+  # （字节码翻译）阶段失败时整单报错退出，适合 CI 中要求
+  # 选中即必须保护的场景；但构造器/clinit、native/abstract、
+  # 寄存器超限、不支持指令等资格校验跳过与整 DEX 跳过
+  # （索引溢出、不支持的 DEX 特性）在两种取值下都只跳过
+  # 记录，不会让整单失败。
   skipUnsupported: true
