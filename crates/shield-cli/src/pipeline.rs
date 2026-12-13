@@ -1152,6 +1152,19 @@ fn build_coverage(
     }
 }
 
+/// Effective-rule listing for the protect console output: rule
+/// source plus the full include/exclude lists, so the selection
+/// scope is explainable without opening `report.json`.
+pub fn rules_summary(report: &ProtectReport) -> String {
+    format!(
+        "rules ({}): include [{}]\nrules ({}): exclude [{}]\n",
+        report.rules_source,
+        report.include_rules.join(", "),
+        report.rules_source,
+        report.exclude_rules.join(", "),
+    )
+}
+
 /// One-line coverage summary for the protect console output.
 /// Counts only; skipped signatures live in `report.json`.
 pub fn coverage_summary(report: &ProtectReport) -> String {
@@ -1930,6 +1943,9 @@ mod tests {
         assert_eq!(cov.per_dex.len(), 1);
         assert_eq!(cov.per_dex[0].dex_entry, "classes.dex");
         assert!(coverage_summary(&report).contains("virtualized 2/2"));
+        assert!(rules_summary(&report).contains("rules ("));
+        assert!(rules_summary(&report).contains("include ["));
+        assert!(rules_summary(&report).contains("exclude ["));
         let json = report_json(&report);
         assert!(json.contains("\"coverage\""));
         assert!(json.contains("\"per_dex\""));
@@ -2202,9 +2218,17 @@ mod tests {
         assert_eq!(report.rules_source, "default");
         assert_eq!(report.include_rules, vec!["com.example.*#*(*)"]);
         assert_eq!(
-            report.exclude_rules,
-            vec!["com.shield.rt.*#*(*)", "androidx.compose.*#*(*)"]
+            report.exclude_rules.len(),
+            crate::config::default_exclude_patterns("com.example").len()
         );
+        assert_eq!(report.exclude_rules[0], "com.shield.rt.*#*(*)");
+        assert!(report
+            .exclude_rules
+            .contains(&"com.example.ui.*#*(*)".to_string()));
+        assert!(report
+            .exclude_rules
+            .contains(&"com.example.databinding.*#*(*)".to_string()));
+        assert!(rules_summary(&report).contains("rules (default): include [com.example.*#*(*)]"));
         assert!(report_json(&report).contains("\"rules_source\": \"default\""));
     }
 

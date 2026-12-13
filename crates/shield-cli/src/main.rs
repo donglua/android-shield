@@ -25,8 +25,8 @@ use shield_dex::rules::R8Mapping;
 
 use config::Config;
 use pipeline::{
-    coverage_summary, inspect, mapping_text, protect, report_json, size_summary, verify,
-    ProtectOptions,
+    coverage_summary, inspect, mapping_text, protect, report_json, rules_summary, size_summary,
+    verify, ProtectOptions,
 };
 
 const USAGE: &str = "\
@@ -522,6 +522,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     write_file(&mapping_path, mapping_text(&report).as_bytes())?;
 
     let mut out = String::new();
+    out.push_str(&rules_summary(&report));
     out.push_str(&coverage_summary(&report));
     for warning in &report.warnings {
         out.push_str(&format!("warning: {warning}\n"));

@@ -25,6 +25,59 @@ pub const RUNTIME_PACKAGE: &str = "com.shield.rt";
 /// synthetic class), whatever the rule source.
 pub const COMPOSE_PACKAGE_PATTERN: &str = "androidx.compose.*";
 
+/// Package segments treated as the UI layer by the default
+/// rules. A class under `<package>.<segment>.*` or
+/// `<package>.*.<segment>.*` for any of these segments is
+/// excluded from virtualization: UI code is hot, synthetic-heavy
+/// and the hardest to fault-locate when interpretation diverges,
+/// while business logic carries the protection value.
+pub const DEFAULT_UI_SEGMENTS: &[&str] = &[
+    "ui",
+    "compose",
+    "activity",
+    "activities",
+    "fragment",
+    "fragments",
+    "view",
+    "views",
+    "widget",
+    "widgets",
+    "screen",
+    "screens",
+];
+
+/// Default exclude patterns derived from the application
+/// package: the runtime bridge, Jetpack Compose, the UI layer
+/// (package segments above plus `*Activity` / `*Fragment` class
+/// names anywhere under the package) and generated code
+/// (DataBinding, `R`, `BR`, `BuildConfig`). Third-party code
+/// needs no pattern: the default include covers only the
+/// application package, so libraries under their own packages
+/// are never selected. Libraries shaded or relocated under the
+/// application package are indistinguishable from business code
+/// and need an explicit `--exclude`.
+pub fn default_exclude_patterns(package: &str) -> Vec<String> {
+    let mut patterns = vec![
+        format!("{RUNTIME_PACKAGE}.*"),
+        COMPOSE_PACKAGE_PATTERN.to_string(),
+    ];
+    for segment in DEFAULT_UI_SEGMENTS {
+        patterns.push(format!("{package}.{segment}.*"));
+        patterns.push(format!("{package}.*.{segment}.*"));
+    }
+    for suffix in ["Activity", "Fragment"] {
+        patterns.push(format!("{package}.*{suffix}"));
+        patterns.push(format!("{package}.*{suffix}$*"));
+    }
+    patterns.push(format!("{package}.databinding.*"));
+    patterns.push(format!("{package}.*.databinding.*"));
+    patterns.push(format!("{package}.R"));
+    patterns.push(format!("{package}.R$*"));
+    patterns.push(format!("{package}.BR"));
+    patterns.push(format!("{package}.BuildConfig"));
+    patterns
+}
+
 /// Where the effective VMP rules came from, recorded in
 /// `report.json` as `rules_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,10 +156,16 @@ impl Default for Config {
 
 impl Config {
     /// Derive default rules from the application package name:
-    /// include the whole application package, exclude the runtime
-    /// bridge package and Jetpack Compose. Only applies to the
-    /// no-config default; a parsed config file keeps its rules
-    /// unchanged (the built-in Compose detection still applies).
+    /// include the application package (business logic; libraries
+    /// under their own packages are never selected), exclude the
+    /// runtime bridge, Jetpack Compose, the UI layer and
+    /// generated code (see [`default_exclude_patterns`]). Only
+    /// applies to the no-config default; a parsed config file
+    /// keeps its rules unchanged (the built-in Compose detection
+    /// still applies). Widen coverage with an explicit
+    /// `--include`, which replaces the default include and drops
+    /// the default excludes except the mandatory runtime and
+    /// Compose ones.
     pub fn apply_default_rules(&mut self, package: &str) {
         if self.rules_source != RulesSource::Default {
             return;
@@ -114,10 +173,10 @@ impl Config {
         self.rules = RuleSet {
             annotations: Vec::new(),
             include: vec![pattern(&format!("{package}.*"))],
-            exclude: vec![
-                pattern(&format!("{RUNTIME_PACKAGE}.*")),
-                pattern(COMPOSE_PACKAGE_PATTERN),
-            ],
+            exclude: default_exclude_patterns(package)
+                .iter()
+                .map(|rule| pattern(rule))
+                .collect(),
         };
     }
 
@@ -154,7 +213,15 @@ impl Config {
             self.rules.include = parse_all(include)?;
         }
         if !exclude.is_empty() {
-            self.rules.exclude = parse_all(exclude)?;
+            // On the manifest-derived default, `--exclude` only
+            // narrows further: replacing the list would silently
+            // drop the UI/generated-code exclusions. Config-file
+            // rules keep replace semantics.
+            if self.rules_source == RulesSource::Default && include.is_empty() {
+                self.rules.exclude.extend(parse_all(exclude)?);
+            } else {
+                self.rules.exclude = parse_all(exclude)?;
+            }
         }
         for mandatory in [
             pattern(&format!("{RUNTIME_PACKAGE}.*")),
@@ -489,7 +556,10 @@ vmp:
         assert_eq!(config.rules_source, RulesSource::Default);
         assert_eq!(config.rules.include.len(), 1);
         assert_eq!(config.rules.include[0].class_pattern, "com.example.app.*");
-        assert_eq!(config.rules.exclude.len(), 2);
+        assert_eq!(
+            config.rules.exclude.len(),
+            default_exclude_patterns("com.example.app").len()
+        );
         assert_eq!(config.rules.exclude[0].class_pattern, "com.shield.rt.*");
         assert_eq!(config.rules.exclude[1].class_pattern, "androidx.compose.*");
         assert!(config.rules.exclude[1].matches(
@@ -498,8 +568,28 @@ vmp:
             "()",
             "V"
         ));
-        assert!(config.rules.include[0].matches("com.example.app.ui.Main", "onCreate", "()", "V"));
         assert!(config.rules.exclude[0].matches("com.shield.rt.VmpRuntime", "exec", "()", "V"));
+
+        // Business logic stays selected; the UI layer, generated
+        // code and third-party packages do not.
+        let selected = |class: &str| config.rules.is_selected(class, "run", "()", "V", false);
+        assert!(selected("com.example.app.biz.Signer"));
+        assert!(selected("com.example.app.data.repo.UserRepository"));
+        assert!(selected("com.example.app.MainViewModel"));
+        assert!(!selected("com.example.app.ui.Main"));
+        assert!(!selected("com.example.app.feature.ui.HomeScreen"));
+        assert!(!selected("com.example.app.ui.activity.WelcomeActivity"));
+        assert!(!selected("com.example.app.widget.MarqueeTextView"));
+        assert!(!selected("com.example.app.MainActivity"));
+        assert!(!selected("com.example.app.MainActivity$1"));
+        assert!(!selected("com.example.app.detail.DetailFragment"));
+        assert!(!selected("com.example.app.databinding.ActivityMainBinding"));
+        assert!(!selected("com.example.app.R"));
+        assert!(!selected("com.example.app.R$string"));
+        assert!(!selected("com.example.app.BR"));
+        assert!(!selected("com.example.app.BuildConfig"));
+        assert!(!selected("com.thirdparty.lib.Helper"));
+        assert!(!selected("androidx.compose.runtime.Composer"));
 
         // A parsed config file is never rewritten by defaults.
         let mut parsed = Config::parse("vmp:\n  rules:\n    include:\n      - a.B#c\n").unwrap();
@@ -526,17 +616,20 @@ vmp:
         assert_eq!(config.rules.exclude[1].class_pattern, "com.shield.rt.*");
         assert_eq!(config.rules.exclude[2].class_pattern, "androidx.compose.*");
 
-        // Exclude-only override on the default config.
+        // Exclude-only override on the default config narrows
+        // further; the default UI/generated exclusions stay.
         let mut config = Config::default();
         config.apply_default_rules("com.example.app");
+        let default_excludes = config.rules.exclude.len();
         config
             .apply_cli_overrides(None, &[], &["com.example.app.Hot#*".to_string()])
             .unwrap();
         assert_eq!(config.rules_source, RulesSource::Cli);
         assert_eq!(config.rules.include[0].class_pattern, "com.example.app.*");
-        // CLI exclude replaces the list; runtime and Compose
-        // exclusions are re-added.
-        assert_eq!(config.rules.exclude.len(), 3);
+        assert_eq!(config.rules.exclude.len(), default_excludes + 1);
+        assert!(!config
+            .rules
+            .is_selected("com.example.app.ui.Main", "run", "()", "V", false));
 
         assert!(config
             .apply_cli_overrides(Some("hardened"), &[], &[])
