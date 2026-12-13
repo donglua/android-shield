@@ -17,6 +17,14 @@ use shield_dex::rules::{MethodPattern, RuleSet};
 /// source, because stubs call into it.
 pub const RUNTIME_PACKAGE: &str = "com.shield.rt";
 
+/// Jetpack Compose packages; excluded by the default rules and
+/// re-added after CLI exclude overrides, like the runtime
+/// package. Business `@Composable` functions outside this
+/// package are caught by the built-in Compose detection in
+/// `shield_dex::rules` (Composer parameter / annotation /
+/// synthetic class), whatever the rule source.
+pub const COMPOSE_PACKAGE_PATTERN: &str = "androidx.compose.*";
+
 /// Where the effective VMP rules came from, recorded in
 /// `report.json` as `rules_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,8 +104,9 @@ impl Default for Config {
 impl Config {
     /// Derive default rules from the application package name:
     /// include the whole application package, exclude the runtime
-    /// bridge package. Only applies to the no-config default;
-    /// a parsed config file keeps its rules unchanged.
+    /// bridge package and Jetpack Compose. Only applies to the
+    /// no-config default; a parsed config file keeps its rules
+    /// unchanged (the built-in Compose detection still applies).
     pub fn apply_default_rules(&mut self, package: &str) {
         if self.rules_source != RulesSource::Default {
             return;
@@ -105,7 +114,10 @@ impl Config {
         self.rules = RuleSet {
             annotations: Vec::new(),
             include: vec![pattern(&format!("{package}.*"))],
-            exclude: vec![pattern(&format!("{RUNTIME_PACKAGE}.*"))],
+            exclude: vec![
+                pattern(&format!("{RUNTIME_PACKAGE}.*")),
+                pattern(COMPOSE_PACKAGE_PATTERN),
+            ],
         };
     }
 
@@ -144,9 +156,13 @@ impl Config {
         if !exclude.is_empty() {
             self.rules.exclude = parse_all(exclude)?;
         }
-        let runtime = pattern(&format!("{RUNTIME_PACKAGE}.*"));
-        if !self.rules.exclude.contains(&runtime) {
-            self.rules.exclude.push(runtime);
+        for mandatory in [
+            pattern(&format!("{RUNTIME_PACKAGE}.*")),
+            pattern(COMPOSE_PACKAGE_PATTERN),
+        ] {
+            if !self.rules.exclude.contains(&mandatory) {
+                self.rules.exclude.push(mandatory);
+            }
         }
         self.rules_source = RulesSource::Cli;
         Ok(())
@@ -473,8 +489,15 @@ vmp:
         assert_eq!(config.rules_source, RulesSource::Default);
         assert_eq!(config.rules.include.len(), 1);
         assert_eq!(config.rules.include[0].class_pattern, "com.example.app.*");
-        assert_eq!(config.rules.exclude.len(), 1);
+        assert_eq!(config.rules.exclude.len(), 2);
         assert_eq!(config.rules.exclude[0].class_pattern, "com.shield.rt.*");
+        assert_eq!(config.rules.exclude[1].class_pattern, "androidx.compose.*");
+        assert!(config.rules.exclude[1].matches(
+            "androidx.compose.runtime.Composer",
+            "start",
+            "()",
+            "V"
+        ));
         assert!(config.rules.include[0].matches("com.example.app.ui.Main", "onCreate", "()", "V"));
         assert!(config.rules.exclude[0].matches("com.shield.rt.VmpRuntime", "exec", "()", "V"));
 
@@ -498,9 +521,10 @@ vmp:
             "com.example.security.*"
         );
         // Untouched exclude keeps the config value and gains the
-        // runtime package exclusion.
-        assert_eq!(config.rules.exclude.len(), 2);
+        // runtime package and Compose exclusions.
+        assert_eq!(config.rules.exclude.len(), 3);
         assert_eq!(config.rules.exclude[1].class_pattern, "com.shield.rt.*");
+        assert_eq!(config.rules.exclude[2].class_pattern, "androidx.compose.*");
 
         // Exclude-only override on the default config.
         let mut config = Config::default();
@@ -510,7 +534,9 @@ vmp:
             .unwrap();
         assert_eq!(config.rules_source, RulesSource::Cli);
         assert_eq!(config.rules.include[0].class_pattern, "com.example.app.*");
-        assert_eq!(config.rules.exclude.len(), 2);
+        // CLI exclude replaces the list; runtime and Compose
+        // exclusions are re-added.
+        assert_eq!(config.rules.exclude.len(), 3);
 
         assert!(config
             .apply_cli_overrides(Some("hardened"), &[], &[])

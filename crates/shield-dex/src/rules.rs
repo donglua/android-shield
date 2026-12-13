@@ -644,6 +644,79 @@ pub fn annotation_method_hits(dex: &DexFile, rules: &RuleSet) -> std::collection
     hits
 }
 
+/// Jetpack Compose runtime package prefix. Compose UI code is a
+/// built-in exclusion (compatibility matrix §3): restartable
+/// composables, slot-table state reads/writes, and the dense
+/// synthetic lambda surface are not virtualized.
+pub const COMPOSE_PACKAGE_PREFIX: &str = "androidx.compose.";
+
+/// Descriptor of the `Composer` parameter the Compose compiler
+/// appends to every composable function (with `$changed` /
+/// `$default` masks). Its presence in a parameter list identifies
+/// a business `@Composable` even after R8 renaming, because the
+/// parameter type is part of the method descriptor.
+pub const COMPOSER_DESCRIPTOR: &str = "Landroidx/compose/runtime/Composer;";
+
+/// Descriptor of the `@Composable` annotation. Its retention is
+/// BINARY, so in DEX it appears with build visibility when it
+/// survives at all; the `Composer` parameter is the reliable
+/// marker and this is a secondary one.
+pub const COMPOSABLE_ANNOTATION: &str = "androidx.compose.runtime.Composable";
+
+/// Does a dotted class name belong to Compose itself or to a
+/// Compose synthetic class? Covers the `androidx.compose.*`
+/// packages and the compiler-generated `ComposableSingletons`
+/// holders (e.g. `com.example.ui.ComposableSingletons$HomeKt`,
+/// `com.example.ui.HomeKt$ComposableSingletons$lambda$1`).
+/// Ordinary Kotlin lambda classes (`HomeKt$Home$1`) carry no
+/// Compose marker in their name; their composable bodies are
+/// caught by the `Composer` parameter instead.
+pub fn is_compose_class_name(class_name: &str) -> bool {
+    let name = normalize_class_name(class_name);
+    name.starts_with(COMPOSE_PACKAGE_PREFIX)
+        || name
+            .split('$')
+            .any(|part| part == "ComposableSingletons" || part.ends_with(".ComposableSingletons"))
+}
+
+/// Method indices carrying a `@Composable` method annotation of
+/// any visibility (BINARY retention is build visibility in DEX).
+fn composable_annotation_hits(dex: &DexFile) -> std::collections::BTreeSet<u32> {
+    let mut hits = std::collections::BTreeSet::new();
+    for directory in dex.annotations.iter().flatten() {
+        for (method_idx, set) in &directory.method_annotations {
+            let hit = set.entries.iter().any(|item| {
+                dex.type_descriptor(item.annotation.type_idx)
+                    .is_some_and(|desc| normalize_class_name(desc) == COMPOSABLE_ANNOTATION)
+            });
+            if hit {
+                hits.insert(*method_idx);
+            }
+        }
+    }
+    hits
+}
+
+/// Is this defined method Compose UI code that must stay plain
+/// DEX? True for `androidx.compose.*` and `ComposableSingletons`
+/// classes, methods with a `Composer` parameter (business
+/// `@Composable` functions and their restart lambdas), and
+/// methods annotated `@Composable`.
+pub fn is_compose_method(class_name: &str, params: &str, composable_annotated: bool) -> bool {
+    is_compose_class_name(class_name)
+        || params.contains(COMPOSER_DESCRIPTOR)
+        || composable_annotated
+}
+
+/// Result of Pass 1 rule matching with exclusion accounting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectionOutcome {
+    pub selected: Vec<SelectedMethod>,
+    /// Methods that matched include/annotation rules but were
+    /// kept plain by the built-in Compose exclusion.
+    pub compose_excluded: usize,
+}
+
 /// One method selected by Pass 1 rule matching, before eligibility
 /// checks. Names are the DEX (possibly obfuscated) names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -710,8 +783,20 @@ pub fn select_methods(
     rules: &RuleSet,
     r8: Option<&R8Mapping>,
 ) -> Vec<SelectedMethod> {
+    select_methods_with_stats(dex, rules, r8).selected
+}
+
+/// [`select_methods`] plus the count of rule-matched methods the
+/// built-in Compose exclusion kept plain, for coverage reporting.
+pub fn select_methods_with_stats(
+    dex: &DexFile,
+    rules: &RuleSet,
+    r8: Option<&R8Mapping>,
+) -> SelectionOutcome {
     let annotation_hits = annotation_method_hits(dex, rules);
+    let composable_hits = composable_annotation_hits(dex);
     let mut selected = Vec::new();
+    let mut compose_excluded = 0usize;
     for (class_def_index, class_def) in dex.class_defs.iter().enumerate() {
         let Some(Some(data)) = dex.class_data.get(class_def_index) else {
             continue;
@@ -802,6 +887,16 @@ pub fn select_methods(
             let excluded = candidates
                 .iter()
                 .any(|(c, m, p, r)| rules.exclude_matches(c, m, p, r));
+            if included
+                && is_compose_method(
+                    &class_name,
+                    &params,
+                    composable_hits.contains(&method.method_idx),
+                )
+            {
+                compose_excluded += 1;
+                continue;
+            }
             if included && !excluded {
                 selected.push(SelectedMethod {
                     class_def_index,
@@ -817,7 +912,10 @@ pub fn select_methods(
             }
         }
     }
-    selected
+    SelectionOutcome {
+        selected,
+        compose_excluded,
+    }
 }
 
 /// Index-table capacity limit (§2): `type_ids`, `proto_ids`,
@@ -1731,6 +1829,56 @@ com.example.Unrenamed -> com.example.Unrenamed:
         let rules = RuleSet::parse(&[], &["com.example.security.Signer#sign([BI)[B"], &[]).unwrap();
         assert_eq!(select_methods(&dex, &rules, Some(&mapping)).len(), 1);
     }
+    #[test]
+    fn compose_class_and_method_detection() {
+        assert!(is_compose_class_name("androidx.compose.runtime.Composer"));
+        assert!(is_compose_class_name(
+            "Landroidx/compose/material3/ButtonKt;"
+        ));
+        assert!(is_compose_class_name(
+            "com.example.ui.ComposableSingletons$HomeKt"
+        ));
+        assert!(is_compose_class_name(
+            "com.example.ui.HomeKt$ComposableSingletons$lambda$1"
+        ));
+        assert!(!is_compose_class_name("com.example.ui.HomeKt"));
+        assert!(!is_compose_class_name("com.example.ui.HomeKt$Home$1"));
+        assert!(!is_compose_class_name(
+            "androidx.activity.ComponentActivity"
+        ));
+
+        // Business @Composable: Composer parameter marker.
+        assert!(is_compose_method(
+            "com.example.ui.HomeKt",
+            "(Landroidx/compose/runtime/Composer;I)V",
+            false
+        ));
+        // @Composable annotation marker (any visibility).
+        assert!(is_compose_method("com.example.ui.HomeKt", "()V", true));
+        assert!(!is_compose_method("com.example.ui.HomeKt", "(I)V", false));
+    }
+
+    #[test]
+    fn compose_methods_excluded_from_selection() {
+        // Rename fixture class a.b.c to a ComposableSingletons
+        // holder: include matches, built-in exclusion wins.
+        let mut dex = fixture_dex();
+        dex.strings[0].value = "Lcom/example/ui/ComposableSingletons$HomeKt;".to_string();
+        let rules = RuleSet::parse(&[], &["com.example.ui.*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.compose_excluded, 3);
+
+        // Composer parameter: point proto 0's second parameter at
+        // a Composer type descriptor.
+        let mut dex = fixture_dex();
+        dex.strings[5].value = "Landroidx/compose/runtime/Composer;".to_string();
+        let rules = RuleSet::parse(&[], &["a.b.c#a(*)"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.compose_excluded, 1);
+    }
+
     #[test]
     fn index_capacity_boundary() {
         let at_limit = IndexCapacity {

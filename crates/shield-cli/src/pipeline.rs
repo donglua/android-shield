@@ -40,8 +40,8 @@ use shield_dex::remap::{
 };
 use shield_dex::rules::{
     check_dex_features, check_eligibility, check_invoke_super_interface,
-    estimate_stub_additions_for, select_methods, IndexCapacity, R8Mapping, SelectedMethod,
-    SkipReason,
+    estimate_stub_additions_for, select_methods_with_stats, IndexCapacity, R8Mapping,
+    SelectedMethod, SkipReason,
 };
 use shield_dex::shld_emit::emit_container;
 use shield_dex::stub::{generate_stub, StubSpec};
@@ -121,6 +121,9 @@ pub struct DexCoverage {
     /// Defined methods no rule selected (rule-excluded or
     /// outside the include scope); they stay plain DEX.
     pub not_selected_methods: usize,
+    /// Rule-matched methods kept plain by the built-in Compose
+    /// exclusion (subset of `not_selected_methods`).
+    pub compose_excluded_methods: usize,
 }
 
 /// Skip-reason tally with locating examples (signatures stay in
@@ -143,6 +146,9 @@ pub struct CoverageReport {
     pub protected_methods: usize,
     pub skipped_methods: usize,
     pub not_selected_methods: usize,
+    /// Rule-matched methods kept plain by the built-in Compose
+    /// exclusion (subset of `not_selected_methods`).
+    pub compose_excluded_methods: usize,
     /// Skip reasons sorted by count descending, then name.
     pub skip_reasons: Vec<SkipReasonCount>,
     pub per_dex: Vec<DexCoverage>,
@@ -617,13 +623,16 @@ pub fn protect(
         })
         .collect();
     let mut dex_selected: Vec<usize> = vec![0; dex_files.len()];
+    let mut dex_compose_excluded: Vec<usize> = vec![0; dex_files.len()];
 
     let mut pending: Vec<Vec<PendingMethod>> = Vec::new();
     let mut next_method_id: u32 = 0;
     if config.vmp_enabled {
         for (dex_index, dex) in dex_files.iter().enumerate() {
             let dex_entry = &dex_names[dex_index];
-            let selected = select_methods(dex, &config.rules, options.r8_mapping);
+            let outcome = select_methods_with_stats(dex, &config.rules, options.r8_mapping);
+            dex_compose_excluded[dex_index] = outcome.compose_excluded;
+            let selected = outcome.selected;
             dex_selected[dex_index] = selected.len();
             let mut dex_pending = Vec::new();
             // Whole-DEX gates: unsupported features and 64K capacity
@@ -1066,7 +1075,13 @@ pub fn protect(
         std::mem::take(&mut report.sizes.preexisting_non_16kb_libraries),
         report.sizes.shield_16kb_ok,
     )?;
-    report.coverage = build_coverage(&dex_names, &dex_totals, &dex_selected, &report);
+    report.coverage = build_coverage(
+        &dex_names,
+        &dex_totals,
+        &dex_selected,
+        &dex_compose_excluded,
+        &report,
+    );
     Ok((signed, report))
 }
 
@@ -1075,6 +1090,7 @@ fn build_coverage(
     dex_names: &[String],
     dex_totals: &[usize],
     dex_selected: &[usize],
+    dex_compose_excluded: &[usize],
     report: &ProtectReport,
 ) -> CoverageReport {
     let mut per_dex: Vec<DexCoverage> = dex_names
@@ -1095,6 +1111,7 @@ fn build_coverage(
                 .filter(|m| &m.dex_entry == name)
                 .count(),
             not_selected_methods: 0,
+            compose_excluded_methods: dex_compose_excluded.get(i).copied().unwrap_or(0),
         })
         .collect();
     for dex in &mut per_dex {
@@ -1129,6 +1146,7 @@ fn build_coverage(
         protected_methods: report.protected.len(),
         skipped_methods: report.skipped.len(),
         not_selected_methods: per_dex.iter().map(|d| d.not_selected_methods).sum(),
+        compose_excluded_methods: per_dex.iter().map(|d| d.compose_excluded_methods).sum(),
         skip_reasons: reasons,
         per_dex,
     }
@@ -1145,7 +1163,7 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         .map(|r| format!("{} {}", r.reason, r.count))
         .collect();
     format!(
-        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), skipped {}, not selected {}{}\n",
+        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), skipped {}, not selected {} (compose excluded {}){}\n",
         cov.protected_methods,
         cov.total_methods,
         cov.protected_percent_of_total(),
@@ -1153,6 +1171,7 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         cov.selected_methods,
         cov.skipped_methods,
         cov.not_selected_methods,
+        cov.compose_excluded_methods,
         if top.is_empty() {
             String::new()
         } else {
@@ -1328,24 +1347,26 @@ fn coverage_json(cov: &CoverageReport) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"protected_percent_of_total\": {:.2}}}",
+                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"protected_percent_of_total\": {:.2}}}",
                 json_escape(&d.dex_entry),
                 d.total_methods,
                 d.selected_methods,
                 d.protected_methods,
                 d.skipped_methods,
                 d.not_selected_methods,
+                d.compose_excluded_methods,
                 percent(d.protected_methods, d.total_methods),
             )
         })
         .collect();
     format!(
-        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
+        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
         cov.total_methods,
         cov.selected_methods,
         cov.protected_methods,
         cov.skipped_methods,
         cov.not_selected_methods,
+        cov.compose_excluded_methods,
         cov.protected_percent_of_total(),
         cov.protected_percent_of_selected(),
         reasons.join(", "),
@@ -2180,7 +2201,10 @@ mod tests {
         assert_eq!(report.protected.len(), 2);
         assert_eq!(report.rules_source, "default");
         assert_eq!(report.include_rules, vec!["com.example.*#*(*)"]);
-        assert_eq!(report.exclude_rules, vec!["com.shield.rt.*#*(*)"]);
+        assert_eq!(
+            report.exclude_rules,
+            vec!["com.shield.rt.*#*(*)", "androidx.compose.*#*(*)"]
+        );
         assert!(report_json(&report).contains("\"rules_source\": \"default\""));
     }
 
