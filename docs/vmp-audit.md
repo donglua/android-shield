@@ -18,14 +18,14 @@ emit 实际产出 79 个（`MONITOR_ENTER/EXIT` 有解释器实现但无 IR，�
 | 指令组 | 数量 | lowering | emit | 解释器 | 预发射校验 | 等价回归 |
 | :--- | ---: | :--- | :--- | :--- | :--- | :--- |
 | nop / move* / move-result* / move-exception / return*（0x00–0x11） | 18 | ✅ | ✅ | ✅ | 寄存器界 | 标量部分 ✅ |
-| const* / const-string(/jumbo) / const-class（0x12–0x1c） | 11 | ✅ | ✅ | ✅ | 部分（见 §2.9） | const 标量 ✅；字符串/类 ❌ |
-| monitor-enter/exit（0x1d–0x1e） | 2 | ❌ 整方法跳过 | — | ✅（死代码） | — | ❌ |
-| check-cast / instance-of / array-length / new-* / filled-new-array* / fill-array-data / throw（0x1f–0x27） | 9 | ✅ | ✅ | ✅ | 部分 | ❌（仅 mock 单测） |
+| const* / const-string(/jumbo) / const-class（0x12–0x1c） | 11 | ✅ | ✅ | ✅ | 部分（见 §2.9） | ✅（字符串驻留身份为已知缺口，锁定测试） |
+| monitor-enter/exit（0x1d–0x1e） | 2 | ❌ 整方法跳过 | — | ✅（死代码） | — | 整方法跳过行为锁定 ✅ |
+| check-cast / instance-of / array-length / new-* / filled-new-array* / fill-array-data / throw（0x1f–0x27） | 9 | ✅ | ✅ | ✅ | 部分 | ✅ |
 | goto* / packed/sparse-switch（0x28–0x2c） | 5 | ✅ | ✅ | ✅ | 目标边界 | ✅ |
-| cmp* / if* / if*z（0x2d–0x3d） | 17 | ✅ | ✅ | ✅ | 条件码/目标 | ✅（对象比较 ❌） |
-| aget*/aput*（0x44–0x51） | 14 | ✅ | ✅ | ✅ | 寄存器界 | ❌ |
-| iget*/iput*/sget*/sput*（0x52–0x6d） | 28 | ✅ | ✅ | ✅ | 寄存器界 | 字段位模式单测 |
-| invoke 五种 + /range（0x6e–0x72、0x74–0x78） | 10 | ✅ | ✅ | ✅ | 参数槽数 | invoke-static/super 单测 |
+| cmp* / if* / if*z（0x2d–0x3d） | 17 | ✅ | ✅ | ✅ | 条件码/目标 | ✅（含对象身份比较） |
+| aget*/aput*（0x44–0x51） | 14 | ✅ | ✅ | ✅ | 寄存器界 | ✅（全元素 kind、越界） |
+| iget*/iput*/sget*/sput*（0x52–0x6d） | 28 | ✅ | ✅ | ✅ | 寄存器界 | ✅（实例/静态、float/double 位模式） |
+| invoke 五种 + /range（0x6e–0x72、0x74–0x78） | 10 | ✅ | ✅ | ✅ | 参数槽数 | ✅（五种 + /range + 宽参数） |
 | 一元/转换（0x7b–0x8f） | 21 | ✅ | ✅ | ✅ | 寄存器界 | ✅ |
 | 二元（0x90–0xaf）+ /2addr（0xb0–0xcf） | 64 | ✅ | ✅ | ✅ | 寄存器界 | ✅ |
 | lit16/lit8（0xd0–0xe2） | 19 | ✅ | ✅ | ✅ | 寄存器界 | ✅ |
@@ -39,18 +39,33 @@ native/abstract、寄存器 >240、含上述 8 个 opcode、invoke-super 目标�
 不支持的 DEX 特性、预发射校验失败、Compose 内置排除。跳过是安全降级，不产生
 错误代码；代价是覆盖率，且默认规则为整应用包，跳过比例直接决定保护强度。
 
-等价回归现状：Rust 参考执行器（`vmp_ref.rs`）只执行标量/控制流子集，对象、
-字段、invoke、数组一律 `Unsupported`；C++ 侧为手写向量 + mock JNI 单测。
-仓库内无真机 androidTest 等价 harness（samples 为占位），对象语义等价目前靠
-人工真机验证，不可回归。Rust 测试 211 个（`#[test]` 计数，本次审计环境无
-cargo 未重跑）。
+等价回归现状：Rust 参考执行器（`vmp_ref.rs` 的 `RefWorld`）已扩展为带对象
+堆的执行器：实例/静态字段、数组（全元素 kind、filled-new-array、
+fill-array-data、越界）、invoke 五种（含 /range 与宽参数、接口默认方法）、
+字符串（const-string、拼接、length/equals/charAt/substring/indexOf）、异常
+（多 catch、catch-all、嵌套 try/finally、throw、除零/NPE/ClassCast/AIOOBE/
+NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载荷与 -0.0
+经字段/数组往返、饱和转换、`INT_MIN/-1`、移位掩码）均有等价回归。夹具为
+真实工具产物：`vmp_fixture`（javac + dx）与 `vmp_fixture2`（javac
+21.0.12.1 `--release 8` + D8 8.5.35 `--min-api 26`，源码与工具版本在夹具
+旁注中）；期望值来自同一源码在 JVM 上的实跑结果，对比对象是 lowering+emit
+后的字节码执行结果。边界：夹具类执行真实降级字节码（含参考执行器专用的
+`<init>`/`<clinit>` 降级，生产资格判定仍跳过构造器）；JDK 侧仅模拟枚举的
+一小部分（`Object`/`String`/`StringBuilder`/基本类型包装/`Class` 名称/
+`Throwable` 消息与异常层次/`Array.newInstance`），其余 JDK 方法明确报
+`UnsupportedMethod` 不做近似。字符串驻留身份仍不等价（§2.6），以锁定测试
+记录当前行为（JVM 期望 7、解释器语义 4），不计为通过。C++ 侧仍为手写向量
++ mock JNI 单测。仓库内仍无真机 androidTest 等价 harness（samples 为占位）：
+主机等价回归证明 lowering+emit 语义，设备解释器与 ART 的一致性仍靠真机
+验证。Rust 测试 221 个（`cargo test --workspace` 全绿）。
 
 ## 2. 语义边角
 
 ### 2.1 异常
 
 - try 表按源 DEX 顺序展平、首个匹配胜出，与 ART 按存储顺序搜索一致；多 catch、
-  catch-all、嵌套 try 的顺序得以保留。但无嵌套 try/finally 的自动化回归。
+  catch-all、嵌套 try 的顺序得以保留；多 catch、catch-all、嵌套
+  try/finally（正常/捕获/return 路径）已有主机等价回归。
 - 合成异常（除零、NPE、ClassCast、AIOOBE、NegativeArraySize）由
   `ThrowNew(cls, 类名字符串)` 构造：`getMessage()` 返回类名而非 ART 的
   诊断信息（如除零的 `/ by zero`、数组越界的下标/长度），且栈帧落在桥接层。
@@ -61,8 +76,11 @@ cargo 未重跑）。
 
 ### 2.2 同步
 
-- 方法级 `ACC_SYNCHRONIZED` 保留在 stub 上，ART 持锁覆盖整个 VMP 执行 ✅；
-  `wait/notify` 在虚拟化方法内可用。
+- 方法级 `ACC_SYNCHRONIZED` 若出现在 DEX 中会保留在 stub 上（stub 不改
+  access flags），ART 持锁覆盖整个 VMP 执行；但 dx/D8 实际把 synchronized
+  方法编译为 monitor-enter/exit 块并清除该标志（夹具实测，方法级与块级在
+  DEX 中不可区分），故主流工具链产物中的同步方法当前与同步块一样整方法
+  跳过，有行为锁定测试。`wait/notify` 在虚拟化方法内可用。
 - 块级 `monitor-enter/exit`：解释器已实现（判空、持锁栈、帧退出兜底释放），
   但白名单仍整方法跳过。`synchronized` 块在业务代码中极高频，这是当前最大
   的覆盖率损失之一，且启用成本低（见 §4）。
@@ -243,10 +261,13 @@ cargo 未重跑）。
 2. **性能缓存**：全局解析缓存 + 字符串缓存（P0）之前，默认全包规则的
    性能风险不可控；在此之前商业定位应限定为窄规则核心方法保护，并
    在报告中给出跳过与覆盖明细（覆盖率报告已落地 ✅）。
-3. **可回归的等价门禁**：真机 androidTest 等价 harness（加固前后返回值、
-   副作用、异常类型一致）覆盖对象语义：异常嵌套、同步块、字符串身份、
-   invoke 五种、字段/数组全 kind、反射可见性。当前对象语义无自动化回归，
-   是交付质量的最大不确定项。
+3. **可回归的等价门禁**：主机侧等价回归已落地（参考执行器对象堆 + 真实
+   工具夹具 + JVM 期望值，覆盖异常嵌套、invoke 五种、字段/数组全 kind、
+   字符串与浮点位模式；同步块为跳过行为锁定、字符串身份为缺口锁定）。
+   仍缺真机 androidTest 等价 harness（加固前后返回值、副作用、异常类型
+   一致）与反射可见性回归；设备解释器与 ART 的一致性在真机门禁落地前
+   仍是交付质量的主要不确定项。样本级覆盖率可用
+   `scripts/sample-matrix.sh` 对样本目录批量 protect+verify 并汇总。
 4. **覆盖面补齐**：invoke-custom 是 L 级（需在解释器内复刻引导方法与
    LambdaMetafactory 语义，或将 lambda 体单独虚拟化）；在此之前以
    report 明示跳过，规则引导用户排除或接受。

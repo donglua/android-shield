@@ -42,7 +42,7 @@ android-shield/
 
 ## 当前状态
 
-主机端流水线已打通：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换；DEX 解析、规则匹配与资格判定、CFG/类型推断、VMP IR 降级与 SHLD 发射、Stub 生成、索引重映射与 DEX 序列化；APK 工作区装载、确定性对齐重打包、PEM/JKS/PKCS#12 密钥库（含加密 PKCS#8）、v2/v3 签名与自检；`shield-cli protect` / `inspect` / `verify` 已串联并有构造夹具端到端测试。设备端运行时代码已就绪：C++17 VMP 解释器覆盖 Canonical ISA v1 全集并与主机参考执行器做同向量等价回归，根密钥载荷派生与 JNI 注册（`nativeInit` + 十个 `exec*` 入口）已接线，`VmpRuntime` Java 桥接源码与双 ABI / bridge DEX 构建脚本已入仓。`vmp-bridge.dex` 与双 ABI `libshield.so` 已可在开发机用 JDK + Android SDK/NDK 构建（产物不入仓，见下文构建步骤）。已验证：真实多 DEX 样本 APK 的 protect、安装与主流程运行，keytool 生成的真实 JKS/PKCS#12，`apksigner` 交叉校验。尚未完成：Native 直读 `base.apk` 的载荷主通道（当前走 `ClassLoader` 资源回退）、DEX 抽取层、真机矩阵（多 Android 版本与 16 KB 页大小设备）与对象语义等价回归，见 `docs/vmp-audit.md` 与 `docs/compatibility.md`。
+主机端流水线已打通：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换；DEX 解析、规则匹配与资格判定、CFG/类型推断、VMP IR 降级与 SHLD 发射、Stub 生成、索引重映射与 DEX 序列化；APK 工作区装载、确定性对齐重打包、PEM/JKS/PKCS#12 密钥库（含加密 PKCS#8）、v2/v3 签名与自检；`shield-cli protect` / `inspect` / `verify` 已串联并有构造夹具端到端测试。设备端运行时代码已就绪：C++17 VMP 解释器覆盖 Canonical ISA v1 全集并与主机参考执行器做同向量等价回归，根密钥载荷派生与 JNI 注册（`nativeInit` + 十个 `exec*` 入口）已接线，`VmpRuntime` Java 桥接源码与双 ABI / bridge DEX 构建脚本已入仓。`vmp-bridge.dex` 与双 ABI `libshield.so` 已可在开发机用 JDK + Android SDK/NDK 构建（产物不入仓，见下文构建步骤）。已验证：真实多 DEX 样本 APK 的 protect、安装与主流程运行，keytool 生成的真实 JKS/PKCS#12，`apksigner` 交叉校验。尚未完成：Native 直读 `base.apk` 的载荷主通道（当前走 `ClassLoader` 资源回退）、DEX 抽取层、真机矩阵（多 Android 版本与 16 KB 页大小设备）与真机等价 harness（主机侧对象语义等价回归已落地：参考执行器对象堆 + 真实工具夹具 + JVM 期望值），见 `docs/vmp-audit.md` 与 `docs/compatibility.md`。
 
 ## 本地构建检查
 
@@ -107,16 +107,17 @@ cargo run --release -p shield-cli -- protect \
   --ks-key-alias release
 ```
 
-`--include <glob>` / `--exclude <glob>`（可重复）与 `--mode` 逐字段
-覆盖对应列表/字段（传了整体替换、未传保留原值），例外是无配置时
-单独传 `--exclude` 只在默认清单上追加收窄；`report.json` 的
-`rules_source` 记录生效规则来源（`default` / `config` / `cli`）。
-完整规则语义见 `docs/architecture.md` §5。
+`--include <glob>` / `--exclude <glob>`（可重复）与 `--mode` 可覆盖
+配置文件对应字段；`report.json` 的 `rules_source` 记录生效规则来源
+（`default` / `config` / `cli`）。完整配置见 `docs/architecture.md` §5。
 
 protect 控制台先打印生效的 include/exclude 清单，再打印一行
 coverage 摘要：总定义方法数、规则选中数、已虚拟化数及占比、
 跳过数、Compose 排除数与 Top 跳过原因。`report.json` 的
-`coverage` 字段含按 DEX 分项与每类跳过原因的示例签名。
+`coverage` 字段含按 DEX 分项与每类跳过原因的示例签名；字段口径与
+判读顺序见 `docs/compatibility.md` §9。批量样本评估：
+`scripts/sample-matrix.sh <样本目录> --keystore ... --ks-pass env:...`
+逐个 protect + verify 并汇总覆盖率表与 `summary.json`。
 
 ## 配置文件
 
@@ -134,27 +135,8 @@ cargo run --release -p shield-cli -- protect \
 
 示例源文件为仓库根目录 `shield-config.example.yaml`（入仓）；
 生成的 `shield-config.yaml` 已加入 `.gitignore`，不会污染工作区。
-示例内含完整规则说明，要点如下：
-
-- **选中公式**：`(annotations ∪ include) \ exclude`，exclude
-  永远优先，规则无先后与「更具体者胜」。
-- **配置文件替换默认规则**：传 `--config` 后按文件原文生效，
-  不叠加默认 UI/生成代码排除；示例 exclude 已按默认清单写全，
-  删行即放行对应代码。空配置文件不选任何方法。
-- **规则语法**：`类名通配[#方法名通配[(参数描述符)返回值]]`，
-  `*` 匹配任意字符（含 `.`/`$`，覆盖子包与内部类），`?` 匹配
-  一个字符；无 `#` 后缀选该类全部方法，`#sign`/`#sign(*)`
-  选任意重载，`#sign()` 只选无参，精确签名写 Dalvik 描述符。
-- **始终不虚拟化**：Jetpack Compose（含业务 `@Composable`，
-  内置识别）与构造器/clinit、native/abstract 方法，命中规则
-  也跳过；UI 层其余代码靠 exclude 清单排除。
-- **字段**：`mode` 只支持 `fast`；`abiFilter` 只决定无原生库
-  APK 的 `libshield.so` 注入 ABI；`skipUnsupported: false` 时
-  降级失败整单报错，资格校验与整 DEX 跳过仍只记录。
-  未知键、拼错键直接报错，不静默忽略。
-
-改完规则先核对控制台打印的生效 include/exclude 清单与
-`report.json` 的 `rules_source`，再看 coverage 计数。
+传入配置文件后规则按文件原文生效，不再叠加默认 UI 排除，
+示例中已写明常用排除项。
 
 终端交互运行时，缺失的必填项会逐项提示输入（输入 APK、keystore、
 隐藏输入的库口令与私钥口令——私钥口令提前询问，留空表示与库口令
