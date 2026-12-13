@@ -7,6 +7,8 @@
 # CMake / NDK 构建产物
 /runtime-native/build/
 /runtime-native/.cxx/
+/build/
+/dist/
 
 # 预编译临时产物与签名密钥
 *.jks
