@@ -309,19 +309,28 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Payload key derivation for fast mode. The architecture derives the
-/// session key from a root key embedded in the precompiled
-/// `libshield.so`, the container salt, and the signing certificate
-/// digest. The runtime library is not built yet, so the root-key
-/// input is a fixed domain separator: this keeps the container
-/// format and derivation shape stable for the runtime work package,
-/// and the report states plainly that the payload is not yet bound
-/// to a runtime-held secret.
-fn derive_payload_key(salt: &[u8; 4], certificate_sha256: &[u8; 32]) -> [u8; 32] {
-    let mut material = Vec::new();
-    material.extend_from_slice(b"android-shield/fast-mode/v1");
+/// Fast-mode root key, embedded identically in the precompiled
+/// `libshield.so` (`runtime-native/include/shield/root_key.hpp`).
+/// It is a generic per-product constant, not a per-package secret:
+/// fast mode resists static decompilation and payload tampering,
+/// and explicitly does not resist offline extraction against the
+/// generic runtime library (see `docs/architecture.md` §3.2).
+/// Hardened mode replaces it with a per-package key.
+pub(crate) const FAST_MODE_ROOT_KEY: [u8; 32] = [
+    0xe4, 0xbe, 0x6a, 0x80, 0xe8, 0x32, 0x97, 0xbd, 0xaf, 0x37, 0x6e, 0x49, 0xae, 0xa4, 0x2e,
+    0x9e, 0x6a, 0x77, 0xc9, 0x09, 0x08, 0xda, 0x1e, 0x88, 0xa3, 0x19, 0x19, 0x0f, 0xfb, 0x8e,
+    0xba, 0x7b,
+];
+
+/// Payload session key: SHA-256(root_key || container_salt). The
+/// device runtime derives the same key from its embedded root key
+/// and the salt in the SHLD file header, so no key material is
+/// stored in the APK. Certificate binding is a hardened-mode /
+/// RASP concern and is not part of fast-mode derivation.
+fn derive_payload_key(salt: &[u8; 4]) -> [u8; 32] {
+    let mut material = Vec::with_capacity(36);
+    material.extend_from_slice(&FAST_MODE_ROOT_KEY);
     material.extend_from_slice(salt);
-    material.extend_from_slice(certificate_sha256);
     sha256(&material)
 }
 
@@ -500,21 +509,15 @@ pub fn protect(
         let salt = splitmix(&mut stream).to_le_bytes()[..4]
             .try_into()
             .expect("4-byte salt");
-        let certificate_sha256 = options
-            .signing_key
-            .certificates
-            .first()
-            .map(|cert| sha256(cert))
-            .unwrap_or([0u8; 32]);
-        let key = derive_payload_key(&salt, &certificate_sha256);
+        let key = derive_payload_key(&salt);
         let header = ShldHeader::new(base_nonce, salt, 0, 0);
         let container = emit_container(&extracted_all, &symbols, &perm, header, &key)
             .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
         workspace.inject_payload(container);
         report.payload_injected = true;
         report.warnings.push(
-            "payload key derivation is not yet bound to a runtime-held secret; \
-             see the runtime work package"
+            "fast mode: payload key derives from the generic runtime root key \
+             and container salt; it does not resist offline extraction"
                 .to_string(),
         );
 
@@ -1184,6 +1187,18 @@ mod tests {
         assert!(report.protected.is_empty());
         assert!(!report.payload_injected);
         assert!(verify(&signed, None, false).unwrap().contains("verify: ok"));
+    }
+
+    #[test]
+    fn payload_key_derivation_matches_device_vector() {
+        // Cross-language vector: runtime-native derives the same key
+        // from the embedded root key and header salt (see
+        // runtime-native/tests/root_key_test.cpp).
+        let key = derive_payload_key(&[1, 2, 3, 4]);
+        assert_eq!(
+            to_hex(&key),
+            "782308c97b659e47b176faeeaeb2d84a92fe657826fc68b7c094cac1fd505fa1"
+        );
     }
 
     #[test]
