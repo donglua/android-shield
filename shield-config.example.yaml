@@ -1,0 +1,68 @@
+# android-shield 配置示例
+#
+# 生成可编辑副本：shield-cli protect --init-config
+# （在当前目录生成 shield-config.yaml，已存在时拒绝覆盖）
+# 使用：shield-cli protect --config shield-config.yaml --input app.apk ...
+#
+# 配置文件可选。不传 --config 时，规则按 APK manifest 包名默认生成：
+# include 整个应用包，exclude 运行时包、Jetpack Compose、UI 层与
+# 生成代码。传入配置文件后，规则按本文件原文生效，不再叠加默认
+# UI 排除（业务 @Composable 的内置检测始终生效），因此下方 exclude
+# 已写明常用排除项，删除前请确认影响。
+#
+# 规则语法：类名通配符，可选 #方法名(参数) 后缀；* 匹配任意字符。
+#   com.example.app.*              包下全部类（全部方法）
+#   com.example.app.security.*#*   包下全部类的全部方法
+#   com.example.app.Signer#sign(*) 指定类的指定方法
+#   com.example.app.Signer#sign    同上，省略参数表示任意参数
+# exclude 优先于 include。构造器、clinit、native/abstract 方法
+# 始终不虚拟化，与规则无关。
+
+# 配置格式版本，目前只支持 1。
+version: 1
+
+# 保护模式，目前只支持 fast。
+mode: fast
+
+# ABI 过滤：auto 保留 APK 原有 ABI；arm64-only 仅保留 arm64-v8a，
+# 只对无原生库或可接受裁剪的 APK 使用。默认 auto。
+abiFilter: auto
+
+vmp:
+  # 是否启用方法虚拟化。false 时只重打包签名，不虚拟化任何方法。
+  enabled: true
+
+  rules:
+    # 按注解选方法：带此注解的方法（及类上注解覆盖的非 synthetic
+    # 方法）入选。没有对应注解时删掉本节或留空列表。
+    annotations:
+      - com.example.app.VmpProtect
+
+    # 入选范围。把 com.example.app 换成目标应用的包名；
+    # 建议先只写核心业务包，验证通过后再逐步扩大。
+    include:
+      - com.example.app.*
+      # 只保护指定包/方法的写法示例（与上一行二选一时删掉上一行）：
+      # - com.example.app.security.*#*
+      # - com.example.app.security.Signer#sign(*)
+
+    # 排除范围，优先于 include。以下为默认规则同款常用排除：
+    # UI 层、Compose、Activity/Fragment 与生成代码不虚拟化。
+    exclude:
+      - com.example.app.ui.*
+      - com.example.app.*.ui.*
+      - com.example.app.compose.*
+      - com.example.app.*Activity
+      - com.example.app.*Fragment
+      - com.example.app.databinding.*
+      - com.example.app.R
+      - com.example.app.R$*
+      - com.example.app.BR
+      - com.example.app.BuildConfig
+      - androidx.compose.*
+      # 热点方法单独排除示例：
+      # - com.example.app.risk.HotLoop#fastCalc(*)
+
+  # 不支持的方法跳过并写入 report.json（true，默认）；
+  # false 时任一入选方法不支持即整单失败。
+  skipUnsupported: true

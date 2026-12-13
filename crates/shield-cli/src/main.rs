@@ -23,7 +23,7 @@ use shield_apk::pkcs12::parse_pkcs12;
 use shield_apk::ApkWorkspace;
 use shield_dex::rules::R8Mapping;
 
-use config::Config;
+use config::{Config, EXAMPLE_CONFIG};
 use pipeline::{
     coverage_summary, inspect, mapping_text, protect, report_json, rules_summary, size_summary,
     verify, ProtectOptions,
@@ -43,6 +43,9 @@ protect options:
                            next to the input)
   --config <yaml>          shield-config.yaml (optional; without it,
                            rules default to the manifest package)
+  --init-config            Write an example shield-config.yaml to the
+                           current directory and exit (refuses to
+                           overwrite an existing file)
   --include <glob>         Include rule, repeatable (overrides config)
   --exclude <glob>         Exclude rule, repeatable (overrides config)
   --mode <mode>            Protection mode (overrides config)
@@ -173,7 +176,7 @@ const KNOWN_OPTIONS: &[&str] = &[
 
 /// Parse `--name value` and boolean `--flag` options.
 fn parse_options(args: &[String]) -> Result<Options, String> {
-    const BOOLEAN: &[&str] = &["strict-16kb", "no-interactive"];
+    const BOOLEAN: &[&str] = &["strict-16kb", "no-interactive", "init-config"];
     let mut options: Options = HashMap::new();
     let mut i = 0;
     while i < args.len() {
@@ -368,7 +371,35 @@ fn list_key_aliases(
     }
 }
 
+/// File name `--init-config` generates in the current directory.
+/// Listed in the repository `.gitignore` so a generated copy never
+/// pollutes the working tree; the tracked example is
+/// `shield-config.example.yaml`.
+const INIT_CONFIG_NAME: &str = "shield-config.yaml";
+
+/// Write the example configuration into `dir`, refusing to
+/// overwrite an existing file so local edits are never lost.
+fn init_config(dir: &std::path::Path) -> Result<String, String> {
+    let path = dir.join(INIT_CONFIG_NAME);
+    if path.exists() {
+        return Err(format!(
+            "{} already exists; edit it or remove it before re-running --init-config",
+            path.display()
+        ));
+    }
+    std::fs::write(&path, EXAMPLE_CONFIG)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(format!(
+        "wrote {}\nedit the package names, then run: shield-cli protect --config {} --input <apk> ...\n",
+        path.display(),
+        INIT_CONFIG_NAME
+    ))
+}
+
 fn cmd_protect(options: &Options) -> Result<String, String> {
+    if options.contains_key("init-config") {
+        return init_config(std::path::Path::new("."));
+    }
     // Resolve an explicit --ks-pass first: it wins over prompting
     // and lets alias listing run before any question is asked.
     let mut store_password = match opt(options, "ks-pass") {
@@ -577,6 +608,26 @@ mod tests {
             sibling_path("app-protected.apk", "vmp-mapping.txt"),
             "vmp-mapping.txt"
         );
+    }
+
+    #[test]
+    fn init_config_writes_example_once_and_refuses_overwrite() {
+        let dir =
+            std::env::temp_dir().join(format!("shield-init-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let message = init_config(&dir).unwrap();
+        assert!(message.contains(INIT_CONFIG_NAME));
+        let written = std::fs::read_to_string(dir.join(INIT_CONFIG_NAME)).unwrap();
+        assert_eq!(written, EXAMPLE_CONFIG);
+        // The generated file must parse as a valid config.
+        Config::parse(&written).unwrap();
+        let error = init_config(&dir).unwrap_err();
+        assert!(error.contains("already exists"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The flag parses as a boolean protect option.
+        let options = parse_options(&["--init-config".to_string()]).unwrap();
+        assert!(options.contains_key("init-config"));
     }
 
     #[test]
