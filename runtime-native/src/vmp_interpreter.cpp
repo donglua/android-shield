@@ -2,6 +2,7 @@
 #include <shield/vmp_interpreter.hpp>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -323,6 +324,8 @@ public:
         result_.i64_value = 0;
         result_.obj_value = nullptr;
         result_.steps_executed = 0;
+        result_.fault_opcode = -1;
+        result_.fault_pc = 0;
         if (code_len_ == 0) {
             return fail(Status::kMissingReturn);
         }
@@ -334,6 +337,7 @@ public:
             ++result_.steps_executed;
             start_pc_ = pc_;
             const std::uint8_t op = program_.isa.decode(code_[pc_]);
+            current_op_ = op;
             const Flow flow = step(op);
             if (flow == Flow::kReturn) {
                 return result_.status;
@@ -352,6 +356,12 @@ private:
     }
     Flow fail_flow(Status status) noexcept {
         result_.status = status;
+        if (status == Status::kInvalidOpcode ||
+            status == Status::kRegisterOutOfBounds ||
+            status == Status::kPcOutOfBounds) {
+            result_.fault_opcode = current_op_;
+            result_.fault_pc = start_pc_;
+        }
         return Flow::kFail;
     }
 
@@ -585,6 +595,7 @@ private:
     std::size_t code_len_ = 0;
     std::size_t pc_ = 0;
     std::size_t start_pc_ = 0;
+    std::uint8_t current_op_ = 0;
     std::unordered_map<std::uint32_t, jclass> class_cache_;
 };
 
@@ -1248,13 +1259,13 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
     Flow flow;
     const bool is_static = op == SGET || op == SPUT;
     const bool is_get = op == IGET || op == SGET;
-    // IGET dst obj field kind / IPUT value obj field kind (7 bytes)
-    // SGET dst field kind / SPUT value field kind (6 bytes)
-    if (!need(is_static ? 6 : 7)) return fail_flow(Status::kPcOutOfBounds);
+    // IGET dst obj field kind / IPUT value obj field kind (8 bytes)
+    // SGET dst field kind / SPUT value field kind (7 bytes)
+    if (!need(is_static ? 7 : 8)) return fail_flow(Status::kPcOutOfBounds);
     const std::uint8_t value_reg = c[1];
     const std::uint8_t obj_reg = is_static ? 0 : c[2];
     const std::uint32_t field_idx = read_u32_le(c + (is_static ? 2 : 3));
-    const std::uint8_t kind = c[is_static ? 6 - 1 : 7 - 1];
+    const std::uint8_t kind = c[is_static ? 6 : 7];
     if (!reg_ok(value_reg) || (!is_static && !reg_ok(obj_reg))) {
         return fail_flow(Status::kRegisterOutOfBounds);
     }
@@ -1335,7 +1346,7 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
             store_scalar(value_reg, raw, kind);
         }
     }
-    pc_ += is_static ? 6 : 7;
+    pc_ += is_static ? 7 : 8;
     return Flow::kContinue;
 }
 
@@ -1680,10 +1691,22 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
             reg_idx += wide ? 2 : 1;
         }
     }
+    result.fault_method_id = method_id;
     Runner runner(program, *meta, frame, env, max_steps, result);
     const Status exec_status = runner.run();
     if (exec_status != Status::kOk && env->ExceptionCheck() != JNI_TRUE) {
-        throw_runtime_exception(env, status_to_string(exec_status));
+        char message[160];
+        if (result.fault_opcode >= 0) {
+            std::snprintf(message, sizeof(message),
+                          "%s (method=%u pc=%zu opcode=0x%02x)",
+                          status_to_string(exec_status), method_id,
+                          result.fault_pc,
+                          static_cast<unsigned>(result.fault_opcode));
+        } else {
+            std::snprintf(message, sizeof(message), "%s (method=%u)",
+                          status_to_string(exec_status), method_id);
+        }
+        throw_runtime_exception(env, message);
     }
     return exec_status;
 }

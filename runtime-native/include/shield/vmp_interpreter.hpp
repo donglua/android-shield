@@ -70,6 +70,13 @@ struct ExecuteResult {
     // who must DeleteLocalRef it. Null for null / non-object returns.
     jobject obj_value = nullptr;
     std::size_t steps_executed = 0;
+    // Fault diagnostics for kInvalidOpcode and friends: canonical
+    // opcode and VMP pc of the faulting instruction, plus the
+    // method id. fault_opcode is -1 when no instruction faulted.
+    // Carries no payload bytes beyond the opcode number itself.
+    std::int32_t fault_opcode = -1;
+    std::size_t fault_pc = 0;
+    std::uint32_t fault_method_id = 0;
 };
 
 class VmpInterpreter final {

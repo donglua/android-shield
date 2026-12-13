@@ -170,6 +170,8 @@ int test_bounds_and_step_limit() {
     std::vector<std::uint8_t> bad_op{0xFE};
     auto bad_op_prog = make_single_method_program(1, 0, bad_op, false);
     CHECK(interp.execute(bad_op_prog, 0, nullptr, 0, res) == shield::Status::kInvalidOpcode);
+    CHECK(res.fault_opcode == 0xFE);
+    CHECK(res.fault_pc == 0);
 
     // Missing return
     std::vector<std::uint8_t> no_ret{shld::opcode::NOP};
@@ -416,6 +418,79 @@ int test_invoke_static_via_mock_jni() {
 }
 
 
+
+// Field ops use the host emitter layout (crates/shield-dex
+// shld_emit.rs): SGET/SPUT are `op reg field_idx:u32 kind`
+// (7 bytes), IGET/IPUT insert the object register (8 bytes).
+// A one-byte-shorter read misaligns pc and surfaces as
+// kInvalidOpcode on the following instruction.
+int test_field_ops_encoding() {
+    shield::testing::MockJniHarness jni;
+    jni.jni_table.GetStaticIntField = [](JNIEnv*, jclass, jfieldID) -> jint { return 7; };
+    jni.jni_table.GetIntField = [](JNIEnv*, jobject, jfieldID) -> jint { return 9; };
+
+    std::vector<std::uint8_t> code;
+    code.push_back(shld::opcode::SGET);
+    code.push_back(0);            // dst v0
+    push_u32_le(code, 0);         // field 0 (static)
+    code.push_back(shld::value_kind::INT);
+    code.push_back(shld::opcode::SPUT);
+    code.push_back(0);            // value v0
+    push_u32_le(code, 0);
+    code.push_back(shld::value_kind::INT);
+    code.push_back(shld::opcode::NEW_INSTANCE);
+    code.push_back(1);            // dst v1
+    push_u32_le(code, 0);         // type 0
+    code.push_back(shld::opcode::IPUT);
+    code.push_back(0);            // value v0
+    code.push_back(1);            // obj v1
+    push_u32_le(code, 1);         // field 1 (instance)
+    code.push_back(shld::value_kind::INT);
+    code.push_back(shld::opcode::IGET);
+    code.push_back(2);            // dst v2
+    code.push_back(1);            // obj v1
+    push_u32_le(code, 1);
+    code.push_back(shld::value_kind::INT);
+    code.push_back(shld::opcode::ADD_I32);
+    code.insert(code.end(), {2, 2, 0});  // v2 = 9 + 7
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(2);
+    auto prog = make_single_method_program(3, 0, code, false);
+
+    // Pools: strings Lx/A; x/A count I ; type 0 ; fields 0/1
+    const char* strings[] = {"Lx/A;", "x/A", "count", "I"};
+    std::vector<std::uint8_t> blob;
+    for (const char* text : strings) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+    }
+    prog.pools.header.str_blob_off = 48;
+    prog.pools.plaintext.assign(48, 0);
+    prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+    shield::container::PoolTypeEntry type;
+    type.desc_str_idx = 0;
+    type.findclass_str_idx = 1;
+    prog.pools.types.push_back(type);
+    for (int i = 0; i < 2; ++i) {
+        shield::container::PoolFieldEntry field;
+        field.owner_type_idx = 0;
+        field.name_str_idx = 2;
+        field.desc_str_idx = 3;
+        field.flags = i == 0 ? 0x0001 : 0x0000;  // static, then instance
+        field.value_kind = shld::value_kind::INT;
+        prog.pools.fields.push_back(field);
+    }
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) == shield::Status::kOk);
+    CHECK(res.i32_value == 16);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -429,6 +504,9 @@ int main() {
         return 1;
     }
     if (test_invoke_static_via_mock_jni() != 0) {
+        return 1;
+    }
+    if (test_field_ops_encoding() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";
