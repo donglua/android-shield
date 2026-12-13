@@ -46,7 +46,8 @@ protect options:
   --r8-mapping <txt>       R8 mapping.txt for original-name rule matching
   --keystore <path>        JKS or PKCS#12 keystore (detected by content)
   --ks-pass <source>       Keystore password: env:VAR | file:PATH | pass:VALUE
-  --ks-key-alias <alias>   Key entry alias
+                           (aliases: --store-pass, --store-password)
+  --ks-key-alias <alias>   Key entry alias (alias: --alias)
   --key-pass <source>      Key password: env:VAR | file:PATH | pass:VALUE
                            (alias: --key-password; default: keystore
                            password)
@@ -54,6 +55,7 @@ protect options:
   --key <pem>              PEM private key (with --cert)
   --bridge-dex <path>      Precompiled vmp-bridge.dex to append
   --native-lib-dir <dir>   Directory with <abi>/libshield.so prebuilts
+                           (alias: --native-dir)
   --mapping-out <txt>      vmp-mapping.txt path (default: next to output)
   --report <json>          report.json path (default: next to output)
   --no-interactive         Never prompt for missing values
@@ -128,6 +130,44 @@ fn opt<'a>(options: &'a Options, name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// Canonical option name for accepted aliases. Without this, a
+/// plausible spelling such as `--store-pass` was stored under its
+/// own key, never read, and interactive completion asked for the
+/// password again as if none had been given.
+fn canonical_option(name: &str) -> &str {
+    match name {
+        "store-pass" | "store-password" => "ks-pass",
+        "alias" => "ks-key-alias",
+        "native-dir" => "native-lib-dir",
+        other => other,
+    }
+}
+
+/// Every option any command accepts. Unknown options are an
+/// error: silently ignoring one makes a supplied value look
+/// missing and interactive completion re-asks for it.
+const KNOWN_OPTIONS: &[&str] = &[
+    "input",
+    "output",
+    "config",
+    "include",
+    "exclude",
+    "mode",
+    "r8-mapping",
+    "keystore",
+    "ks-pass",
+    "ks-key-alias",
+    "key-pass",
+    "key-password",
+    "cert",
+    "key",
+    "bridge-dex",
+    "native-lib-dir",
+    "mapping-out",
+    "report",
+    "expect-cert-sha256",
+];
+
 /// Parse `--name value` and boolean `--flag` options.
 fn parse_options(args: &[String]) -> Result<Options, String> {
     const BOOLEAN: &[&str] = &["strict-16kb", "no-interactive"];
@@ -135,9 +175,13 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        let Some(name) = arg.strip_prefix("--") else {
+        let Some(raw_name) = arg.strip_prefix("--") else {
             return Err(format!("unexpected argument {arg:?}\n\n{USAGE}"));
         };
+        let name = canonical_option(raw_name);
+        if !BOOLEAN.contains(&name) && !KNOWN_OPTIONS.contains(&name) {
+            return Err(format!("unknown option --{raw_name}\n\n{USAGE}"));
+        }
         if BOOLEAN.contains(&name) {
             options
                 .entry(name.to_string())
@@ -568,6 +612,38 @@ mod tests {
         assert!(interactive.contains("Key password prompt"));
         assert!(!interactive.contains("--key-pass"));
         assert_eq!(signing_error(message.clone(), false), message);
+    }
+
+    #[test]
+    fn option_aliases_normalize_to_canonical_names() {
+        // A supplied alias must be visible under the canonical
+        // name every consumer (including interactive completion)
+        // reads, or the value is asked for again.
+        let args: Vec<String> = [
+            "--store-pass",
+            "env:STORE_PW",
+            "--alias",
+            "release",
+            "--native-dir",
+            "dist/native",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let options = parse_options(&args).unwrap();
+        assert_eq!(opt(&options, "ks-pass"), Some("env:STORE_PW"));
+        assert_eq!(opt(&options, "ks-key-alias"), Some("release"));
+        assert_eq!(opt(&options, "native-lib-dir"), Some("dist/native"));
+        let args = vec!["--store-password".to_string(), "env:STORE_PW".to_string()];
+        let options = parse_options(&args).unwrap();
+        assert_eq!(opt(&options, "ks-pass"), Some("env:STORE_PW"));
+    }
+
+    #[test]
+    fn unknown_options_are_rejected_not_ignored() {
+        let args = vec!["--store-pas".to_string(), "env:STORE_PW".to_string()];
+        let error = parse_options(&args).unwrap_err();
+        assert!(error.contains("unknown option --store-pas"));
     }
 
     #[test]
