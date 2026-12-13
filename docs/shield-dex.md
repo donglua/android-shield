@@ -154,6 +154,25 @@ Dalvik 对 `const/4 vA, 0` 与 `if-eq`/`if-eqz` 不区分标量与引用，而 J
 - `0x70–0x71`（二期预留）：`MONITOR_ENTER` / `MONITOR_EXIT`；
 - `0x80–0xFF`（强加固预留）：`mode: hardened` 动态生成的复合融合指令与花指令空间。
 
+### 5.5 emit 与解释器逐指令对照清单（`validate_ir`）
+
+主机发射（`shld_emit.rs`）与设备解释器（`vmp_interpreter.cpp`）是同一 wire 契约的两端；任一端长度/操作数理解差一字节，pc 即错位并在真机以 invalid opcode 或 register out of bounds 暴露。降级完成后、发射前，`extractor.rs::validate_ir` 逐项校验下表不变量，失败的方法以 `VALIDATION_FAILED` 跳过（不虚拟化），不把会在设备端 fault 的字节码写进包。真实 dx 大样本（`test_fixtures/vmp_fixture.*`）覆盖全部指令族做 lowering+校验+host 参考执行等价回归；C++ 侧由 mock-JNI 测试覆盖字段/调用/寄存器 fault 诊断。
+
+| 维度 | 不变量 |
+| :--- | :--- |
+| 寄存器文件 | `1 <= registers_size <= 240`，`ins_size <= registers_size`；参数槽位（this + 参数，宽类型 2 槽）不超过 `ins_size`，入参基址两侧统一 `registers_size - ins_size` |
+| 寄存器操作数 | 全部指令（含 invoke/filled-new-array 的 argv、不可达块）的寄存器操作数 `< registers_size`；`move-result*`/`move-exception` 是 11x 格式，目标寄存器在高字节（漏解码会静默降到 v0） |
+| wire 长度 | 每条指令发射长度与解释器 pc 步进逐指令一致（字段访问 SGET/SPUT 7 字节、IGET/IPUT 8 字节为典型）；变长指令（SWITCH/FILL_ARRAY/调用类）由 count/argc/byte_len 决定，两端同公式 |
+| 跳转偏移 | GOTO/IF/SWITCH 的 `i32` 相对偏移以指令首字节为基准；目标必须落在指令边界（switch 的 default 亦然） |
+| 异常表 | try 的 start/handler 落在指令边界，`end >= start`；设备端按声明顺序匹配，typed catch 按 catch 类型判定 |
+| invoke 参数搬运 | `argc` 为槽位数（宽参数 2 槽），等于 receiver（非静态）+ 参数槽位总数；解释器 `build_args` 以 param_kinds 步进且要求恰好消费完 argc |
+| 宽类型 | long/double 值存起始槽、下一槽不读写；`filled-new-array` 的 Dalvik 计数是字数，IR 只列每元素一个寄存器（宽元素步长 2） |
+| 常量索引 | string/type/field/method 池索引为 `u32` 全局索引；`const-class` 基本类型经包装类 `TYPE` 字段解析（FindClass 无基本类型名） |
+| 子码范围 | branch_condition 0–5、bin_op 0–10、cmp_kind 0–4、unary/cast 子码与 spec 表一致；条件码映射 eq/ne/lt/ge/gt/le → 0/1/2/3/5/4 |
+| 数组 | aget/aput 的 value_kind 不区分 int/float、long/double（位模式同宽）；fill-array-data 的 width ∈ {1,2,4,8} 且数据长度为 width 整数倍 |
+| native 版本 | payload 与解释器同包发布；`libshield.so` 内嵌 ABI marker，protect 注入时校验，旧库直接报错要求重编，避免新 payload 配旧解释器在真机以误导性 opcode/寄存器错误暴露 |
+| fault 诊断 | 解释器 fault 消息带 method/pc/opcode/reg/regs/native marker，不带 payload 内容 |
+
 ## 6. `vmp-bridge.dex` 与 Stub 生成规范（`stub.rs`）
 
 ### 6.1 桥接类统一契约（`vmp-bridge.dex`）
