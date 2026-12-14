@@ -592,6 +592,70 @@ jclass load_via_app_loader(JNIEnv* env, const char* findclass_name,
     return static_cast<jclass>(cls);
 }
 
+void throw_ncdfe_for_cnf(JNIEnv* env, const char* name,
+                         jthrowable cnf) noexcept {
+    FallbackGuard guard;
+    const ResolutionHandle ncdfe_cls =
+        resolve_class_no_fallback(env, "java/lang/NoClassDefFoundError");
+    if (!ncdfe_cls) {
+        if (cnf != nullptr) {
+            env->Throw(cnf);
+            env->DeleteLocalRef(cnf);
+        }
+        return;
+    }
+    std::string message = "Failed resolution of: ";
+    if (name != nullptr && name[0] == '[') {
+        message += name;
+    } else {
+        message += 'L';
+        message += (name != nullptr ? name : "");
+        message += ';';
+    }
+    if (cnf != nullptr) {
+        const ResolutionHandle ctor = resolve_method_cached(
+            env, false, "java/lang/NoClassDefFoundError", "<init>",
+            "(Ljava/lang/String;)V");
+        const ResolutionHandle init_cause = resolve_method_cached(
+            env, false, "java/lang/Throwable", "initCause",
+            "(Ljava/lang/Throwable;)Ljava/lang/Throwable;");
+        if (ctor && init_cause) {
+            jstring msg_str = env->NewStringUTF(message.c_str());
+            if (msg_str != nullptr) {
+                jvalue ctor_arg{};
+                ctor_arg.l = msg_str;
+                jobject err =
+                    env->NewObjectA(ncdfe_cls.cls(), ctor.mid(), &ctor_arg);
+                env->DeleteLocalRef(msg_str);
+                if (err != nullptr && env->ExceptionCheck() != JNI_TRUE) {
+                    jvalue cause_arg{};
+                    cause_arg.l = cnf;
+                    jobject chained = env->CallObjectMethodA(
+                        err, init_cause.mid(), &cause_arg);
+                    if (chained != nullptr) {
+                        env->DeleteLocalRef(chained);
+                    }
+                    if (env->ExceptionCheck() == JNI_TRUE) {
+                        env->ExceptionClear();
+                    }
+                    env->Throw(static_cast<jthrowable>(err));
+                    env->DeleteLocalRef(err);
+                    env->DeleteLocalRef(cnf);
+                    return;
+                }
+                if (err != nullptr) {
+                    env->DeleteLocalRef(err);
+                }
+            }
+        }
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(cnf);
+    }
+    env->ThrowNew(ncdfe_cls.cls(), message.c_str());
+}
+
 // FindClass with application-loader fallback. Returns a local
 // reference, or nullptr with the exception left pending.
 jclass find_class_local(JNIEnv* env, const char* name) noexcept {
@@ -603,13 +667,19 @@ jclass find_class_local(JNIEnv* env, const char* name) noexcept {
     if (loader == nullptr || in_loader_fallback) {
         return nullptr;  // keep FindClass exception pending
     }
-    // FindClass only sees the system loader on native threads; fall back
-    // to the cached application loader only when FindClass reported a
-    // missing class (NoClassDefFoundError), not e.g. a <clinit> failure.
+    // On ART, JNI FindClass delegates to the loader and may throw
+    // ClassNotFoundException directly rather than NoClassDefFoundError.
+    // Fall back to the cached application loader for either missing-class
+    // exception, while preserving linkage/init errors (e.g.
+    // ExceptionInInitializerError) untouched.
     jthrowable find_exc = env->ExceptionOccurred();
     env->ExceptionClear();
-    if (find_exc != nullptr &&
-        !throwable_is_a(env, find_exc, "java/lang/NoClassDefFoundError")) {
+    const bool find_is_ncdfe =
+        throwable_is_a(env, find_exc, "java/lang/NoClassDefFoundError");
+    const bool find_is_cnf =
+        !find_is_ncdfe &&
+        throwable_is_a(env, find_exc, "java/lang/ClassNotFoundException");
+    if (find_exc != nullptr && !find_is_ncdfe && !find_is_cnf) {
         env->Throw(find_exc);
         env->DeleteLocalRef(find_exc);
         return nullptr;
@@ -623,10 +693,10 @@ jclass find_class_local(JNIEnv* env, const char* name) noexcept {
         return cls;
     }
 
-    // Class.forName(name, false, loader) throws ClassNotFoundException
-    // when the class is absent from the app loader too. Restore
+    // Both FindClass and Class.forName(name, false, loader) throw
+    // ClassNotFoundException when the class is absent. Restore
     // NoClassDefFoundError so Dalvik bytecode (and catch handlers) see
-    // the linkage error that class resolution produces.
+    // the linkage error that bytecode class resolution produces.
     jthrowable fallback_exc = env->ExceptionOccurred();
     env->ExceptionClear();
     const bool fallback_is_cnf =
@@ -639,16 +709,19 @@ jclass find_class_local(JNIEnv* env, const char* name) noexcept {
         }
         return nullptr;
     }
-    if (fallback_exc != nullptr) {
-        env->DeleteLocalRef(fallback_exc);
-    }
-    if (find_exc != nullptr) {
+    if (find_exc != nullptr && find_is_ncdfe) {
+        if (fallback_exc != nullptr) {
+            env->DeleteLocalRef(fallback_exc);
+        }
         env->Throw(find_exc);
         env->DeleteLocalRef(find_exc);
-    } else if (const ResolutionHandle ncdfe =
-                   resolve_class_no_fallback(env, "java/lang/NoClassDefFoundError")) {
-        env->ThrowNew(ncdfe.cls(), name);
+        return nullptr;
     }
+    jthrowable cnf_cause = fallback_exc != nullptr ? fallback_exc : find_exc;
+    if (fallback_exc != nullptr && find_exc != nullptr) {
+        env->DeleteLocalRef(find_exc);
+    }
+    throw_ncdfe_for_cnf(env, name, cnf_cause);
     return nullptr;
 }
 

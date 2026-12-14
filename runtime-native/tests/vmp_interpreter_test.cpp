@@ -942,21 +942,24 @@ int test_app_loader_fallback_and_array_classes() {
         CHECK(jni.state.live_local_refs == 0);
     }
 
-    // Case C: app ClassLoader set, class missing everywhere (like
+    // Case C & D: app ClassLoader set, class missing everywhere (like
     // WindowExtensionsProvider in ExtensionsUtil.getSafeVendorApiLevel) ->
-    // ClassNotFoundException from Class.forName maps back to
-    // NoClassDefFoundError so the VMP try/catch handler catches it.
-    {
+    // ClassNotFoundException from either FindClass (ART) or Class.forName maps
+    // to NoClassDefFoundError so the VMP try/catch handler catches it.
+    for (const char* find_exc_class :
+         {"java/lang/NoClassDefFoundError",
+          "java/lang/ClassNotFoundException"}) {
         shield::testing::MockJniHarness jni;
         jobject loader = jni.make_object();
         shield::runtime::set_app_class_loader(&jni.env, loader);
+        static const char* active_find_exc = nullptr;
+        active_find_exc = find_exc_class;
 
         jni.jni_table.FindClass = [](JNIEnv* env, const char* name) -> jclass {
             if (name != nullptr &&
                 std::strcmp(name,
                             "androidx/window/extensions/WindowExtensionsProvider") == 0) {
-                shield::testing::detail::raise_typed(
-                    "java/lang/NoClassDefFoundError", name);
+                shield::testing::detail::raise_typed(active_find_exc, name);
                 return nullptr;
             }
             return shield::testing::detail::find_class(env, name);
@@ -1039,6 +1042,7 @@ int test_app_loader_fallback_and_array_classes() {
         const shield::Status st =
             interp.execute(prog, 0, nullptr, 0, res, &jni.env);
         shield::runtime::set_app_class_loader(&jni.env, nullptr);
+        active_find_exc = nullptr;
         CHECK(st == shield::Status::kOk);
         CHECK(res.i32_value == 0);
         CHECK(jni.env.ExceptionCheck() == JNI_FALSE);

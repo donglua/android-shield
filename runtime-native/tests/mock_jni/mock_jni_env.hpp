@@ -512,7 +512,16 @@ public:
         };
         jni_table.GetObjectClass = [](JNIEnv* env, jobject) -> jclass { return detail::find_class(env, "java/lang/Object"); };
         jni_table.AllocObject = [](JNIEnv*, jclass) -> jobject { return detail::make_owned_object(); };
-        jni_table.NewObjectA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jobject { return detail::make_owned_object(); };
+        jni_table.NewObjectA = [](JNIEnv*, jclass clazz, jmethodID, const jvalue*) -> jobject {
+            jobject obj = detail::make_owned_object();
+            auto* mock_cls = static_cast<MockClassObject*>(clazz);
+            if (mock_cls != nullptr) {
+                auto* st = mock_state_slot();
+                std::lock_guard<std::mutex> lock(st->mutex);
+                st->object_class_names[obj] = mock_cls->name;
+            }
+            return obj;
+        };
         jni_table.GetStaticMethodID = [](JNIEnv*, jclass, const char*, const char*) -> jmethodID { ++mock_state_slot()->get_static_method_id_calls; static int tag = 3; return reinterpret_cast<_jmethodID*>(&tag); };
         jni_table.GetFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { ++mock_state_slot()->get_field_id_calls; static int tag = 4; return reinterpret_cast<_jfieldID*>(&tag); };
         jni_table.GetStaticFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { ++mock_state_slot()->get_static_field_id_calls; static int tag = 5; return reinterpret_cast<_jfieldID*>(&tag); };
