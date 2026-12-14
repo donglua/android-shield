@@ -29,6 +29,7 @@ namespace section {
 inline constexpr std::uint16_t VMP_ISA = 1;
 inline constexpr std::uint16_t VMP_POOLS = 2;
 inline constexpr std::uint16_t VMP_METHODS = 3;
+inline constexpr std::uint16_t DEX_ENCRYPTED = 256;
 }  // namespace section
 
 namespace bridge {
@@ -36,6 +37,8 @@ inline constexpr std::string_view CLASS_NAME{"com.shield.rt.VmpRuntime"};
 inline constexpr std::string_view CLASS_DESCRIPTOR{"Lcom/shield/rt/VmpRuntime;"};
 inline constexpr std::string_view NATIVE_LIBRARY{"shield"};
 inline constexpr std::string_view PAYLOAD_PATH{"assets/shield.dat"};
+inline constexpr std::string_view PROVIDER_CLASS_NAME{"com.shield.rt.ShieldProvider"};
+inline constexpr std::string_view PROVIDER_CLASS_DESCRIPTOR{"Lcom/shield/rt/ShieldProvider;"};
 }  // namespace bridge
 
 namespace value_kind {

@@ -20,12 +20,20 @@ auth_tag_size = 16
 vmp_isa = 0x0001
 vmp_pools = 0x0002
 vmp_methods = 0x0003
+# One section per extracted secondary DEX (classes2.dex and up),
+# in ascending original DEX index order. Plaintext layout:
+# dex_index u32 | raw_size u32 | compressed_size u32 | crc32 u32 |
+# raw DEFLATE stream of the whole DEX file. Section flags = 1
+# (DEFLATE); other flag values are rejected by the runtime.
+dex_encrypted = 0x0100
 
 [bridge]
 class_name = "com.shield.rt.VmpRuntime"
 class_descriptor = "Lcom/shield/rt/VmpRuntime;"
 native_library = "shield"
 payload_path = "assets/shield.dat"
+provider_class_name = "com.shield.rt.ShieldProvider"
+provider_class_descriptor = "Lcom/shield/rt/ShieldProvider;"
 
 [value_kind]
 obj = 0

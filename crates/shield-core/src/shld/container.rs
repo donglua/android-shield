@@ -398,4 +398,59 @@ mod tests {
             Err(ContainerError::Crypto(CryptoError::AuthenticationFailed))
         );
     }
+    #[test]
+    fn encrypted_dex_sections_roundtrip_in_order() {
+        // One DEX_ENCRYPTED section per extracted secondary DEX:
+        // type and flags survive the round trip, order is kept,
+        // and the VMP sections coexist in the same container.
+        let key = [0x24u8; KEY_SIZE];
+        let header = ShldHeader::new([9u8; 12], *b"DEX1", 0, 0);
+        let dex_plain = |index: u32, fill: u8| {
+            let mut plain = Vec::new();
+            plain.extend_from_slice(&index.to_le_bytes());
+            plain.extend_from_slice(&64u32.to_le_bytes());
+            plain.extend_from_slice(&32u32.to_le_bytes());
+            plain.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+            plain.extend_from_slice(&[fill; 32]);
+            plain
+        };
+        let sections = vec![
+            SectionInput {
+                section_type: isa::section::VMP_ISA,
+                flags: 0,
+                plaintext: vec![0xAA; 256],
+            },
+            SectionInput {
+                section_type: isa::section::DEX_ENCRYPTED,
+                flags: 1,
+                plaintext: dex_plain(2, 0x11),
+            },
+            SectionInput {
+                section_type: isa::section::DEX_ENCRYPTED,
+                flags: 1,
+                plaintext: dex_plain(3, 0x22),
+            },
+        ];
+        let encoded = encode_container(header, &sections, &key).unwrap();
+        let decoded = decode_and_decrypt_container(&encoded, &key).unwrap();
+        assert_eq!(decoded.sections.len(), 3);
+        let dex_sections: Vec<&DecryptedSection> = decoded
+            .sections
+            .iter()
+            .filter(|s| s.section_type == isa::section::DEX_ENCRYPTED)
+            .collect();
+        assert_eq!(dex_sections.len(), 2);
+        assert!(dex_sections.iter().all(|s| s.flags == 1));
+        assert_eq!(dex_sections[0].plaintext, dex_plain(2, 0x11));
+        assert_eq!(dex_sections[1].plaintext, dex_plain(3, 0x22));
+        // A flipped ciphertext byte in a DEX section fails AEAD.
+        let mut tampered = encoded.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert_eq!(
+            decode_and_decrypt_container(&tampered, &key),
+            Err(ContainerError::Crypto(CryptoError::AuthenticationFailed))
+        );
+    }
+
 }

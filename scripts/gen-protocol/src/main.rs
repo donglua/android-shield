@@ -311,6 +311,8 @@ fn golden_entries(doc: &SpecDoc) -> Result<Vec<GoldenEntry>, String> {
         "class_descriptor",
         "native_library",
         "payload_path",
+        "provider_class_name",
+        "provider_class_descriptor",
     ] {
         let constant = name.to_uppercase();
         GoldenEntry::string(
@@ -436,6 +438,8 @@ fn render_rust(doc: &SpecDoc) -> Result<String, String> {
         "class_descriptor",
         "native_library",
         "payload_path",
+        "provider_class_name",
+        "provider_class_descriptor",
     ] {
         writeln!(
             out,
@@ -584,6 +588,8 @@ fn render_cpp(doc: &SpecDoc) -> Result<String, String> {
         "class_descriptor",
         "native_library",
         "payload_path",
+        "provider_class_name",
+        "provider_class_descriptor",
     ] {
         writeln!(
             out,

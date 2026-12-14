@@ -21,6 +21,7 @@ pub mod section {
     pub const VMP_ISA: u16 = 1;
     pub const VMP_POOLS: u16 = 2;
     pub const VMP_METHODS: u16 = 3;
+    pub const DEX_ENCRYPTED: u16 = 256;
 }
 
 pub mod bridge {
@@ -28,6 +29,8 @@ pub mod bridge {
     pub const CLASS_DESCRIPTOR: &str = "Lcom/shield/rt/VmpRuntime;";
     pub const NATIVE_LIBRARY: &str = "shield";
     pub const PAYLOAD_PATH: &str = "assets/shield.dat";
+    pub const PROVIDER_CLASS_NAME: &str = "com.shield.rt.ShieldProvider";
+    pub const PROVIDER_CLASS_DESCRIPTOR: &str = "Lcom/shield/rt/ShieldProvider;";
 }
 
 pub mod value_kind {
