@@ -177,6 +177,21 @@ impl ApkWorkspace {
         Ok(())
     }
 
+    /// Remove an entry entirely (extracted secondary DEX files
+    /// leave the archive). Missing entries are an error so a
+    /// pipeline bug cannot silently keep plaintext code behind.
+    pub fn remove_entry(&mut self, name: &str) -> Result<(), ApkError> {
+        let position = self
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .ok_or(ApkError::BadWorkspace {
+                reason: format!("cannot remove missing entry {name}"),
+            })?;
+        self.entries.remove(position);
+        Ok(())
+    }
+
     /// Insert an entry, or replace it in place when it already
     /// exists (re-protecting an already protected APK refreshes the
     /// payload instead of duplicating it).
@@ -490,5 +505,19 @@ mod tests {
     fn replace_missing_entry_is_an_error() {
         let mut workspace = ApkWorkspace::load(&source_apk()).unwrap();
         assert!(workspace.replace_entry("nope.dex", vec![]).is_err());
+    }
+
+    #[test]
+    fn remove_entry_drops_extracted_dex_and_errors_when_missing() {
+        let mut workspace = ApkWorkspace::load(&source_apk()).unwrap();
+        workspace.remove_entry("classes2.dex").unwrap();
+        assert!(workspace.entry("classes2.dex").is_none());
+        assert_eq!(workspace.dex_entry_names(), vec!["classes.dex"]);
+        // Bridge DEX then lands in the freed classes2 slot.
+        assert_eq!(
+            workspace.append_bridge_dex(b"dex\n035\0bridge".to_vec()),
+            "classes2.dex"
+        );
+        assert!(workspace.remove_entry("classes9.dex").is_err());
     }
 }

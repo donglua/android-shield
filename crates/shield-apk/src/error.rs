@@ -62,6 +62,9 @@ pub enum ApkError {
     /// Repacking input violates a workspace invariant (duplicate or
     /// missing entry, unsupported compression, size overflow).
     BadWorkspace { reason: String },
+    /// Binary `AndroidManifest.xml` cannot be parsed or rewritten
+    /// (provider injection for DEX extraction).
+    BadManifest { reason: String },
 }
 
 impl fmt::Display for ApkError {
@@ -129,6 +132,9 @@ impl fmt::Display for ApkError {
             }
             ApkError::BadWorkspace { reason } => {
                 write!(f, "bad APK workspace: {reason}")
+            }
+            ApkError::BadManifest { reason } => {
+                write!(f, "bad AndroidManifest.xml: {reason}")
             }
         }
     }
