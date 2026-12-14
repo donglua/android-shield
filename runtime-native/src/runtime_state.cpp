@@ -1,9 +1,12 @@
 #include <shield/runtime_state.hpp>
 
+#include <atomic>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <shield/root_key.hpp>
 
@@ -15,24 +18,29 @@ std::mutex& state_mutex() {
     return mutex;
 }
 
-jobject& loader_slot() {
-    static jobject loader = nullptr;
+std::atomic<jobject>& loader_slot() {
+    static std::atomic<jobject> loader{nullptr};
     return loader;
 }
 
-container::VmpProgram& program_slot() {
-    static container::VmpProgram program;
+std::vector<std::unique_ptr<container::VmpProgram>>& owned_programs() {
+    static std::vector<std::unique_ptr<container::VmpProgram>> programs;
+    return programs;
+}
+
+std::atomic<const container::VmpProgram*>& published_program_slot() {
+    static std::atomic<const container::VmpProgram*> program{nullptr};
     return program;
 }
 
-bool& loaded_slot() {
-    static bool loaded = false;
-    return loaded;
+std::atomic<Status>& status_slot() {
+    static std::atomic<Status> status{Status::kInvalidSection};
+    return status;
 }
 
-Status& status_slot() {
-    static Status status = Status::kInvalidSection;
-    return status;
+std::atomic<std::uint64_t>& payload_generation() {
+    static std::atomic<std::uint64_t> gen{0};
+    return gen;
 }
 
 }  // namespace
@@ -41,47 +49,50 @@ void set_app_class_loader(JNIEnv* env, jobject loader) noexcept {
     if (env == nullptr) {
         return;
     }
-    std::lock_guard<std::mutex> lock(state_mutex());
-    if (loader_slot() != nullptr) {
-        env->DeleteGlobalRef(loader_slot());
-        loader_slot() = nullptr;
+    jobject new_ref = loader != nullptr ? env->NewGlobalRef(loader) : nullptr;
+    jobject old_ref = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex());
+        old_ref = loader_slot().exchange(new_ref, std::memory_order_acq_rel);
     }
-    if (loader != nullptr) {
-        loader_slot() = env->NewGlobalRef(loader);
+    if (old_ref != nullptr) {
+        env->DeleteGlobalRef(old_ref);
     }
 }
 
 jobject app_class_loader() noexcept {
-    return loader_slot();
+    return loader_slot().load(std::memory_order_acquire);
 }
 
 Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
     std::lock_guard<std::mutex> lock(state_mutex());
     if (data == nullptr || size < shld::container::HEADER_SIZE) {
-        status_slot() = Status::kTruncatedInput;
-        return status_slot();
+        status_slot().store(Status::kTruncatedInput, std::memory_order_release);
+        return Status::kTruncatedInput;
     }
     // Salt lives at header offset 24 (docs/architecture.md §3.2).
     std::array<std::uint8_t, 4> salt{};
     std::memcpy(salt.data(), data + 24, salt.size());
     const auto key = derive_payload_key(salt);
-    container::VmpProgram program;
+    auto next = std::make_unique<container::VmpProgram>();
     const Status status =
-        container::load_vmp_program_from_bytes(data, size, key, program);
-    status_slot() = status;
+        container::load_vmp_program_from_bytes(data, size, key, *next);
+    status_slot().store(status, std::memory_order_release);
     if (status == Status::kOk) {
-        program_slot() = std::move(program);
-        loaded_slot() = true;
+        const container::VmpProgram* raw = next.get();
+        owned_programs().push_back(std::move(next));
+        published_program_slot().store(raw, std::memory_order_release);
+        payload_generation().fetch_add(1, std::memory_order_acq_rel);
     }
     return status;
 }
 
 const container::VmpProgram* loaded_program() noexcept {
-    return loaded_slot() ? &program_slot() : nullptr;
+    return published_program_slot().load(std::memory_order_acquire);
 }
 
 Status load_status() noexcept {
-    return status_slot();
+    return status_slot().load(std::memory_order_acquire);
 }
 
 namespace {
@@ -96,6 +107,11 @@ std::unordered_map<std::uint32_t, InternedEntry>& interned_cache() {
     return cache;
 }
 
+std::uint64_t& cache_gen() {
+    static std::uint64_t gen = 0;
+    return gen;
+}
+
 std::mutex& interned_mutex() {
     static std::mutex mutex;
     return mutex;
@@ -108,13 +124,33 @@ jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
     if (env == nullptr || mutf8 == nullptr) {
         return nullptr;
     }
-    std::lock_guard<std::mutex> lock(interned_mutex());
-    auto& cache = interned_cache();
-    const auto it = cache.find(pool_idx);
-    if (it != cache.end() && it->second.mutf8 == mutf8 &&
-        it->second.global != nullptr) {
-        return env->NewLocalRef(it->second.global);
+    std::vector<jobject> stale;
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(interned_mutex());
+        gen = payload_generation().load(std::memory_order_acquire);
+        auto& cache = interned_cache();
+        if (cache_gen() != gen) {
+            stale.reserve(cache.size());
+            for (auto& kv : cache) {
+                if (kv.second.global != nullptr) {
+                    stale.push_back(kv.second.global);
+                }
+            }
+            cache.clear();
+            cache_gen() = gen;
+        } else {
+            const auto it = cache.find(pool_idx);
+            if (it != cache.end() && it->second.mutf8 == mutf8 &&
+                it->second.global != nullptr) {
+                return env->NewLocalRef(it->second.global);
+            }
+        }
     }
+    for (jobject ref : stale) {
+        env->DeleteGlobalRef(ref);
+    }
+
     jstring fresh = env->NewStringUTF(mutf8);
     if (fresh == nullptr) {
         return nullptr;
@@ -122,6 +158,7 @@ jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
     // Canonicalize through String.intern() so identity matches
     // literals already interned by ART and later intern() calls.
     jobject canonical = fresh;
+    bool intern_allocated_ref = false;
     jclass string_cls = env->FindClass("java/lang/String");
     if (string_cls != nullptr) {
         jmethodID intern = env->GetMethodID(
@@ -130,29 +167,54 @@ jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
             jobject result = env->CallObjectMethodA(fresh, intern, nullptr);
             if (result != nullptr) {
                 canonical = result;
+                intern_allocated_ref = true;
             }
         }
         env->DeleteLocalRef(string_cls);
     }
     if (env->ExceptionCheck() == JNI_TRUE) {
         env->DeleteLocalRef(fresh);
-        if (canonical != fresh) {
+        if (intern_allocated_ref) {
             env->DeleteLocalRef(canonical);
         }
         return nullptr;
     }
     jobject global = env->NewGlobalRef(canonical);
-    if (canonical != fresh) {
+    if (intern_allocated_ref) {
         env->DeleteLocalRef(fresh);
     }
     if (global == nullptr) {
         env->DeleteLocalRef(canonical);
         return nullptr;
     }
-    if (it != cache.end() && it->second.global != nullptr) {
-        env->DeleteGlobalRef(it->second.global);
+
+    jobject replaced = nullptr;
+    jobject hit = nullptr;
+    {
+        std::unique_lock<std::mutex> lock(interned_mutex());
+        if (payload_generation().load(std::memory_order_acquire) != gen) {
+            lock.unlock();
+            env->DeleteGlobalRef(global);
+            return canonical;
+        }
+        auto& cache = interned_cache();
+        const auto it = cache.find(pool_idx);
+        if (it != cache.end() && it->second.mutf8 == mutf8 &&
+            it->second.global != nullptr) {
+            hit = env->NewLocalRef(it->second.global);
+            lock.unlock();
+            env->DeleteGlobalRef(global);
+            env->DeleteLocalRef(canonical);
+            return hit;
+        }
+        if (it != cache.end() && it->second.global != nullptr) {
+            replaced = it->second.global;
+        }
+        cache[pool_idx] = InternedEntry{std::string(mutf8), global};
     }
-    cache[pool_idx] = InternedEntry{std::string(mutf8), global};
+    if (replaced != nullptr) {
+        env->DeleteGlobalRef(replaced);
+    }
     // `canonical` itself is the local reference handed to the
     // caller; the cache holds its own global reference.
     return canonical;
