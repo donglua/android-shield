@@ -1,7 +1,7 @@
 # VMP 虚拟化完整性审计
 
 基线：同步自当前主干（含 `f263fbe` 及后续运行时/解析器加固）。范围：Dalvik 指令覆盖、语义边角、性能、风险分级与商业可用差距。
-结论先行：**指令面已基本完整（218/224，含 `monitor-*`），主流程与字符串/数组/同步语义基本成立；覆盖率主要受 `invoke-custom*` / `invoke-polymorphic*` 与构造器跳过影响，访问控制、异常栈帧与递归深度保护仍与 ART 存在差异，解释器仍无全局方法/字段解析缓存。当前形态适合「窄规则保护低频核心方法」，距「默认全包虚拟化商业交付」还差 P0 性能缓存 + 剩余语义加固 + 真机等价回归门禁。**
+结论先行：**指令面已基本完整（218/224，含 `monitor-*`），主流程与字符串/数组/同步语义基本成立；覆盖率主要受 `invoke-custom*` / `invoke-polymorphic*` 与构造器跳过影响，访问控制、异常栈帧与递归深度保护仍与 ART 存在差异，全局解析缓存（P0）已落地。当前形态适合「窄规则保护低频核心方法」，距「默认全包虚拟化商业交付」还差剩余语义加固 + 真机等价回归门禁。**
 
 ## 1. Dalvik 指令覆盖矩阵
 
@@ -182,16 +182,16 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
 
 ## 3. 性能
 
-无基准测试。按代码结构，解释器约为 ART JIT/AOT 的 1/20–1/100（兼容性
-文档已声明），且当前实现没有任何解析缓存，热点如下：
+按代码结构，解释器约为 ART JIT/AOT 的 1/20–1/100（兼容性
+文档已声明）。全局解析缓存已落地（见下），其余热点如下：
 
 | 热点 | 现状 | 影响 |
 | :--- | :--- | :--- |
-| 方法/字段解析 | 每次 invoke/field 都 `GetMethodID/GetFieldID`；类缓存仅单次调用内（Runner 成员），跨调用、循环内重复解析 | 最高：循环内调用/字段访问每次付字符串查找 |
-| 入口装箱 | stub 分配 `Object[]` + 每个基本类型参数 `valueOf` 装箱；native 侧逐参数 `FindClass+GetMethodID` 反射式拆箱 | 小方法入口开销可超过方法本体 |
+| 方法/字段解析 | 全局解析缓存 + 单次执行内池索引前置缓存（已落地 ✅）：稳态 invoke/field 零 `GetMethodID/GetFieldID/FindClass` | 已消除重复字符串查找；首次解析与槽位冲突时付全局缓存查找 |
+| 入口装箱 | stub 分配 `Object[]` + 每个基本类型参数 `valueOf` 装箱（桥接协议，见下）；native 侧拆箱方法 ID 已按线程缓存（已落地 ✅），逐参数 `GetObjectArrayElement` 仍在 | 小方法入口开销可超过方法本体 |
 | const-string | 已按池索引驻留缓存（首次调用经 `String.intern()`，后续命中 `NewLocalRef`），见 §2.6 | 已消除循环分配与 GC 压力 |
 | 数组访问 | aget/aput 先 `GetArrayLength` 再 region 调用，每次 2 次 JNI | 数组循环翻倍 JNI 次数 |
-| 帧与参数分配 | 每帧 `vector<VReg>`、`unordered_set`、持锁 `vector`；每次 invoke `vector<jvalue>` 堆分配 | 高频小方法与递归放大 |
+| 帧与参数分配 | 每帧 `vector<VReg>`、`unordered_set`、持锁 `vector`；invoke 参数已改栈缓冲（已落地 ✅，宽签名才堆分配） | 高频小方法与递归放大 |
 | 引用管理 | move-object/store 频繁 `NewLocalRef/DeleteLocalRef` | 引用密集代码额外 JNI 往返 |
 | switch | 线性扫描 case 表（已排序未二分） | 大 switch（状态机/枚举）O(n) |
 | 异常路由 | 线性扫 try 表 + 逐 handler 解析类 + `IsInstanceOf` | 异常作控制流的代码慢；正常路径无成本 |
@@ -199,14 +199,26 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
 
 优化清单（按收益/成本排序）：
 
-1. **全局解析缓存**（P0）：jclass 以 global ref 缓存、jmethodID/jfieldID
-   按池索引 + 调用形态缓存，进程级复用。注意多 ClassLoader 下类身份
-   隔离。预期消除 invoke/field 的主要固定开销。
+1. **全局解析缓存**（P0，已落地 ✅）：`jclass` 以 global ref 缓存、
+   `jmethodID`/`jfieldID` 按 owner/名/描述符 + 调用形态缓存，进程级复用；
+   键含应用 ClassLoader 代际，loader 变更后旧条目不可达并被清扫，不钉住旧
+   loader。`invoke-super` 键另含声明类，保留超类锚定与接口默认分派；
+   可能随类加载状态变化的回退结果不缓存，解析失败不缓存（异常照常重抛）。
+   条目不可变、侵入式引用计数：分片 LRU 淘汰（默认容量 8192 条）只摘链，
+   global ref 在最后一个句柄释放后进入 retire 队列、由下一次带 JNIEnv 的
+   缓存调用删除，JNI 解析一律在锁外执行。单次执行内另有按池索引直映射的
+   前置缓存，循环迭代只付整数比较。`String.intern`、`Class.forName`、
+   基本类型 `TYPE` 字段、数组类探针走同一缓存。属运行时内部优化，不改
+   payload/桥接/opcode，native ABI 标记不升。
 2. **const-string 驻留缓存**（P0，已落地 ✅）：按池索引缓存 global ref 并 intern，
    已修复 §2.6 身份语义与重复分配。
-3. **入口去装箱**（P1）：桥接签名改为基本类型打包（如 `long[]`+`Object[]`
-   分离）或按签名生成直达入口；拆箱方法 ID 静态缓存。仍有数组分配，
-   需配合线程本地复用缓冲并处理重入。
+3. **入口去装箱**（P1）：拆箱方法 ID 已按线程缓存并以 loader 代际校验
+   （已落地 ✅）。stub 侧 `Object[]` 分配 + `valueOf` 装箱是桥接协议
+   （`protocol/shld_spec.toml` 与 `docs/shield-dex.md` §6.1 的十个
+   `exec*` 签名），去掉它需同步改 host 发射器与桥接签名并升 native ABI，
+   本轮未做；`Object[]` 契约下逐参数 `GetObjectArrayElement` 亦不可免。
+   后续可改为基本类型打包（如 `long[]`+`Object[]` 分离）或按签名生成
+   直达入口，仍有数组分配，需配合线程本地复用缓冲并处理重入。
 4. **VMP→VMP 直达分派**（P1）：invoke 目标本身是虚拟化方法时在解释器内
    直接建帧，绕过 stub+装箱+JNI。内部调用密集时收益最大；需池方法到
    method_id 的映射与访问/分派语义复刻。
@@ -217,6 +229,15 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
 7. **switch 二分、加载期一次性字节码验证后免检执行**（P2）：验证前移
    到 payload 加载，热循环去掉边界检查（32 位下 switch/fill 长度溢出与填充对齐已设防）。
 8. 超指令融合、computed goto 分派（P3）：标量循环再压常数因子。
+
+解析缓存基准（`runtime-native/tests/resolution_bench.cpp`，mock JNI，
+Release，交错三轮取中位数；mock 解析调用远便宜于 ART 的类层次查找，
+墙钟差低估真机收益，解析调用计数为主要指标，真机数字待补）：
+
+| 场景 | 缓存前 | 缓存后 | 稳态解析调用（5 轮合计） |
+| :--- | :--- | :--- | :--- |
+| A：方法内循环 50 万次（invoke-virtual + iget + sget + invoke-static） | ~242 ns/iter | ~185 ns/iter | `GetMethodID`/`GetStaticMethodID`/`GetFieldID`/`GetStaticFieldID` 各 2,500,000 → 0，`FindClass` 5 → 0 |
+| B：入口 20 万次（2 个装箱 int 参数拆箱 + 平凡方法体） | ~206 ns/call | ~169 ns/call | `FindClass`/`GetMethodID` 各 2,000,000 → 0 |
 
 ## 4. 风险分级
 
@@ -237,7 +258,7 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
 | 覆盖 | invoke-custom/polymorphic、const-method-* 跳过 | Java lambda、MethodHandle、record | L（引导方法执行模型） |
 | 覆盖 | 构造器/clinit 明文 | 全部类 | L（dex 抽取层，见 §5） |
 | 覆盖 | 死代码不支持 opcode、super 接口规则不一致 | 含死代码/接口默认方法 | S |
-| 会慢 | 无解析缓存、入口装箱（§3；字符串分配已缓存） | 默认全包规则下普遍 | M（P0 解析缓存 S–M） |
+| 会慢 | 入口装箱与解释器固定开销（§3；解析与字符串分配已缓存） | 默认全包规则下普遍 | M（入口去装箱 P1） |
 | 可接受 | NaN 载荷规范化、判空/解析顺序、catch 解析失败吞没、池 flags 潜伏错误、校验器纵深缺口 | 边角/畸形输入 | S 逐项 |
 | 可接受 | emit 缺符号整包失败而非单方法降级 | 畸形 DEX | S |
 
@@ -248,9 +269,10 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
 1. **语义等价的最后一公里**：字符串驻留与原始字节池、monitor 启用、
    步数上限调整、数组 JNI 类型匹配、数组类 `Class.forName` 回退均已落地；
    剩余递归深度保护与访问控制检查视业务场景排期补齐。
-2. **性能缓存**：全局解析缓存（P0，`jclass`/`jmethodID`/`jfieldID`）落地前，
-   大范围规则下性能风险仍高（字符串分配缓存已完成）；在此之前商业定位应限定为
-   窄规则核心方法保护，并在报告中给出跳过与覆盖明细（覆盖率报告已落地 ✅）。
+2. **性能缓存**：全局解析缓存（P0）与字符串驻留缓存均已落地，稳态
+   invoke/field/entry 拆箱零重复解析（§3 基准）；剩余性能项为入口去装箱
+   （P1，需升 ABI）与帧分配。商业定位仍应限定为窄规则核心方法保护，
+   并在报告中给出跳过与覆盖明细（覆盖率报告已落地 ✅）。
 3. **可回归的等价门禁**：主机侧等价回归已落地（参考执行器对象堆 + 真实
    工具夹具 + JVM 期望值，覆盖异常嵌套、invoke 五种、字段/数组全 kind、
    字符串与浮点位模式；同步块为跳过行为锁定、字符串身份为缺口锁定）。
@@ -274,9 +296,9 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
   强依赖栈帧/caller-sensitive 的代码保持明文，以 exclude 规则与
   内置识别双重保障。
 
-一句话：**VMP 内核的指令完整性已达标，缺的是语义细节对齐、解析缓存、
-对象语义回归门禁与抽取层补位；按上述顺序推进，核心层可先行交付，
-全包默认虚拟化应在 P0 缓存与等价门禁落地后再对外承诺。**
+一句话：**VMP 内核的指令完整性已达标，P0 解析缓存已落地，缺的是语义
+细节对齐、对象语义回归门禁与抽取层补位；按上述顺序推进，核心层可先行
+交付，全包默认虚拟化应在等价门禁落地后再对外承诺。**
 
 ## 6. 修订记录
 
@@ -294,6 +316,12 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
   不再误伤；递归深度与访问控制（§2.4）仍为未关闭项。
 - UI 典型模式等价回归已补：接口回调分派、同步状态更新、switch
   状态机故障路由、字符串身份键，期望值来自 JVM 实跑。
+- 全局解析缓存落地（§3 P0 关闭）：`jclass` global ref 与
+  `jmethodID`/`jfieldID` 按调用形态 + ClassLoader 代际缓存，单次执行内
+  池索引前置缓存，入口拆箱 ID 线程缓存，invoke 参数栈缓冲；失败不缓存、
+  super 回退不缓存，淘汰走 retire 队列延迟删 global ref。不改 payload/
+  桥接/opcode，native ABI 标记不变。mock 基准与解析调用计数见 §3，
+  真机数字待补。
 - 运行时与解析器加固：`load_via_app_loader` 改用 `Class.forName` 以支持原生线程
   解析应用类数组；`FILL_ARRAY` / `SWITCH` 增加 32 位溢出与长度整除校验；boolean
   返回值与拆箱统一 `& 1u` 规范化；`runtime_state` 改用原子发布且 `interned_string`
