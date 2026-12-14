@@ -242,15 +242,30 @@ pub fn switch_cases(insns: &[u16], insn: &Instruction) -> Result<Vec<(i32, usize
         PayloadKind::SparseSwitch
     };
     let payload_pc = check_payload(insns, insn.pc, payload_pc, want)?;
+    if payload_pc + 2 > insns.len() {
+        return Err(malformed(insn.pc, "switch payload truncated"));
+    }
     let size = insns[payload_pc + 1] as usize;
     let mut out = Vec::with_capacity(size);
     if want == PayloadKind::PackedSwitch {
+        let end = payload_pc
+            .checked_add(4)
+            .and_then(|base| size.checked_mul(2).and_then(|n| base.checked_add(n)));
+        if !matches!(end, Some(e) if e <= insns.len()) {
+            return Err(malformed(insn.pc, "packed-switch payload truncated"));
+        }
         let first_key = decode_u32(insns, payload_pc + 1) as i32;
         for i in 0..size {
             let off = decode_u32(insns, payload_pc + 3 + i * 2) as i32;
             out.push((first_key.wrapping_add(i as i32), target(insn.pc, off)?));
         }
     } else {
+        let end = payload_pc
+            .checked_add(2)
+            .and_then(|base| size.checked_mul(4).and_then(|n| base.checked_add(n)));
+        if !matches!(end, Some(e) if e <= insns.len()) {
+            return Err(malformed(insn.pc, "sparse-switch payload truncated"));
+        }
         for i in 0..size {
             let key = decode_u32(insns, payload_pc + 1 + i * 2) as i32;
             let off = decode_u32(insns, payload_pc + 1 + size * 2 + i * 2) as i32;
@@ -2343,11 +2358,21 @@ fn lower_one(
         0x26 => {
             let payload_pc = pc as i64 + decode_u32(insns, pc) as i32 as i64;
             let payload_pc = check_payload(insns, pc, payload_pc, PayloadKind::FillArrayData)?;
+            if payload_pc + 4 > insns.len() {
+                return Err(malformed(pc, "fill-array-data payload truncated"));
+            }
             let width = insns[payload_pc + 1];
             let size = decode_u32(insns, payload_pc + 1) as usize;
             let byte_len = size
                 .checked_mul(width as usize)
                 .ok_or_else(|| malformed(pc, "fill-array-data size overflow"))?;
+            let data_units = byte_len.div_ceil(2);
+            let end = payload_pc
+                .checked_add(4)
+                .and_then(|n| n.checked_add(data_units));
+            if !matches!(end, Some(e) if e <= insns.len()) {
+                return Err(malformed(pc, "fill-array-data payload truncated"));
+            }
             let mut data = Vec::with_capacity(byte_len);
             for i in 0..byte_len {
                 let unit = insns[payload_pc + 4 + i / 2];
@@ -3159,5 +3184,47 @@ mod tests {
         assert_eq!(o[4].canonical_opcode(), Some(0x62));
         assert_eq!(ValueKind::Bool.code(), 1);
         assert_eq!(ValueKind::of_descriptor("S"), ValueKind::Short);
+    }
+
+    #[test]
+    fn truncated_switch_and_fill_array_payloads_error_without_panic() {
+        // Point 31t payloads at a `const` immediate (0x0100/0x0200/0x0300)
+        // near the end of `insns` so `opcode::scan` succeeds and bounds
+        // checks in `switch_cases` / `lower_one(0x26)` are exercised directly.
+        // packed-switch (0x2b) at pc 0 -> payload_pc 5, len 6 (header truncated)
+        let packed_hdr_trunc = code(vec![0x002b, 5, 0, 0x000e, 0x0013, 0x0100], 1);
+        assert!(matches!(
+            lower_method(&packed_hdr_trunc, &static_sig(&[]), &symbols()),
+            Err(ExtractError::Malformed { pc: 0, .. })
+        ));
+        // packed-switch with size=2 (in `insns[6]=2` via `0x0213`) -> body truncated
+        let packed_body_trunc = code(vec![0x002b, 5, 0, 0x000e, 0x0013, 0x0100, 2, 0], 1);
+        assert!(matches!(
+            lower_method(&packed_body_trunc, &static_sig(&[]), &symbols()),
+            Err(ExtractError::Malformed { pc: 0, .. })
+        ));
+
+        // sparse-switch (0x2c) at pc 0 -> payload_pc 5, size=2 -> body truncated
+        let sparse_trunc = code(vec![0x002c, 5, 0, 0x000e, 0x0013, 0x0200, 2, 0], 1);
+        assert!(matches!(
+            lower_method(&sparse_trunc, &static_sig(&[]), &symbols()),
+            Err(ExtractError::Malformed { pc: 0, .. })
+        ));
+
+        // fill-array-data (0x26) at pc 0 -> payload_pc 5, len 8 < 5+4 (header truncated)
+        let fill_hdr_trunc = code(vec![0x0026, 5, 0, 0x000e, 0x0013, 0x0300, 0x0013, 4], 1);
+        assert!(matches!(
+            lower_method(&fill_hdr_trunc, &static_sig(&[]), &symbols()),
+            Err(ExtractError::Malformed { pc: 0, .. })
+        ));
+        // fill-array-data with header in bounds (`pc 5..9`) but data truncated
+        let fill_body_trunc = code(
+            vec![0x0026, 5, 0, 0x000e, 0x0014, 0x0300, 4, 0x0014, 2, 0],
+            1,
+        );
+        assert!(matches!(
+            lower_method(&fill_body_trunc, &static_sig(&[]), &symbols()),
+            Err(ExtractError::Malformed { pc: 0, .. })
+        ));
     }
 }
