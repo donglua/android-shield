@@ -1177,6 +1177,29 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                              Status::kJniException, message);
             }
             const bool is_get = op == AGET;
+            // DEX aget/aput is generic over int and float, and
+            // aget-wide/aput-wide over long and double; the emitted
+            // kind therefore only records the width class (INT or
+            // LONG). Dispatch the typed JNI region call by the
+            // array's actual component type: an int region call on
+            // a float array is a JNI type mismatch and ART aborts.
+            std::uint8_t elem_kind = kind;
+            if (kind == shld::value_kind::INT ||
+                kind == shld::value_kind::LONG) {
+                const bool wide = kind == shld::value_kind::LONG;
+                jclass array_cls = env_->FindClass(wide ? "[D" : "[F");
+                if (array_cls == nullptr) {
+                    env_->ExceptionClear();
+                    return fail_flow(Status::kJniException);
+                }
+                const bool floating =
+                    env_->IsInstanceOf(array, array_cls) == JNI_TRUE;
+                env_->DeleteLocalRef(array_cls);
+                if (floating) {
+                    elem_kind = wide ? shld::value_kind::DOUBLE
+                                     : shld::value_kind::FLOAT;
+                }
+            }
             // Register slots hold float/double as bit patterns; a put
     // must reinterpret the bits (f32_of/f64_of), never convert
     // the integer numerically -- static_cast<jfloat>(bits) turns
@@ -1184,7 +1207,7 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
     // runs to the interpreter step limit.
     std::uint64_t raw = frame_.regs[value_reg].raw;
             jobject ref = frame_.regs[value_reg].ref_handle;
-            switch (kind) {
+            switch (elem_kind) {
                 case shld::value_kind::BOOL: {
                     jboolean v = static_cast<jboolean>(raw & 1u);
                     if (is_get) env_->GetBooleanArrayRegion(static_cast<jbooleanArray>(array), index, 1, &v);
@@ -1260,7 +1283,7 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                 if (kind == shld::value_kind::OBJ) {
                     store_ref(value_reg, ref);
                 } else {
-                    store_scalar(value_reg, raw, kind);
+                    store_scalar(value_reg, raw, elem_kind);
                 }
             }
             pc_ += 5;

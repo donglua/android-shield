@@ -1114,7 +1114,11 @@ fn ctx_of(t: RegType) -> UseCtx {
 
 fn array_kind(op: u8) -> ValueKind {
     // aget, aget-wide, aget-object, aget-boolean/byte/char/short,
-    // then the same order for aput.
+    // then the same order for aput. The generic aget/aput covers
+    // both int and float (aget-wide/aput-wide: long and double),
+    // so Int/Long here only record the width class; the runtime
+    // resolves the actual component type before the typed JNI
+    // region call.
     match (op - 0x44) % 7 {
         1 => ValueKind::Long,
         2 => ValueKind::Obj,

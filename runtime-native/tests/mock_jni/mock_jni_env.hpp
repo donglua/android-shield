@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace shield::testing {
@@ -27,6 +28,7 @@ struct MockObjectArray : _jobjectArray {
 struct MockPrimArray : _jobjectArray {
     std::vector<jobject> elements;
     std::vector<std::uint8_t> bytes;
+    char elem_kind = 0;  // descriptor letter: Z B C S I J F D L
 };
 
 struct MockJniState {
@@ -39,6 +41,8 @@ struct MockJniState {
     std::vector<std::unique_ptr<_jobject>> owned_objects;
     std::vector<std::string> registered_method_names;
     std::string last_get_method_owner;
+    std::unordered_map<const void*, char> array_kinds;
+    bool jni_type_mismatch = false;
     std::string last_nonvirtual_owner;
 };
 
@@ -194,16 +198,32 @@ inline jobject make_owned_object() {
     return ptr;
 }
 
-inline jobjectArray make_mock_array(jsize length, std::size_t elem_bytes) {
+inline jobjectArray make_mock_array(jsize length, std::size_t elem_bytes, char elem_kind = 0) {
     auto* st = mock_state_slot();
     auto arr = std::make_unique<MockPrimArray>();
     arr->elements.assign(length > 0 ? static_cast<std::size_t>(length) : 0, nullptr);
     arr->bytes.assign(arr->elements.size() * elem_bytes, 0);
+    arr->elem_kind = elem_kind;
+    if (elem_kind != 0) {
+        st->array_kinds[arr.get()] = elem_kind;
+    }
     jobjectArray ptr = arr.get();
     st->owned_objects.push_back(std::move(arr));
     ++st->live_local_refs;
     ++st->total_local_refs_created;
     return ptr;
+}
+
+// Typed region calls must match the array component type; ART
+// aborts on a mismatch (e.g. int region on a float array).
+inline void check_region_type(jobject array, char kind) {
+    auto* st = mock_state_slot();
+    auto it = st->array_kinds.find(array);
+    if (it != st->array_kinds.end() && it->second != kind) {
+        st->jni_type_mismatch = true;
+        st->has_exception = true;
+        st->exception_class = "jni-type-mismatch";
+    }
 }
 
 inline jint register_natives(JNIEnv* /*env*/,
@@ -240,7 +260,20 @@ public:
         jni_table.GetObjectArrayElement = detail::get_object_array_element;
         jni_table.RegisterNatives = detail::register_natives;
         jni_table.Throw = [](JNIEnv*, jthrowable) -> jint { mock_state_slot()->has_exception = true; return 0; };
-        jni_table.IsInstanceOf = [](JNIEnv*, jobject obj, jclass) -> jboolean { return obj != nullptr ? JNI_TRUE : JNI_FALSE; };
+        jni_table.IsInstanceOf = [](JNIEnv*, jobject obj, jclass cls) -> jboolean {
+            if (obj == nullptr) return JNI_FALSE;
+            auto* mock_cls = static_cast<MockClassObject*>(cls);
+            if (mock_cls != nullptr && mock_cls->name.size() == 2 &&
+                mock_cls->name[0] == '[') {
+                auto* st = mock_state_slot();
+                auto it = st->array_kinds.find(obj);
+                if (it != st->array_kinds.end()) {
+                    return it->second == mock_cls->name[1] ? JNI_TRUE : JNI_FALSE;
+                }
+                return JNI_FALSE;
+            }
+            return JNI_TRUE;
+        };
         jni_table.GetObjectClass = [](JNIEnv* env, jobject) -> jclass { return detail::find_class(env, "java/lang/Object"); };
         jni_table.AllocObject = [](JNIEnv*, jclass) -> jobject { return detail::make_owned_object(); };
         jni_table.NewObjectA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jobject { return detail::make_owned_object(); };
@@ -248,7 +281,7 @@ public:
         jni_table.GetFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { static int tag = 4; return reinterpret_cast<_jfieldID*>(&tag); };
         jni_table.GetStaticFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { static int tag = 5; return reinterpret_cast<_jfieldID*>(&tag); };
         jni_table.NewStringUTF = [](JNIEnv*, const char*) -> jstring { return static_cast<jstring>(detail::make_owned_object()); };
-        jni_table.NewObjectArray = [](JNIEnv*, jsize length, jclass, jobject) -> jobjectArray { return detail::make_mock_array(length, 0); };
+        jni_table.NewObjectArray = [](JNIEnv*, jsize length, jclass, jobject) -> jobjectArray { return detail::make_mock_array(length, 0, 'L'); };
         jni_table.SetObjectArrayElement = [](JNIEnv*, jobjectArray array, jsize index, jobject value) {
             auto* arr = static_cast<MockObjectArray*>(array);
             if (arr != nullptr && index >= 0 &&
@@ -348,9 +381,10 @@ public:
         jni_table.SetObjectField = [](JNIEnv*, jobject, jfieldID, jobject) {};
         jni_table.GetStaticObjectField = [](JNIEnv*, jclass, jfieldID) -> jobject { return nullptr; };
         jni_table.SetStaticObjectField = [](JNIEnv*, jclass, jfieldID, jobject) {};
-        jni_table.NewBooleanArray = [](JNIEnv*, jsize length) -> jbooleanArray { return reinterpret_cast<jbooleanArray>(detail::make_mock_array(length, 1)); };
+        jni_table.NewBooleanArray = [](JNIEnv*, jsize length) -> jbooleanArray { return reinterpret_cast<jbooleanArray>(detail::make_mock_array(length, 1, 'Z')); };
         jni_table.GetBooleanArrayRegion = [](JNIEnv*, jbooleanArray array, jsize start, jsize len, jboolean* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'Z');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 1 <= a->bytes.size()) {
                 std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 1,
@@ -359,15 +393,17 @@ public:
         };
         jni_table.SetBooleanArrayRegion = [](JNIEnv*, jbooleanArray array, jsize start, jsize len, const jboolean* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'Z');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 1 <= a->bytes.size()) {
                 std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 1, buf,
                             static_cast<std::size_t>(len) * 1);
             }
         };
-        jni_table.NewByteArray = [](JNIEnv*, jsize length) -> jbyteArray { return reinterpret_cast<jbyteArray>(detail::make_mock_array(length, 1)); };
+        jni_table.NewByteArray = [](JNIEnv*, jsize length) -> jbyteArray { return reinterpret_cast<jbyteArray>(detail::make_mock_array(length, 1, 'B')); };
         jni_table.GetByteArrayRegion = [](JNIEnv*, jbyteArray array, jsize start, jsize len, jbyte* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'B');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 1 <= a->bytes.size()) {
                 std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 1,
@@ -376,15 +412,17 @@ public:
         };
         jni_table.SetByteArrayRegion = [](JNIEnv*, jbyteArray array, jsize start, jsize len, const jbyte* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'B');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 1 <= a->bytes.size()) {
                 std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 1, buf,
                             static_cast<std::size_t>(len) * 1);
             }
         };
-        jni_table.NewCharArray = [](JNIEnv*, jsize length) -> jcharArray { return reinterpret_cast<jcharArray>(detail::make_mock_array(length, 2)); };
+        jni_table.NewCharArray = [](JNIEnv*, jsize length) -> jcharArray { return reinterpret_cast<jcharArray>(detail::make_mock_array(length, 2, 'C')); };
         jni_table.GetCharArrayRegion = [](JNIEnv*, jcharArray array, jsize start, jsize len, jchar* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'C');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 2 <= a->bytes.size()) {
                 std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 2,
@@ -393,15 +431,17 @@ public:
         };
         jni_table.SetCharArrayRegion = [](JNIEnv*, jcharArray array, jsize start, jsize len, const jchar* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'C');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 2 <= a->bytes.size()) {
                 std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 2, buf,
                             static_cast<std::size_t>(len) * 2);
             }
         };
-        jni_table.NewShortArray = [](JNIEnv*, jsize length) -> jshortArray { return reinterpret_cast<jshortArray>(detail::make_mock_array(length, 2)); };
+        jni_table.NewShortArray = [](JNIEnv*, jsize length) -> jshortArray { return reinterpret_cast<jshortArray>(detail::make_mock_array(length, 2, 'S')); };
         jni_table.GetShortArrayRegion = [](JNIEnv*, jshortArray array, jsize start, jsize len, jshort* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'S');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 2 <= a->bytes.size()) {
                 std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 2,
@@ -410,15 +450,17 @@ public:
         };
         jni_table.SetShortArrayRegion = [](JNIEnv*, jshortArray array, jsize start, jsize len, const jshort* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'S');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 2 <= a->bytes.size()) {
                 std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 2, buf,
                             static_cast<std::size_t>(len) * 2);
             }
         };
-        jni_table.NewIntArray = [](JNIEnv*, jsize length) -> jintArray { return reinterpret_cast<jintArray>(detail::make_mock_array(length, 4)); };
+        jni_table.NewIntArray = [](JNIEnv*, jsize length) -> jintArray { return reinterpret_cast<jintArray>(detail::make_mock_array(length, 4, 'I')); };
         jni_table.GetIntArrayRegion = [](JNIEnv*, jintArray array, jsize start, jsize len, jint* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'I');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 4 <= a->bytes.size()) {
                 std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 4,
@@ -427,15 +469,17 @@ public:
         };
         jni_table.SetIntArrayRegion = [](JNIEnv*, jintArray array, jsize start, jsize len, const jint* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'I');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 4 <= a->bytes.size()) {
                 std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 4, buf,
                             static_cast<std::size_t>(len) * 4);
             }
         };
-        jni_table.NewLongArray = [](JNIEnv*, jsize length) -> jlongArray { return reinterpret_cast<jlongArray>(detail::make_mock_array(length, 8)); };
+        jni_table.NewLongArray = [](JNIEnv*, jsize length) -> jlongArray { return reinterpret_cast<jlongArray>(detail::make_mock_array(length, 8, 'J')); };
         jni_table.GetLongArrayRegion = [](JNIEnv*, jlongArray array, jsize start, jsize len, jlong* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'J');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 8 <= a->bytes.size()) {
                 std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 8,
@@ -444,15 +488,17 @@ public:
         };
         jni_table.SetLongArrayRegion = [](JNIEnv*, jlongArray array, jsize start, jsize len, const jlong* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'J');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 8 <= a->bytes.size()) {
                 std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 8, buf,
                             static_cast<std::size_t>(len) * 8);
             }
         };
-        jni_table.NewFloatArray = [](JNIEnv*, jsize length) -> jfloatArray { return reinterpret_cast<jfloatArray>(detail::make_mock_array(length, 4)); };
+        jni_table.NewFloatArray = [](JNIEnv*, jsize length) -> jfloatArray { return reinterpret_cast<jfloatArray>(detail::make_mock_array(length, 4, 'F')); };
         jni_table.GetFloatArrayRegion = [](JNIEnv*, jfloatArray array, jsize start, jsize len, jfloat* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'F');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 4 <= a->bytes.size()) {
                 std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 4,
@@ -461,15 +507,17 @@ public:
         };
         jni_table.SetFloatArrayRegion = [](JNIEnv*, jfloatArray array, jsize start, jsize len, const jfloat* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'F');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 4 <= a->bytes.size()) {
                 std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 4, buf,
                             static_cast<std::size_t>(len) * 4);
             }
         };
-        jni_table.NewDoubleArray = [](JNIEnv*, jsize length) -> jdoubleArray { return reinterpret_cast<jdoubleArray>(detail::make_mock_array(length, 8)); };
+        jni_table.NewDoubleArray = [](JNIEnv*, jsize length) -> jdoubleArray { return reinterpret_cast<jdoubleArray>(detail::make_mock_array(length, 8, 'D')); };
         jni_table.GetDoubleArrayRegion = [](JNIEnv*, jdoubleArray array, jsize start, jsize len, jdouble* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'D');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 8 <= a->bytes.size()) {
                 std::memcpy(buf, a->bytes.data() + static_cast<std::size_t>(start) * 8,
@@ -478,6 +526,7 @@ public:
         };
         jni_table.SetDoubleArrayRegion = [](JNIEnv*, jdoubleArray array, jsize start, jsize len, const jdouble* buf) {
             auto* a = reinterpret_cast<MockPrimArray*>(array);
+            detail::check_region_type(array, 'D');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
                 static_cast<std::size_t>(start + len) * 8 <= a->bytes.size()) {
                 std::memcpy(a->bytes.data() + static_cast<std::size_t>(start) * 8, buf,

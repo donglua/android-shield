@@ -1029,6 +1029,81 @@ int test_switch_fill_array_bounds_and_bool_normalization() {
 
 }  // namespace
 
+// Generic aget/aput (kind INT) must dispatch by the array's actual
+// component type: float arrays take the float region call, double
+// arrays (kind LONG) the double one. An int region call on a float
+// array aborts in ART. Covers every primitive component type.
+int test_array_access_dispatches_by_component_type() {
+    struct Case { const char* desc; std::uint8_t kind; bool wide;
+                  std::uint64_t bits; std::int64_t expected; };
+    const float f = 48.0f; std::uint32_t fbits = 0;
+    std::memcpy(&fbits, &f, sizeof(fbits));
+    const double d = 48.0; std::uint64_t dbits = 0;
+    std::memcpy(&dbits, &d, sizeof(dbits));
+    const Case cases[] = {
+        {"[Z", shld::value_kind::BOOL, false, 1, 1},
+        {"[B", shld::value_kind::BYTE, false, 0xfb, -5},
+        {"[C", shld::value_kind::CHAR, false, 0x4e2d, 0x4e2d},
+        {"[S", shld::value_kind::SHORT, false, 0xf830, -2000},
+        {"[I", shld::value_kind::INT, false, 0xffffffd6u, -42},
+        {"[F", shld::value_kind::INT, false, fbits,
+         static_cast<std::int32_t>(fbits)},
+        {"[J", shld::value_kind::LONG, true, 0xffffffffffffffd6ull, -42},
+        {"[D", shld::value_kind::LONG, true, dbits,
+         static_cast<std::int64_t>(dbits)},
+    };
+    for (const Case& c : cases) {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 1, 1);                 // length
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.push_back(0); code.push_back(1);
+        push_u32_le(code, 0);                     // type 0
+        if (c.wide) {
+            code.push_back(shld::opcode::CONST_64);
+            code.push_back(2);
+            push_u32_le(code, static_cast<std::uint32_t>(c.bits));
+            push_u32_le(code, static_cast<std::uint32_t>(c.bits >> 32));
+        } else {
+            push_const32(code, 2, static_cast<std::int32_t>(c.bits));
+        }
+        push_const32(code, 3, 0);                 // index
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {c.kind, 2, 0, 3});
+        push_const32(code, 2, 0);
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {c.kind, 2, 0, 3});
+        code.push_back(c.wide ? shld::opcode::RETURN_64
+                              : shld::opcode::RETURN_32);
+        code.push_back(2);
+        auto prog = make_single_method_program(4, 0, code, false);
+        std::vector<std::uint8_t> blob;
+        for (int i = 0; i < 2; ++i) {
+            shield::container::PoolStringEntry entry;
+            entry.blob_off = static_cast<std::uint32_t>(blob.size());
+            entry.byte_len = static_cast<std::uint32_t>(std::strlen(c.desc));
+            prog.pools.strings.push_back(entry);
+            blob.insert(blob.end(), c.desc, c.desc + entry.byte_len + 1);
+        }
+        prog.pools.header.str_blob_off = 48;
+        prog.pools.plaintext.assign(48, 0);
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(),
+                                    blob.begin(), blob.end());
+        shield::container::PoolTypeEntry type;
+        type.desc_str_idx = 0;
+        type.findclass_str_idx = 1;
+        prog.pools.types.push_back(type);
+        shield::VmpInterpreter interp;
+        shield::ExecuteResult res;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(!jni.state.jni_type_mismatch);
+        CHECK(static_cast<std::int64_t>(c.wide ? res.i64_value : res.i32_value) == c.expected);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    return 0;
+}
+
 int main() {
     if (test_wrapping_arithmetic_and_conditions() != 0) {
         return 1;
@@ -1058,6 +1133,9 @@ int main() {
         return 1;
     }
     if (test_switch_fill_array_bounds_and_bool_normalization() != 0) {
+        return 1;
+    }
+    if (test_array_access_dispatches_by_component_type() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";
