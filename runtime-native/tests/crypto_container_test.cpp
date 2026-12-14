@@ -247,7 +247,7 @@ std::vector<std::uint8_t> build_container(
     const std::array<std::uint8_t, 32>& key,
     const std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>&
         sections,
-    std::uint8_t dex_flags = 1) {
+    std::uint8_t dex_flags = 1, std::uint8_t vmp_flags = 0) {
     const std::array<std::uint8_t, 12> base_nonce{
         0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4};
     std::size_t payload_size = 0;
@@ -267,7 +267,8 @@ std::vector<std::uint8_t> build_container(
         write_u16_le(container, entry, sections[i].first);
         container[entry + 2] = shld::crypto::ALGORITHM_ID;
         container[entry + 3] =
-            sections[i].first == shld::section::DEX_ENCRYPTED ? dex_flags : 0;
+            sections[i].first == shld::section::DEX_ENCRYPTED ? dex_flags
+                                                              : vmp_flags;
         write_u32_le(container, entry + 4, static_cast<std::uint32_t>(offset));
         write_u32_le(container, entry + 8,
                      static_cast<std::uint32_t>(sections[i].second.size()));
@@ -397,6 +398,81 @@ int test_encrypted_dex_sections() {
     return 0;
 }
 
+
+std::vector<std::uint8_t> stored_deflate(const std::vector<std::uint8_t>& raw) {
+    std::vector<std::uint8_t> out = {0x01,
+                                     static_cast<std::uint8_t>(raw.size() & 0xffu),
+                                     static_cast<std::uint8_t>((raw.size() >> 8) & 0xffu),
+                                     static_cast<std::uint8_t>(~(raw.size() & 0xffu)),
+                                     static_cast<std::uint8_t>(~((raw.size() >> 8) & 0xffu))};
+    out.insert(out.end(), raw.begin(), raw.end());
+    return out;
+}
+
+int test_compressed_vmp_sections() {
+    const std::array<std::uint8_t, 32> key{0x55};
+    std::vector<std::uint8_t> isa(256);
+    for (std::size_t i = 0; i < isa.size(); ++i) {
+        isa[i] = static_cast<std::uint8_t>(i);
+    }
+    // Empty pools/methods tables: counts zero, every table offset
+    // at the end of its header.
+    std::vector<std::uint8_t> pools(48, 0);
+    for (std::size_t at : {16u, 20u, 24u, 28u, 32u, 40u}) {
+        pools[at] = 48;
+    }
+    std::vector<std::uint8_t> methods(32, 0);
+    for (std::size_t at : {4u, 8u, 16u, 24u}) {
+        methods[at] = 32;
+    }
+    auto envelope = [](const std::vector<std::uint8_t>& raw) {
+        return dex_section_plaintext(0, raw, stored_deflate(raw));
+    };
+    const auto container = build_container(
+        key,
+        {{shld::section::VMP_ISA, envelope(isa)},
+         {shld::section::VMP_POOLS, envelope(pools)},
+         {shld::section::VMP_METHODS, envelope(methods)}},
+        /*dex_flags=*/1, /*vmp_flags=*/1);
+    shield::container::ShldContainer parsed;
+    CHECK(shield::container::parse_and_decrypt_shld(
+              container.data(), container.size(), key, parsed) ==
+          shield::Status::kOk);
+    shield::container::VmpProgram program;
+    CHECK(shield::container::load_vmp_program(parsed, program) ==
+          shield::Status::kOk);
+    CHECK(program.methods.method_count == 0);
+    CHECK(program.isa.decode_table[200] == 200);
+
+    // A CRC mismatch inside a compressed VMP section rejects the
+    // whole program, and unknown flags are not guessed at.
+    auto bad = envelope(methods);
+    bad[12] ^= 0xff;
+    const auto bad_crc = build_container(
+        key,
+        {{shld::section::VMP_ISA, envelope(isa)},
+         {shld::section::VMP_POOLS, envelope(pools)},
+         {shld::section::VMP_METHODS, bad}},
+        1, 1);
+    CHECK(shield::container::parse_and_decrypt_shld(
+              bad_crc.data(), bad_crc.size(), key, parsed) ==
+          shield::Status::kOk);
+    CHECK(shield::container::load_vmp_program(parsed, program) ==
+          shield::Status::kInvalidSection);
+    const auto bad_flags = build_container(
+        key,
+        {{shld::section::VMP_ISA, envelope(isa)},
+         {shld::section::VMP_POOLS, envelope(pools)},
+         {shld::section::VMP_METHODS, envelope(methods)}},
+        1, 2);
+    CHECK(shield::container::parse_and_decrypt_shld(
+              bad_flags.data(), bad_flags.size(), key, parsed) ==
+          shield::Status::kOk);
+    CHECK(shield::container::load_vmp_program(parsed, program) ==
+          shield::Status::kInvalidSection);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -410,6 +486,9 @@ int main() {
         return 1;
     }
     if (test_encrypted_dex_sections() != 0) {
+        return 1;
+    }
+    if (test_compressed_vmp_sections() != 0) {
         return 1;
     }
     std::cout << "crypto_container_test passed\n";

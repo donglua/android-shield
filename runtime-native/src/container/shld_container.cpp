@@ -224,6 +224,43 @@ Status parse_methods_section(const DecryptedSection& section, VmpMethodsTable& o
     return Status::kOk;
 }
 
+
+// Section flags = 1 wraps the plaintext in the same DEFLATE
+// envelope as DEX_ENCRYPTED sections: reserved u32 (0) |
+// raw_size u32 | compressed_size u32 | crc32 u32 | raw DEFLATE
+// stream. flags = 0 is the plain section bytes. Anything else
+// is rejected rather than guessed at.
+Status section_bytes(const DecryptedSection& section,
+                     std::vector<std::uint8_t>& out) noexcept {
+    if (section.flags == 0) {
+        out = section.plaintext;
+        return Status::kOk;
+    }
+    if (section.flags != 1 || section.plaintext.size() < 16) {
+        return Status::kInvalidSection;
+    }
+    const std::uint8_t* plain = section.plaintext.data();
+    const std::uint32_t reserved = read_u32_le(plain + 0);
+    const std::uint32_t raw_size = read_u32_le(plain + 4);
+    const std::uint32_t compressed_size = read_u32_le(plain + 8);
+    const std::uint32_t expected_crc = read_u32_le(plain + 12);
+    if (reserved != 0 || raw_size == 0 ||
+        compressed_size != section.plaintext.size() - 16) {
+        return Status::kInvalidSection;
+    }
+    const Status status = inflate_deflate(plain + 16, compressed_size,
+                                          raw_size, out);
+    if (status != Status::kOk) {
+        return status;
+    }
+    if (out.size() != raw_size ||
+        crc32(out.data(), out.size()) != expected_crc) {
+        out.clear();
+        return Status::kInvalidSection;
+    }
+    return Status::kOk;
+}
+
 }  // namespace
 
 const DecryptedSection* ShldContainer::find_section(std::uint16_t section_type) const noexcept {
@@ -404,15 +441,30 @@ Status load_vmp_program(const ShldContainer& container, VmpProgram& out) noexcep
         return Status::kInvalidSection;
     }
 
-    Status status = parse_isa_section(*isa_sec, out.isa);
+    DecryptedSection isa_plain = *isa_sec;
+    DecryptedSection pools_plain = *pools_sec;
+    DecryptedSection methods_plain = *methods_sec;
+    Status status = section_bytes(*isa_sec, isa_plain.plaintext);
     if (status != Status::kOk) {
         return status;
     }
-    status = parse_pools_section(*pools_sec, out.pools);
+    status = section_bytes(*pools_sec, pools_plain.plaintext);
     if (status != Status::kOk) {
         return status;
     }
-    status = parse_methods_section(*methods_sec, out.methods);
+    status = section_bytes(*methods_sec, methods_plain.plaintext);
+    if (status != Status::kOk) {
+        return status;
+    }
+    status = parse_isa_section(isa_plain, out.isa);
+    if (status != Status::kOk) {
+        return status;
+    }
+    status = parse_pools_section(pools_plain, out.pools);
+    if (status != Status::kOk) {
+        return status;
+    }
+    status = parse_methods_section(methods_plain, out.methods);
     if (status != Status::kOk) {
         return status;
     }

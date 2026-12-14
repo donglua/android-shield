@@ -88,7 +88,7 @@ struct ExecuteResult {
 // a newer host tool than the injected native runtime) is
 // identifiable from the crash text alone; protect refuses to
 // inject a libshield.so without this marker.
-inline constexpr const char* kNativeAbiMarker = "shield-native-abi-8";
+inline constexpr const char* kNativeAbiMarker = "shield-native-abi-9";
 
 class VmpInterpreter final {
 public:
