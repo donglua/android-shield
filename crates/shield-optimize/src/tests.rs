@@ -39,15 +39,19 @@ fn header() -> DexHeader {
 }
 
 /// Instruction templates use sentinel operands resolved at build:
-/// `0xF000 | method_position` for invoke-static method index and
-/// `0xE000 | string_position` into `extra_strings`.
-fn build(
+/// `0xF000 | method_position` for invoke-static method index,
+/// `0xE000 | string_position` into `extra_strings`, and
+/// `0xD000 | type_position` into `extra_types` (const-class).
+fn build_class(
+    class_desc: &str,
     methods: &[(&str, u32, Vec<u16>)],
     extra_strings: &[&str],
+    extra_methods: &[(&str, &str)],
+    extra_types: &[&str],
     native_method: bool,
 ) -> DexFile {
     let mut string_set: BTreeSet<String> = [
-        "Lcom/example/A;",
+        class_desc,
         "Ljava/lang/Object;",
         "V",
         "reflectiveName",
@@ -60,6 +64,13 @@ fn build(
     }
     for extra in extra_strings {
         string_set.insert(extra.to_string());
+    }
+    for (owner, name) in extra_methods {
+        string_set.insert((*owner).to_string());
+        string_set.insert((*name).to_string());
+    }
+    for ty in extra_types {
+        string_set.insert((*ty).to_string());
     }
     if native_method {
         string_set.insert("nativeCall".to_string());
@@ -80,7 +91,14 @@ fn build(
             .expect("string present") as u32
     };
     // Types sorted by descriptor string index.
-    let mut descriptors = ["Lcom/example/A;", "Ljava/lang/Object;", "V"];
+    let mut desc_set: BTreeSet<&str> = [class_desc, "Ljava/lang/Object;", "V"].into_iter().collect();
+    for (owner, _) in extra_methods {
+        desc_set.insert(*owner);
+    }
+    for ty in extra_types {
+        desc_set.insert(*ty);
+    }
+    let mut descriptors: Vec<&str> = desc_set.into_iter().collect();
     descriptors.sort_by_key(|d| string_idx(d));
     let types: Vec<TypeId> = descriptors
         .iter()
@@ -95,31 +113,39 @@ fn build(
         parameters_off: 0,
         parameters: Vec::new(),
     }];
-    // Method table sorted by (class, name, proto): same class/proto,
-    // so sort by name string index.
-    let mut table: Vec<(String, u32, Vec<u16>)> = methods
+    // Method table sorted by (class, name, proto).
+    let mut defined: Vec<(String, u32, Vec<u16>)> = methods
         .iter()
         .map(|(name, flags, insns)| (name.to_string(), *flags, insns.clone()))
         .collect();
     if native_method {
-        table.push((
+        defined.push((
             "nativeCall".to_string(),
             ACC_PUBLIC | ACC_NATIVE,
             Vec::new(),
         ));
     }
-    let positions: HashMap<String, usize> = table
+    let mut method_entries: Vec<(String, String)> = defined
         .iter()
-        .enumerate()
-        .map(|(i, (name, _, _))| (name.clone(), i))
+        .map(|(name, _, _)| (class_desc.to_string(), name.clone()))
+        .chain(
+            extra_methods
+                .iter()
+                .map(|(owner, name)| ((*owner).to_string(), (*name).to_string())),
+        )
         .collect();
-    let mut sorted = table.clone();
-    sorted.sort_by_key(|(name, _, _)| string_idx(name));
-    let method_idx_of = |name: &str| sorted.iter().position(|(n, _, _)| n == name).unwrap() as u32;
-    let method_ids: Vec<MethodId> = sorted
+    method_entries.sort_by_key(|(owner, name)| (type_idx(owner), string_idx(name)));
+    method_entries.dedup();
+    let method_idx_of = |owner: &str, name: &str| {
+        method_entries
+            .iter()
+            .position(|(o, n)| o == owner && n == name)
+            .unwrap() as u32
+    };
+    let method_ids: Vec<MethodId> = method_entries
         .iter()
-        .map(|(name, _, _)| MethodId {
-            class_idx: type_idx("Lcom/example/A;"),
+        .map(|(owner, name)| MethodId {
+            class_idx: type_idx(owner),
             proto_idx: 0,
             name_idx: string_idx(name),
         })
@@ -131,23 +157,29 @@ fn build(
             .map(|unit| {
                 if *unit >= 0xF000 {
                     let pos = usize::from(unit - 0xF000);
-                    let name = &table[pos].0;
-                    method_idx_of(name) as u16
+                    let name = &defined[pos].0;
+                    method_idx_of(class_desc, name) as u16
                 } else if *unit >= 0xE000 {
                     let pos = usize::from(unit - 0xE000);
                     string_idx(extra_strings[pos]) as u16
+                } else if *unit >= 0xD000 {
+                    let pos = usize::from(unit - 0xD000);
+                    if let Some((owner, name)) = extra_methods.get(pos) {
+                        method_idx_of(owner, name) as u16
+                    } else {
+                        type_idx(extra_types[pos - extra_methods.len()])
+                    }
                 } else {
                     *unit
                 }
             })
             .collect()
     };
-    let _ = positions;
 
-    let mut direct: Vec<EncodedMethod> = sorted
+    let mut direct: Vec<EncodedMethod> = defined
         .iter()
         .map(|(name, flags, insns)| EncodedMethod {
-            method_idx: method_idx_of(name),
+            method_idx: method_idx_of(class_desc, name),
             access_flags: *flags,
             code_off: if insns.is_empty() { 0 } else { 1 },
             code: if insns.is_empty() {
@@ -177,7 +209,7 @@ fn build(
         Vec::new(),
         method_ids,
         vec![ClassDef {
-            class_idx: u32::from(type_idx("Lcom/example/A;")),
+            class_idx: u32::from(type_idx(class_desc)),
             access_flags: ACC_PUBLIC,
             superclass_idx: u32::from(type_idx("Ljava/lang/Object;")),
             interfaces_off: 0,
@@ -198,6 +230,21 @@ fn build(
         Vec::new(),
         Vec::new(),
         Vec::new(),
+    )
+}
+
+fn build(
+    methods: &[(&str, u32, Vec<u16>)],
+    extra_strings: &[&str],
+    native_method: bool,
+) -> DexFile {
+    build_class(
+        "Lcom/example/A;",
+        methods,
+        extra_strings,
+        &[],
+        &[],
+        native_method,
     )
 }
 
@@ -468,10 +515,76 @@ fn optimize_level_parsing_is_strict() {
         OptimizeLevel::parse("conservative").unwrap(),
         OptimizeLevel::Conservative
     );
-    assert_eq!(OptimizeLevel::default(), OptimizeLevel::Conservative);
+    assert_eq!(OptimizeLevel::default(), OptimizeLevel::Off);
     for bad in ["", "aggressive", "CONSERVATIVE", "on", " conservative"] {
         assert!(OptimizeLevel::parse(bad).is_err(), "{bad:?} must reject");
     }
+}
+
+#[test]
+fn cross_class_native_call_keeps_private_methods() {
+    let native_dex = build_class(
+        "Lcom/netease/Utils;",
+        &[("rL", ACC_PUBLIC | ACC_STATIC | ACC_NATIVE, Vec::new())],
+        &[],
+        &[],
+        &[],
+        false,
+    );
+    let caller_dex = build_class(
+        "Lcom/bun/ProviderConfig;",
+        &[
+            (
+                "LoadSetting",
+                ACC_PUBLIC | ACC_STATIC,
+                vec![0x0071, 0xD000, 0x0000, 0x000e],
+            ),
+            ("PraseVivo", ACC_PRIVATE | ACC_STATIC, ret()),
+        ],
+        &[],
+        &[("Lcom/netease/Utils;", "rL")],
+        &[],
+        false,
+    );
+    let plan = analyze(&[native_dex, caller_dex]);
+    assert!(plan.per_dex[1].removals.is_empty());
+    assert_eq!(plan.kept_reasons.get("calls_native_method"), Some(&1));
+}
+
+#[test]
+fn slash_class_name_string_keeps_private_methods() {
+    let dex = build(
+        &[
+            ("entry", ACC_PUBLIC | ACC_STATIC, const_string(0)),
+            ("jniTarget", ACC_PRIVATE | ACC_STATIC, ret()),
+        ],
+        &["com/example/A"],
+        false,
+    );
+    let plan = analyze(std::slice::from_ref(&dex));
+    assert!(plan.per_dex[0].removals.is_empty());
+    assert_eq!(
+        plan.kept_reasons.get("class_name_string_constant"),
+        Some(&1)
+    );
+}
+
+#[test]
+fn const_class_reference_keeps_private_methods() {
+    let dex = build_class(
+        "Lcom/example/A;",
+        &[
+            ("entry", ACC_PUBLIC | ACC_STATIC, vec![0x001c, 0xD000, 0x000e]),
+            ("reflective", ACC_PRIVATE | ACC_STATIC, ret()),
+        ],
+        &[],
+        &[],
+        &["Lcom/example/A;"],
+        false,
+    );
+    let plan = analyze(std::slice::from_ref(&dex));
+    assert!(plan.per_dex[0].removals.is_empty());
+    assert_eq!(plan.kept_reasons.get("class_literal_referenced"), Some(&1));
 }
 
 #[test]

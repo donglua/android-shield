@@ -823,6 +823,19 @@ pub fn protect(
     // for it are discarded with a warning.
     let mut optimized_dex_bytes: Vec<Option<Vec<u8>>> = vec![None; dex_files.len()];
     if config.optimize == OptimizeLevel::Conservative && !dex_files.is_empty() {
+        let has_native_libs = workspace
+            .entries()
+            .iter()
+            .any(|entry| entry.name.starts_with("lib/") && entry.name.ends_with(".so"));
+        if has_native_libs {
+            report.warnings.push(
+                "optimize: conservative ran on an APK containing pre-existing .so native \
+                 libraries; native JNI (FindClass/GetMethodID/GetStaticMethodID) may invoke \
+                 private methods without DEX call sites — verify optimize.removed_methods in \
+                 report.json or pass --optimize off"
+                    .to_string(),
+            );
+        }
         let plan = shield_optimize::analyze(&dex_files);
         report.optimize.duplicate_string_values = plan.duplicate_string_values;
         report.optimize.hierarchy_classes = plan.hierarchy_classes;
@@ -3230,11 +3243,12 @@ mod tests {
         .unwrap();
         let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
 
-        for (optimize, expect_removed) in [("conservative", 1usize), ("off", 0usize)] {
-            let config = Config::parse(&format!(
-                "version: 1\noptimize: {optimize}\nvmp:\n  rules:\n    include:\n      - com.example.Calc#add(*)I\n"
-            ))
-            .unwrap();
+        for (cfg_text, expected_level, expect_removed) in [
+            ("version: 1\noptimize: conservative\nvmp:\n  rules:\n    include:\n      - com.example.Calc#add(*)I\n", "conservative", 1usize),
+            ("version: 1\noptimize: off\nvmp:\n  rules:\n    include:\n      - com.example.Calc#add(*)I\n", "off", 0usize),
+            ("version: 1\nvmp:\n  rules:\n    include:\n      - com.example.Calc#add(*)I\n", "off", 0usize),
+        ] {
+            let config = Config::parse(cfg_text).unwrap();
             let options = ProtectOptions {
                 config: &config,
                 r8_mapping: None,
@@ -3244,7 +3258,7 @@ mod tests {
                 seed: Some(7),
             };
             let (signed, report) = protect(&apk, &options).unwrap();
-            assert_eq!(report.optimize.level, optimize);
+            assert_eq!(report.optimize.level, expected_level);
             assert_eq!(report.optimize.removed_methods.len(), expect_removed);
             assert!(report_json(&report).contains("\"optimize\""));
             assert!(optimize_summary(&report).contains("optimize:"));

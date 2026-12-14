@@ -59,7 +59,7 @@ protect options:
   --exclude <glob>         Exclude rule, repeatable (always appends)
   --mode <mode>            Protection mode (overrides config)
   --optimize <level>       Conservative pre-virtualization optimization:
-                           conservative (default) | off
+                           off (default) | conservative
   --dex-encrypt            Encrypt secondary DEX files (classes2.dex
                            and up) into the payload and remove them
                            from the APK (default off; requires

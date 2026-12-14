@@ -21,9 +21,11 @@
 version: 1
 mode: fast
 abiFilter: auto # auto | arm64-only
-# 保守优化（虚拟化前）：仅删除确定无引用且无反射痕迹的 private 方法，
-# 并清理未引用字符串；off 关闭。删除清单见 report.json 的 optimize 段。
-optimize: conservative # conservative | off
+# 保守优化（虚拟化前，默认 off）：开启 conservative 会尝试删除
+# 无引用的 private 方法；因成品 APK 缺少 -keep 规则且原生 .so
+# JNI/跨类反射可能调用 private 方法，仅在核对 report.json 的
+# optimize 段并实机验证后开启。
+optimize: off # off | conservative
 
 vmp:
   enabled: true

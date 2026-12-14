@@ -79,9 +79,11 @@ pub const EXAMPLE_CONFIG: &str = r#"# android-shield 配置示例
 version: 1
 mode: fast
 abiFilter: auto # auto | arm64-only
-# 保守优化（虚拟化前）：仅删除确定无引用且无反射痕迹的 private 方法，
-# 并清理未引用字符串；off 关闭。删除清单见 report.json 的 optimize 段。
-optimize: conservative # conservative | off
+# 保守优化（虚拟化前，默认 off）：开启 conservative 会尝试删除
+# 无引用的 private 方法；因成品 APK 缺少 -keep 规则且原生 .so
+# JNI/跨类反射可能调用 private 方法，仅在核对 report.json 的
+# optimize 段并实机验证后开启。
+optimize: off # off | conservative
 
 vmp:
   enabled: true
@@ -231,7 +233,7 @@ impl Default for Config {
             rules: RuleSet::default(),
             rules_source: RulesSource::Default,
             skip_unsupported: true,
-            optimize: OptimizeLevel::Conservative,
+            optimize: OptimizeLevel::Off,
             dex_encrypt_enabled: false,
         }
     }
@@ -632,8 +634,6 @@ mod tests {
 version: 1
 mode: fast
 abiFilter: auto # auto | arm64-only
-# 保守优化（虚拟化前）：仅删除确定无引用且无反射痕迹的 private 方法，
-# 并清理未引用字符串；off 关闭。删除清单见 report.json 的 optimize 段。
 optimize: conservative # conservative | off
 
 vmp:
@@ -674,6 +674,7 @@ vmp:
         assert!(config.vmp_enabled);
         assert!(config.skip_unsupported);
         assert_eq!(config.scope, Some(Scope::Core));
+        assert_eq!(config.optimize, OptimizeLevel::Off);
         assert!(!config.dex_encrypt_enabled);
         assert_eq!(config.rules_source, RulesSource::Config);
         assert!(config.rules.annotations.is_empty());
@@ -731,6 +732,7 @@ vmp:
         let def = Config::default();
         assert_eq!(def.rules_source, RulesSource::Default);
         assert_eq!(def.scope, Some(Scope::Core));
+        assert_eq!(def.optimize, OptimizeLevel::Off);
     }
 
     #[test]

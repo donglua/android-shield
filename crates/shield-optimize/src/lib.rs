@@ -10,10 +10,14 @@
 //!   annotation value in any DEX references it (references from
 //!   other removable methods do not keep a dead cluster alive);
 //! - its name never appears as a string constant anywhere, and its
-//!   class name never appears as a string constant either, so
-//!   name-based reflection cannot reach it;
-//! - its class declares no native method (JNI `GetMethodID` by
-//!   name) and contains no reflection-API call site;
+//!   class name never appears as a string constant (dotted,
+//!   descriptor, or JNI slash form) either, nor is its class
+//!   referenced by `const-class`, so name/class-literal reflection
+//!   and JNI `FindClass` cannot reach it;
+//! - its class (and any ancestor) declares no native method (JNI
+//!   `GetMethodID` by name), invokes no APK-defined native method
+//!   (which may resolve peer classes via JNI), and contains no
+//!   reflection-API call site;
 //! - it carries no annotation.
 //!
 //! Anything unscannable keeps the method. The pass never removes
@@ -46,12 +50,14 @@ const SERIALIZATION_CALLBACKS: &[&str] = &[
     "writeReplace",
 ];
 
-/// Optimization level. `Conservative` is the default in
-/// `protect`; `Off` disables the pass entirely.
+/// Optimization level. `Off` is the default in `protect` (post-build
+/// APKs lack ProGuard `-keep` rules, so native `.so` JNI or cross-class
+/// reflection can invoke `private` methods without a DEX call site);
+/// `Conservative` is opt-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptimizeLevel {
-    Off,
     #[default]
+    Off,
     Conservative,
 }
 
@@ -213,12 +219,15 @@ fn proto_params(dex: &DexFile, proto_idx: u16) -> Option<(String, String)> {
     Some((params, return_type))
 }
 
-fn dotted(descriptor: &str) -> String {
+fn slash_name(descriptor: &str) -> &str {
     descriptor
         .strip_prefix('L')
         .and_then(|d| d.strip_suffix(';'))
         .unwrap_or(descriptor)
-        .replace('/', ".")
+}
+
+fn dotted(descriptor: &str) -> String {
+    slash_name(descriptor).replace('/', ".")
 }
 
 /// Identity of a defined method: (dex, class_def, method_idx).
@@ -287,14 +296,49 @@ pub fn analyze(dexes: &[DexFile]) -> OptimizePlan {
         *kept.entry(reason).or_default() += 1;
     };
 
-    // String constants anywhere: name-based reflection traces.
+    // APK-defined native methods and their declaring classes: used to
+    // keep private methods on classes (or subclasses) that declare
+    // native methods or invoke APK-defined native methods (whose C/C++
+    // code may look up methods on any class via JNI).
+    let mut native_classes: HashSet<String> = HashSet::new();
+    let mut native_methods_by_sig: HashMap<(String, String, String), Vec<String>> = HashMap::new();
+    for dex in dexes {
+        for (class_def_index, data) in dex.class_data.iter().enumerate() {
+            let Some(data) = data else { continue };
+            let Some(class_descriptor) = dex
+                .class_defs
+                .get(class_def_index)
+                .and_then(|def| dex.type_descriptor(def.class_idx))
+            else {
+                continue;
+            };
+            for method in data.direct_methods.iter().chain(&data.virtual_methods) {
+                if method.access_flags & ACC_NATIVE == 0 {
+                    continue;
+                }
+                native_classes.insert(class_descriptor.to_string());
+                if let Some((owner, name, params, ret)) = method_ref_key(dex, method.method_idx) {
+                    native_methods_by_sig
+                        .entry((name, params, ret))
+                        .or_default()
+                        .push(owner);
+                }
+            }
+        }
+    }
+
+    // String constants anywhere: name-based reflection / JNI traces.
     let mut const_strings: HashSet<String> = HashSet::new();
+    // Types referenced by `const-class`: reflection / JNI class tokens.
+    let mut class_literal_types: HashSet<String> = HashSet::new();
     // References: ref key -> referrer defined methods (empty set
     // entry with external flag handled separately).
     let mut referrers: HashMap<RefKey, HashSet<MethodKey>> = HashMap::new();
     let mut external_refs: HashSet<RefKey> = HashSet::new();
     // Classes containing reflection-API call sites, by descriptor.
     let mut reflection_classes: HashSet<String> = HashSet::new();
+    // Classes that invoke an APK-defined native method, by descriptor.
+    let mut native_caller_classes: HashSet<String> = HashSet::new();
     let mut unscannable = false;
 
     for (dex_index, dex) in dexes.iter().enumerate() {
@@ -378,12 +422,27 @@ pub fn analyze(dexes: &[DexFile]) -> OptimizePlan {
                                     if is_reflection_owner(&key.0) {
                                         reflection_classes.insert(class_descriptor.clone());
                                     }
+                                    if native_methods_by_sig
+                                        .get(&(key.1.clone(), key.2.clone(), key.3.clone()))
+                                        .is_some_and(|owners| {
+                                            owners
+                                                .iter()
+                                                .any(|nat_owner| hierarchy.related(nat_owner, &key.0))
+                                        })
+                                    {
+                                        native_caller_classes.insert(class_descriptor.clone());
+                                    }
                                     referrers.entry(key).or_default().insert(referrer);
                                 }
                             }
                             IndexKind::String => {
                                 if let Some(value) = dex.string(idx) {
                                     const_strings.insert(value.to_string());
+                                }
+                            }
+                            IndexKind::Type if insn.opcode == 0x1c => {
+                                if let Some(desc) = dex.type_descriptor(idx) {
+                                    class_literal_types.insert(desc.to_string());
                                 }
                             }
                             _ => {}
@@ -405,11 +464,23 @@ pub fn analyze(dexes: &[DexFile]) -> OptimizePlan {
             let Some(class_descriptor) = dex.type_descriptor(def.class_idx) else {
                 continue;
             };
+            let has_private = data
+                .direct_methods
+                .iter()
+                .chain(&data.virtual_methods)
+                .any(|m| m.access_flags & ACC_PRIVATE != 0);
+            if !has_private {
+                continue;
+            }
+            let ancestors = hierarchy.ancestors(class_descriptor);
             let class_has_native = data
                 .direct_methods
                 .iter()
                 .chain(&data.virtual_methods)
-                .any(|m| m.access_flags & ACC_NATIVE != 0);
+                .any(|m| m.access_flags & ACC_NATIVE != 0)
+                || ancestors.iter().any(|a| native_classes.contains(a));
+            let class_calls_native = native_caller_classes.contains(class_descriptor)
+                || ancestors.iter().any(|a| native_caller_classes.contains(a));
             let annotated_methods: HashSet<u32> = dex
                 .annotations
                 .get(class_def_index)
@@ -450,14 +521,19 @@ pub fn analyze(dexes: &[DexFile]) -> OptimizePlan {
                     Some("interface_or_annotation_class")
                 } else if class_has_native {
                     Some("native_class")
+                } else if class_calls_native {
+                    Some("calls_native_method")
                 } else if reflection_classes.contains(class_descriptor) {
                     Some("reflection_call_site")
+                } else if class_literal_types.contains(class_descriptor) {
+                    Some("class_literal_referenced")
                 } else if annotated_methods.contains(&method.method_idx) {
                     Some("annotated")
                 } else if const_strings.contains(&name) {
                     Some("name_string_constant")
                 } else if const_strings.contains(&dotted(class_descriptor))
                     || const_strings.contains(class_descriptor)
+                    || const_strings.contains(slash_name(class_descriptor))
                 {
                     Some("class_name_string_constant")
                 } else {
