@@ -1,5 +1,7 @@
 #include <shield/container/shld_container.hpp>
 
+#include <shield/inflate.hpp>
+
 #include <cstring>
 
 namespace shield::container {
@@ -344,10 +346,60 @@ Status parse_and_decrypt_shld(
     return Status::kOk;
 }
 
+Status extract_encrypted_dexes(const ShldContainer& container,
+                               std::vector<EncryptedDex>& out) noexcept {
+    out.clear();
+    std::uint32_t previous_index = 1;
+    for (const DecryptedSection& section : container.sections) {
+        if (section.section_type != shld::section::DEX_ENCRYPTED) {
+            continue;
+        }
+        const std::vector<std::uint8_t>& plain = section.plaintext;
+        if (section.flags != 1 || plain.size() < 16) {
+            out.clear();
+            return Status::kInvalidSection;
+        }
+        const std::uint32_t dex_index = read_u32_le(plain.data() + 0);
+        const std::uint32_t raw_size = read_u32_le(plain.data() + 4);
+        const std::uint32_t compressed_size = read_u32_le(plain.data() + 8);
+        const std::uint32_t expected_crc = read_u32_le(plain.data() + 12);
+        if (dex_index <= previous_index || raw_size == 0 ||
+            compressed_size != plain.size() - 16) {
+            out.clear();
+            return Status::kInvalidSection;
+        }
+        previous_index = dex_index;
+        EncryptedDex dex;
+        dex.dex_index = dex_index;
+        const Status status = inflate_deflate(
+            plain.data() + 16, compressed_size, raw_size, dex.dex_bytes);
+        if (status != Status::kOk) {
+            out.clear();
+            return status;
+        }
+        if (dex.dex_bytes.size() < 8 ||
+            std::memcmp(dex.dex_bytes.data(), "dex\n", 4) != 0 ||
+            crc32(dex.dex_bytes.data(), dex.dex_bytes.size()) != expected_crc) {
+            out.clear();
+            return Status::kInvalidSection;
+        }
+        out.push_back(std::move(dex));
+    }
+    return Status::kOk;
+}
+
 Status load_vmp_program(const ShldContainer& container, VmpProgram& out) noexcept {
     const DecryptedSection* isa_sec = container.find_section(shld::section::VMP_ISA);
     const DecryptedSection* pools_sec = container.find_section(shld::section::VMP_POOLS);
     const DecryptedSection* methods_sec = container.find_section(shld::section::VMP_METHODS);
+    if (isa_sec == nullptr && pools_sec == nullptr && methods_sec == nullptr) {
+        // DEX-extraction-only payload (dexEncrypt without any
+        // virtualized method): the program stays empty and the
+        // extracted DEX files carry the code.
+        return container.find_section(shld::section::DEX_ENCRYPTED) != nullptr
+                   ? Status::kOk
+                   : Status::kInvalidSection;
+    }
     if (isa_sec == nullptr || pools_sec == nullptr || methods_sec == nullptr) {
         return Status::kInvalidSection;
     }

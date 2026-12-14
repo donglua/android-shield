@@ -34,6 +34,7 @@ add_library(shield_runtime STATIC
     src/crypto/chacha20_poly1305.cpp
     src/crypto/sha256.cpp
     src/container/shld_container.cpp
+    src/inflate.cpp
     src/root_key.cpp
     src/resolution_cache.cpp
     src/runtime_state.cpp

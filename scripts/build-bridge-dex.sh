@@ -142,7 +142,8 @@ if [[ "$check_only" == 1 ]]; then
     printf 'javac -source 8 -target 8 -Xlint:-options -bootclasspath %q -d %q' "$android_jar" "$classes_dir"
     printf ' %q' "${sources[@]}"
     printf '\n%q --min-api %q --output %q' "$d8_bin" "$api" "$dex_dir"
-    printf ' %q' "$classes_dir/com/shield/rt/VmpRuntime.class"
+    printf ' %q' "$classes_dir/com/shield/rt/VmpRuntime.class" \
+        "$classes_dir/com/shield/rt/ShieldProvider.class"
     printf '\ninstall %q %q\n' "$dex_dir/classes.dex" "$out_dir/vmp-bridge.dex"
     exit 0
 fi

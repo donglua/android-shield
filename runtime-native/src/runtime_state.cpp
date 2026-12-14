@@ -44,6 +44,16 @@ std::atomic<std::uint64_t>& payload_generation() {
     return gen;
 }
 
+std::vector<container::EncryptedDex>& loaded_dexes_slot() {
+    static std::vector<container::EncryptedDex> dexes;
+    return dexes;
+}
+
+std::atomic<bool>& payload_loaded_slot() {
+    static std::atomic<bool> loaded{false};
+    return loaded;
+}
+
 }  // namespace
 
 void set_app_class_loader(JNIEnv* env, jobject loader) noexcept {
@@ -80,14 +90,23 @@ Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
     std::array<std::uint8_t, 4> salt{};
     std::memcpy(salt.data(), data + 24, salt.size());
     const auto key = derive_payload_key(salt);
+    container::ShldContainer parsed;
+    Status status = container::parse_and_decrypt_shld(data, size, key, parsed);
     auto next = std::make_unique<container::VmpProgram>();
-    const Status status =
-        container::load_vmp_program_from_bytes(data, size, key, *next);
+    std::vector<container::EncryptedDex> dexes;
+    if (status == Status::kOk) {
+        status = container::extract_encrypted_dexes(parsed, dexes);
+    }
+    if (status == Status::kOk) {
+        status = container::load_vmp_program(parsed, *next);
+    }
     status_slot().store(status, std::memory_order_release);
     if (status == Status::kOk) {
         const container::VmpProgram* raw = next.get();
         owned_programs().push_back(std::move(next));
         published_program_slot().store(raw, std::memory_order_release);
+        loaded_dexes_slot() = std::move(dexes);
+        payload_loaded_slot().store(true, std::memory_order_release);
         payload_generation().fetch_add(1, std::memory_order_acq_rel);
     }
     return status;
@@ -99,6 +118,17 @@ const container::VmpProgram* loaded_program() noexcept {
 
 Status load_status() noexcept {
     return status_slot().load(std::memory_order_acquire);
+}
+
+bool payload_loaded() noexcept {
+    return payload_loaded_slot().load(std::memory_order_acquire);
+}
+
+std::vector<container::EncryptedDex> take_loaded_dexes() noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex());
+    std::vector<container::EncryptedDex> dexes;
+    dexes.swap(loaded_dexes_slot());
+    return dexes;
 }
 
 namespace {

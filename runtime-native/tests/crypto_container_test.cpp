@@ -1,5 +1,6 @@
 #include <shield/container/shld_container.hpp>
 #include <shield/crypto/chacha20_poly1305.hpp>
+#include <shield/inflate.hpp>
 
 #include <array>
 #include <cstdint>
@@ -180,6 +181,222 @@ int test_section_nonce_and_shld_container() {
     return 0;
 }
 
+int test_inflate_deflate() {
+    std::vector<std::uint8_t> out;
+    // Small dynamic/fixed stream (zlib raw DEFLATE of the
+    // repeated line below).
+    std::string small;
+    for (int i = 0; i < 4; ++i) {
+        small += "dex\n035";
+        small.push_back('\0');
+        small += "hello shield dex extraction\n";
+    }
+    const auto small_comp = decode_hex(
+        "4b49ade032303665c848cdc9c95728cec84ccd49514849ad5048ad28294a4c2ec9cccfe34aa1a31a00");
+    CHECK(shield::inflate_deflate(small_comp.data(), small_comp.size(),
+                                  small.size(), out) == shield::Status::kOk);
+    CHECK(std::string(out.begin(), out.end()) == small);
+    CHECK(shield::crc32(out.data(), out.size()) == 0x09221407u);
+
+    // Highly repetitive input: long matches across distances.
+    std::vector<std::uint8_t> repetitive(5000);
+    for (std::size_t i = 0; i < repetitive.size(); ++i) {
+        repetitive[i] = static_cast<std::uint8_t>(i % 7);
+    }
+    const auto repetitive_comp = decode_hex(
+        "edc5b1010030040030b4fc7fb22b6cc992c87abf2724499224499224ddb5");
+    CHECK(shield::inflate_deflate(repetitive_comp.data(),
+                                  repetitive_comp.size(),
+                                  repetitive.size(), out) ==
+          shield::Status::kOk);
+    CHECK(out == repetitive);
+    CHECK(shield::crc32(out.data(), out.size()) == 0xfa5fc4cau);
+
+    // Stored block, built by hand.
+    std::vector<std::uint8_t> stored_plain(512);
+    for (std::size_t i = 0; i < stored_plain.size(); ++i) {
+        stored_plain[i] = static_cast<std::uint8_t>(i % 256);
+    }
+    std::vector<std::uint8_t> stored = {0x01, 0x00, 0x02, 0xff, 0xfd};
+    stored.insert(stored.end(), stored_plain.begin(), stored_plain.end());
+    CHECK(shield::inflate_deflate(stored.data(), stored.size(),
+                                  stored_plain.size(), out) ==
+          shield::Status::kOk);
+    CHECK(out == stored_plain);
+    CHECK(shield::crc32(out.data(), out.size()) == 0x1c613576u);
+
+    // Size mismatch, truncation, and garbage are rejected whole.
+    CHECK(shield::inflate_deflate(small_comp.data(), small_comp.size(),
+                                  small.size() - 1, out) !=
+          shield::Status::kOk);
+    CHECK(out.empty());
+    CHECK(shield::inflate_deflate(small_comp.data(), small_comp.size() - 3,
+                                  small.size(), out) != shield::Status::kOk);
+    const std::vector<std::uint8_t> garbage = {0xff, 0xff, 0xff, 0xff};
+    CHECK(shield::inflate_deflate(garbage.data(), garbage.size(), 16, out) !=
+          shield::Status::kOk);
+    CHECK(shield::inflate_deflate(nullptr, 0, 0, out) ==
+          shield::Status::kInvalidArgument);
+    return 0;
+}
+
+// Build a container holding the given DEX_ENCRYPTED plaintexts
+// (already header+deflate) plus optionally one VMP_ISA section,
+// encrypting exactly like the host encoder.
+std::vector<std::uint8_t> build_container(
+    const std::array<std::uint8_t, 32>& key,
+    const std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>&
+        sections,
+    std::uint8_t dex_flags = 1) {
+    const std::array<std::uint8_t, 12> base_nonce{
+        0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4};
+    std::size_t payload_size = 0;
+    for (const auto& section : sections) {
+        payload_size += section.second.size();
+    }
+    const std::size_t dir_end = 32 + sections.size() * 32;
+    std::vector<std::uint8_t> container(dir_end + payload_size, 0);
+    std::memcpy(container.data(), "SHLD", 4);
+    write_u16_le(container, 4, shld::container::FORMAT_VERSION);
+    write_u16_le(container, 8, static_cast<std::uint16_t>(sections.size()));
+    std::memcpy(container.data() + 12, base_nonce.data(), 12);
+    std::memcpy(container.data() + 24, "TEST", 4);
+    std::size_t offset = dir_end;
+    for (std::size_t i = 0; i < sections.size(); ++i) {
+        const std::size_t entry = 32 + i * 32;
+        write_u16_le(container, entry, sections[i].first);
+        container[entry + 2] = shld::crypto::ALGORITHM_ID;
+        container[entry + 3] =
+            sections[i].first == shld::section::DEX_ENCRYPTED ? dex_flags : 0;
+        write_u32_le(container, entry + 4, static_cast<std::uint32_t>(offset));
+        write_u32_le(container, entry + 8,
+                     static_cast<std::uint32_t>(sections[i].second.size()));
+        write_u32_le(container, entry + 12,
+                     static_cast<std::uint32_t>(sections[i].second.size()));
+        std::array<std::uint8_t, 48> aad{};
+        std::memcpy(aad.data(), container.data(), 32);
+        std::memcpy(aad.data() + 32, container.data() + entry, 16);
+        std::vector<std::uint8_t> ct;
+        std::array<std::uint8_t, 16> tag{};
+        shield::crypto::chacha20_poly1305_encrypt(
+            key, shield::crypto::derive_section_nonce(
+                     base_nonce, static_cast<std::uint32_t>(i)),
+            aad.data(), aad.size(), sections[i].second.data(),
+            sections[i].second.size(), ct, tag);
+        std::memcpy(container.data() + entry + 16, tag.data(), 16);
+        std::memcpy(container.data() + offset, ct.data(), ct.size());
+        offset += ct.size();
+    }
+    return container;
+}
+
+std::vector<std::uint8_t> dex_section_plaintext(
+    std::uint32_t dex_index, const std::vector<std::uint8_t>& dex,
+    const std::vector<std::uint8_t>& compressed) {
+    std::vector<std::uint8_t> plain(16, 0);
+    auto put = [&plain](std::size_t at, std::uint32_t value) {
+        plain[at] = static_cast<std::uint8_t>(value & 0xffu);
+        plain[at + 1] = static_cast<std::uint8_t>((value >> 8) & 0xffu);
+        plain[at + 2] = static_cast<std::uint8_t>((value >> 16) & 0xffu);
+        plain[at + 3] = static_cast<std::uint8_t>((value >> 24) & 0xffu);
+    };
+    put(0, dex_index);
+    put(4, static_cast<std::uint32_t>(dex.size()));
+    put(8, static_cast<std::uint32_t>(compressed.size()));
+    put(12, shield::crc32(dex.data(), dex.size()));
+    plain.insert(plain.end(), compressed.begin(), compressed.end());
+    return plain;
+}
+
+int test_encrypted_dex_sections() {
+    const std::array<std::uint8_t, 32> key{0x55};
+    std::string dex_text;
+    for (int i = 0; i < 4; ++i) {
+        dex_text += "dex\n035";
+        dex_text.push_back('\0');
+        dex_text += "hello shield dex extraction\n";
+    }
+    const std::vector<std::uint8_t> dex(dex_text.begin(), dex_text.end());
+    const auto compressed = decode_hex(
+        "4b49ade032303665c848cdc9c95728cec84ccd49514849ad5048ad28294a4c2ec9cccfe34aa1a31a00");
+
+    // Two DEX sections in index order extract cleanly, and a
+    // DEX-only container loads as an empty VMP program.
+    const auto container = build_container(
+        key,
+        {{shld::section::DEX_ENCRYPTED,
+          dex_section_plaintext(2, dex, compressed)},
+         {shld::section::DEX_ENCRYPTED,
+          dex_section_plaintext(3, dex, compressed)}});
+    shield::container::ShldContainer parsed;
+    CHECK(shield::container::parse_and_decrypt_shld(
+              container.data(), container.size(), key, parsed) ==
+          shield::Status::kOk);
+    std::vector<shield::container::EncryptedDex> dexes;
+    CHECK(shield::container::extract_encrypted_dexes(parsed, dexes) ==
+          shield::Status::kOk);
+    CHECK(dexes.size() == 2);
+    CHECK(dexes[0].dex_index == 2 && dexes[0].dex_bytes == dex);
+    CHECK(dexes[1].dex_index == 3 && dexes[1].dex_bytes == dex);
+    shield::container::VmpProgram program;
+    CHECK(shield::container::load_vmp_program(parsed, program) ==
+          shield::Status::kOk);
+    CHECK(program.methods.method_count == 0);
+
+    // Out-of-order indices, bad flags, and a CRC mismatch reject
+    // the whole payload.
+    const auto unordered = build_container(
+        key,
+        {{shld::section::DEX_ENCRYPTED,
+          dex_section_plaintext(3, dex, compressed)},
+         {shld::section::DEX_ENCRYPTED,
+          dex_section_plaintext(2, dex, compressed)}});
+    CHECK(shield::container::parse_and_decrypt_shld(
+              unordered.data(), unordered.size(), key, parsed) ==
+          shield::Status::kOk);
+    CHECK(shield::container::extract_encrypted_dexes(parsed, dexes) ==
+          shield::Status::kInvalidSection);
+    CHECK(dexes.empty());
+
+    const auto bad_flags = build_container(
+        key,
+        {{shld::section::DEX_ENCRYPTED,
+          dex_section_plaintext(2, dex, compressed)}},
+        /*dex_flags=*/0);
+    CHECK(shield::container::parse_and_decrypt_shld(
+              bad_flags.data(), bad_flags.size(), key, parsed) ==
+          shield::Status::kOk);
+    CHECK(shield::container::extract_encrypted_dexes(parsed, dexes) ==
+          shield::Status::kInvalidSection);
+
+    auto bad_crc_plain = dex_section_plaintext(2, dex, compressed);
+    bad_crc_plain[12] ^= 0xff;
+    const auto bad_crc = build_container(
+        key, {{shld::section::DEX_ENCRYPTED, bad_crc_plain}});
+    CHECK(shield::container::parse_and_decrypt_shld(
+              bad_crc.data(), bad_crc.size(), key, parsed) ==
+          shield::Status::kOk);
+    CHECK(shield::container::extract_encrypted_dexes(parsed, dexes) ==
+          shield::Status::kInvalidSection);
+
+    // A partial VMP section set is still invalid, and a
+    // container with neither VMP nor DEX sections is invalid.
+    const auto partial = build_container(
+        key, {{shld::section::VMP_ISA, std::vector<std::uint8_t>(256, 0)}});
+    CHECK(shield::container::parse_and_decrypt_shld(
+              partial.data(), partial.size(), key, parsed) ==
+          shield::Status::kOk);
+    CHECK(shield::container::load_vmp_program(parsed, program) ==
+          shield::Status::kInvalidSection);
+    const auto empty = build_container(key, {});
+    CHECK(shield::container::parse_and_decrypt_shld(
+              empty.data(), empty.size(), key, parsed) ==
+          shield::Status::kOk);
+    CHECK(shield::container::load_vmp_program(parsed, program) ==
+          shield::Status::kInvalidSection);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -187,6 +404,12 @@ int main() {
         return 1;
     }
     if (test_section_nonce_and_shld_container() != 0) {
+        return 1;
+    }
+    if (test_inflate_deflate() != 0) {
+        return 1;
+    }
+    if (test_encrypted_dex_sections() != 0) {
         return 1;
     }
     std::cout << "crypto_container_test passed\n";

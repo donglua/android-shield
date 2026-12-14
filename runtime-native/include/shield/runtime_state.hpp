@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include <jni.h>
 #include <shield/container/shld_container.hpp>
@@ -30,6 +31,18 @@ Status load_payload(const std::uint8_t* data, std::size_t size) noexcept;
 // Loaded program, or nullptr when load_payload has not succeeded.
 const container::VmpProgram* loaded_program() noexcept;
 Status load_status() noexcept;
+
+// Whether a payload has been loaded successfully in this
+// process. The provider installs extracted DEX files before
+// Application.onCreate; VmpRuntime.nativeInit later sees this
+// and does not decrypt the same payload a second time.
+bool payload_loaded() noexcept;
+
+// Move the decrypted extracted DEX files out of the runtime
+// state (empty when the payload carried none, or after a
+// previous take). The provider hands them to the class loader
+// exactly once, so the native copies are not retained.
+std::vector<container::EncryptedDex> take_loaded_dexes() noexcept;
 
 // Interned const-string for a pool entry: returns a new local
 // reference to the canonical (interned) String for `mutf8`, so
