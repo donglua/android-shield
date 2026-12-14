@@ -870,6 +870,163 @@ int test_app_loader_fallback_and_array_classes() {
     return 0;
 }
 
+int test_switch_fill_array_bounds_and_bool_normalization() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+
+    // 1) SWITCH with huge count that overflows 32-bit `count * 8` -> kPcOutOfBounds.
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::SWITCH);
+        code.push_back(0);
+        push_u32_le(code, 0x20000001u);
+        push_i32_le(code, 0);
+        auto prog = make_single_method_program(1, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) == shield::Status::kPcOutOfBounds);
+    }
+
+    // 2) FILL_ARRAY with huge byte_len that overflows 32-bit `8 + byte_len` -> kPcOutOfBounds.
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::FILL_ARRAY);
+        code.push_back(0);
+        code.push_back(4);
+        code.push_back(0);
+        push_u32_le(code, 0xfffffffcu);
+        auto prog = make_single_method_program(1, 0, code, false);
+        shield::testing::MockJniHarness jni;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kPcOutOfBounds);
+    }
+
+    // 3) FILL_ARRAY with byte_len not divisible by width -> kInvalidOpcode (no heap overwrite).
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, 1);
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.push_back(0);
+        code.push_back(0);
+        push_u32_le(code, 0);  // "[I"
+        code.push_back(shld::opcode::FILL_ARRAY);
+        code.push_back(0);
+        code.push_back(4);
+        code.push_back(0);
+        push_u32_le(code, 6);  // not a multiple of 4
+        code.insert(code.end(), {1, 2, 3, 4, 5, 6});
+        code.push_back(shld::opcode::RETURN_VOID);
+        auto prog = make_single_method_program(1, 0, code, false);
+        const char* strings[] = {"[I", "[I"};
+        std::vector<std::uint8_t> blob;
+        for (const char* text : strings) {
+            shield::container::PoolStringEntry entry;
+            entry.blob_off = static_cast<std::uint32_t>(blob.size());
+            entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+            prog.pools.strings.push_back(entry);
+            blob.insert(blob.end(), text, text + entry.byte_len + 1);
+        }
+        prog.pools.header.str_blob_off = 48;
+        prog.pools.plaintext.assign(48, 0);
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+        shield::container::PoolTypeEntry type;
+        type.desc_str_idx = 0;
+        type.findclass_str_idx = 1;
+        prog.pools.types.push_back(type);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kInvalidOpcode);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // 4) FILL_ARRAY with byte_len == 0 on 0-length array -> kOk.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, 0);
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.push_back(0);
+        code.push_back(0);
+        push_u32_le(code, 0);  // "[I"
+        code.push_back(shld::opcode::FILL_ARRAY);
+        code.push_back(0);
+        code.push_back(4);
+        code.push_back(0);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::RETURN_VOID);
+        auto prog = make_single_method_program(1, 0, code, false);
+        const char* strings[] = {"[I", "[I"};
+        std::vector<std::uint8_t> blob;
+        for (const char* text : strings) {
+            shield::container::PoolStringEntry entry;
+            entry.blob_off = static_cast<std::uint32_t>(blob.size());
+            entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+            prog.pools.strings.push_back(entry);
+            blob.insert(blob.end(), text, text + entry.byte_len + 1);
+        }
+        prog.pools.header.str_blob_off = 48;
+        prog.pools.plaintext.assign(48, 0);
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+        shield::container::PoolTypeEntry type;
+        type.desc_str_idx = 0;
+        type.findclass_str_idx = 1;
+        prog.pools.types.push_back(type);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) == shield::Status::kOk);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // 5) Non-canonical jboolean (2 and 3) from CallStaticBooleanMethodA -> & 1u.
+    {
+        shield::testing::MockJniHarness jni;
+        static jboolean ret_bool = 2;
+        jni.jni_table.CallStaticBooleanMethodA =
+            [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jboolean { return ret_bool; };
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::INVOKE_STATIC);
+        push_u32_le(code, 0);
+        code.push_back(0);
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(1, 0, code, false);
+        const char* strings[] = {"Lx/B;", "x/B", "flag", "()Z"};
+        std::vector<std::uint8_t> blob;
+        for (const char* text : strings) {
+            shield::container::PoolStringEntry entry;
+            entry.blob_off = static_cast<std::uint32_t>(blob.size());
+            entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+            prog.pools.strings.push_back(entry);
+            blob.insert(blob.end(), text, text + entry.byte_len + 1);
+        }
+        prog.pools.header.str_blob_off = 48;
+        prog.pools.plaintext.assign(48, 0);
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+        shield::container::PoolTypeEntry type;
+        type.desc_str_idx = 0;
+        type.findclass_str_idx = 1;
+        prog.pools.types.push_back(type);
+        shield::container::PoolMethodEntry method;
+        method.owner_type_idx = 0;
+        method.name_str_idx = 2;
+        method.desc_str_idx = 3;
+        method.param_kinds_rel_off = 0;
+        method.flags = 0x0001;
+        method.ret_kind = shld::value_kind::BOOL;
+        method.param_count = 0;
+        prog.pools.methods.push_back(method);
+
+        ret_bool = 2;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) == shield::Status::kOk);
+        CHECK(res.i32_value == 0);
+
+        ret_bool = 3;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) == shield::Status::kOk);
+        CHECK(res.i32_value == 1);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -898,6 +1055,9 @@ int main() {
         return 1;
     }
     if (test_app_loader_fallback_and_array_classes() != 0) {
+        return 1;
+    }
+    if (test_switch_fill_array_bounds_and_bool_normalization() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";

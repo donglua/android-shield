@@ -757,8 +757,10 @@ Flow Runner::step(std::uint8_t op) noexcept {
             if (!need(6)) return fail_flow(Status::kPcOutOfBounds);
             if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
             const std::uint32_t count = read_u32_le(c + 2);
-            const std::size_t total = 6 + static_cast<std::size_t>(count) * 8 + 4;
-            if (!need(total)) return fail_flow(Status::kPcOutOfBounds);
+            const std::size_t avail = code_len_ - pc_;
+            if (avail < 10 || static_cast<std::size_t>(count) > (avail - 10) / 8) {
+                return fail_flow(Status::kPcOutOfBounds);
+            }
             const std::int32_t value = frame_.regs[c[1]].as_i32();
             std::int32_t rel = read_i32_le(c + 6 + static_cast<std::size_t>(count) * 8);
             for (std::uint32_t i = 0; i < count; ++i) {
@@ -1269,7 +1271,8 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
             const std::uint16_t width = static_cast<std::uint16_t>(c[2] | (c[3] << 8));
             const std::uint32_t byte_len = read_u32_le(c + 4);
-            if (!need(8 + static_cast<std::size_t>(byte_len))) {
+            const std::size_t avail = code_len_ - pc_;
+            if (static_cast<std::size_t>(byte_len) > avail - 8) {
                 return fail_flow(Status::kPcOutOfBounds);
             }
             jobject array = frame_.regs[c[1]].ref_handle;
@@ -1277,6 +1280,10 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                 return raise("java/lang/NullPointerException", Status::kJniException);
             }
             if (width != 1 && width != 2 && width != 4 && width != 8) {
+                return fail_flow(Status::kInvalidOpcode);
+            }
+            if (byte_len % width != 0 ||
+                byte_len / width > static_cast<std::uint32_t>(INT32_MAX)) {
                 return fail_flow(Status::kInvalidOpcode);
             }
             const jsize count = static_cast<jsize>(byte_len / width);
@@ -1293,6 +1300,10 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                               "length=%d; index=%d", length, count - 1);
                 return raise("java/lang/ArrayIndexOutOfBoundsException",
                              Status::kJniException, message);
+            }
+            if (byte_len == 0) {
+                pc_ += 8;
+                return Flow::kContinue;
             }
             void* critical = env_->GetPrimitiveArrayCritical(
                 static_cast<jarray>(array), nullptr);
@@ -1569,7 +1580,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
             break;
         }
         CALL_CASE(shld::value_kind::BOOL, jboolean, CallBooleanMethodA,
-                  CallStaticBooleanMethodA, CallNonvirtualBooleanMethodA, v)
+                  CallStaticBooleanMethodA, CallNonvirtualBooleanMethodA, v & 1u)
         CALL_CASE(shld::value_kind::BYTE, jbyte, CallByteMethodA, CallStaticByteMethodA,
                   CallNonvirtualByteMethodA,
                   static_cast<std::uint64_t>(static_cast<std::int64_t>(v)))
@@ -1784,7 +1795,7 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
             std::uint64_t raw = 0;
             switch (kind) {
                 case shld::value_kind::BOOL:
-                    raw = env->CallBooleanMethodA(boxed, mid, nullptr);
+                    raw = env->CallBooleanMethodA(boxed, mid, nullptr) & 1u;
                     break;
                 case shld::value_kind::BYTE:
                     raw = static_cast<std::uint64_t>(static_cast<std::int64_t>(
