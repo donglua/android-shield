@@ -1178,7 +1178,9 @@ mod tests {
 
     /// `(element, [(attr, data_type, data, string_value)])` for
     /// every start element, in document order.
-    fn start_elements(bytes: &[u8]) -> Vec<(String, Vec<(String, u8, u32, Option<String>)>)> {
+    type AttrSummary = (String, u8, u32, Option<String>);
+
+    fn start_elements(bytes: &[u8]) -> Vec<(String, Vec<AttrSummary>)> {
         let total = u32_at(bytes, 4).unwrap() as usize;
         assert_eq!(total, bytes.len());
         let mut pool: Option<StringPool> = None;
