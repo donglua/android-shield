@@ -87,6 +87,13 @@ flowchart TD
 +------------------------------------------------------------------+
 ```
 
+VMP 三段在 AEAD 加密前先做 raw DEFLATE 压缩（密文不可压缩，
+顺序不可交换）：压缩后更小时段 flags=1，明文为
+`reserved(0) | raw_size | compressed_size | crc32`（各 u32）加
+DEFLATE 流，与 §3.6 抽取段同一信封；无体积收益的小段保持
+flags=0 明文。运行时解密后按 flags 解压并校验 CRC，未知
+flags 直接拒绝。
+
 Nonce 与密钥派生约定：
 
 - **防 Nonce 复用**：各 Section 严禁共用 `(Key, Nonce)`，统一按 `section_nonce = base_nonce XOR le_u96(section_index)` 为第 `section_index` 个 Section 派生唯一 96-bit Nonce。

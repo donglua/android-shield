@@ -17,6 +17,11 @@ nonce_size = 12
 auth_tag_size = 16
 
 [sections]
+# VMP sections carry flags = 1 when DEFLATE-wrapped (plaintext:
+# reserved u32 (0) | raw_size | compressed_size | crc32, then the
+# raw DEFLATE stream) and flags = 0 when plain (no size win).
+# Compression precedes AEAD encryption; ciphertext does not
+# compress. Other flag values are rejected by the runtime.
 vmp_isa = 0x0001
 vmp_pools = 0x0002
 vmp_methods = 0x0003
