@@ -1179,6 +1179,1654 @@ int test_array_access_dispatches_by_component_type() {
     return 0;
 }
 
+namespace {
+
+// Compact pool construction for the equivalence families below:
+// strings, types, methods and fields appended in declaration
+// order, plaintext laid out as in the hand-built pools above.
+struct PoolBuilder {
+    shield::container::VmpProgram& prog;
+    std::vector<std::uint8_t> blob;
+    std::vector<std::uint8_t> kinds;
+
+    explicit PoolBuilder(shield::container::VmpProgram& p) : prog(p) {}
+
+    std::uint32_t string(const char* text) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+        return static_cast<std::uint32_t>(prog.pools.strings.size() - 1);
+    }
+    std::uint32_t type(const char* desc, const char* find_name) {
+        shield::container::PoolTypeEntry entry;
+        entry.desc_str_idx = string(desc);
+        entry.findclass_str_idx = string(find_name);
+        prog.pools.types.push_back(entry);
+        return static_cast<std::uint32_t>(prog.pools.types.size() - 1);
+    }
+    std::uint32_t method(std::uint32_t owner, const char* name,
+                         const char* desc, std::uint16_t flags,
+                         std::uint8_t ret,
+                         std::vector<std::uint8_t> params) {
+        shield::container::PoolMethodEntry entry;
+        entry.owner_type_idx = owner;
+        entry.name_str_idx = string(name);
+        entry.desc_str_idx = string(desc);
+        entry.param_kinds_rel_off =
+            static_cast<std::uint32_t>(kinds.size());
+        kinds.insert(kinds.end(), params.begin(), params.end());
+        entry.flags = flags;
+        entry.ret_kind = ret;
+        entry.param_count = static_cast<std::uint8_t>(params.size());
+        prog.pools.methods.push_back(entry);
+        return static_cast<std::uint32_t>(prog.pools.methods.size() - 1);
+    }
+    std::uint32_t field(std::uint32_t owner, const char* name,
+                        const char* desc, std::uint16_t flags,
+                        std::uint8_t kind) {
+        shield::container::PoolFieldEntry entry;
+        entry.owner_type_idx = owner;
+        entry.name_str_idx = string(name);
+        entry.desc_str_idx = string(desc);
+        entry.flags = flags;
+        entry.value_kind = kind;
+        prog.pools.fields.push_back(entry);
+        return static_cast<std::uint32_t>(prog.pools.fields.size() - 1);
+    }
+    void finish() {
+        prog.pools.header.str_blob_off = 48;
+        prog.pools.header.str_blob_len =
+            static_cast<std::uint32_t>(blob.size());
+        prog.pools.plaintext.assign(48, 0);
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(),
+                                    blob.begin(), blob.end());
+        prog.pools.header.param_kinds_off =
+            static_cast<std::uint32_t>(prog.pools.plaintext.size());
+        prog.pools.header.param_kinds_len =
+            static_cast<std::uint32_t>(kinds.size());
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(),
+                                    kinds.begin(), kinds.end());
+    }
+};
+
+void push_const64(std::vector<std::uint8_t>& code, std::uint8_t dst,
+                  std::uint64_t v) {
+    code.push_back(shld::opcode::CONST_64);
+    code.push_back(dst);
+    push_u32_le(code, static_cast<std::uint32_t>(v));
+    push_u32_le(code, static_cast<std::uint32_t>(v >> 32));
+}
+
+void push_invoke(std::vector<std::uint8_t>& code, std::uint8_t op,
+                 std::uint32_t method_idx,
+                 std::initializer_list<int> argv) {
+    code.push_back(op);
+    push_u32_le(code, method_idx);
+    code.push_back(static_cast<std::uint8_t>(argv.size()));
+    for (int reg : argv) {
+        code.push_back(static_cast<std::uint8_t>(reg));
+    }
+}
+
+void add_try(shield::container::VmpProgram& prog, std::size_t start,
+             std::size_t end, std::size_t handler,
+             std::uint32_t catch_type_idx) {
+    shield::container::TryEntry entry;
+    entry.start_pc = static_cast<std::uint32_t>(start);
+    entry.end_pc = static_cast<std::uint32_t>(end);
+    entry.handler_pc = static_cast<std::uint32_t>(handler);
+    entry.catch_type_idx = catch_type_idx;
+    if (prog.methods.methods[0].try_count == 0) {
+        prog.methods.methods[0].try_start_idx =
+            static_cast<std::uint32_t>(prog.methods.tries.size());
+    }
+    prog.methods.tries.push_back(entry);
+    prog.methods.try_entry_count =
+        static_cast<std::uint32_t>(prog.methods.tries.size());
+    ++prog.methods.methods[0].try_count;
+}
+
+constexpr std::uint32_t kCatchAll = 0xffffffffu;
+
+}  // namespace
+
+// Object arrays: default null elements, identity through
+// aput/aget, null store, length, and the bounds/null/negative
+// size exceptions routed to a handler (DEX aget/aput/array-length
+// and new-array semantics). Primitive component dispatch is
+// covered by test_array_access_dispatches_by_component_type.
+int test_object_array_and_bounds_exceptions() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+
+    // new Item[3]; aput-obj [0]=item; aget-obj identity; [1] null;
+    // aput-obj [2]=null; array-length == 3. Returns a bitmask.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 4, 0);                       // mask v4
+        push_const32(code, 1, 3);
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.insert(code.end(), {0, 1});
+        push_u32_le(code, 0);                           // [Lx/Item;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(2);
+        push_u32_le(code, 1);                           // Lx/Item;
+        push_const32(code, 3, 0);
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::OBJ, 2, 0, 3});
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::OBJ, 5, 0, 3});
+        // if v5 == v2 mask |= 1
+        const std::size_t if_pc = code.size();
+        code.push_back(shld::opcode::IF_OBJ);
+        code.insert(code.end(), {5, 2, shld::branch_condition::NE});
+        push_i32_le(code, 0);                           // patched
+        push_const32(code, 6, 1);
+        code.push_back(shld::opcode::OR_I32);
+        code.insert(code.end(), {4, 4, 6});
+        const std::size_t after_if = code.size();
+        const std::int32_t rel = static_cast<std::int32_t>(after_if) -
+                                 static_cast<std::int32_t>(if_pc);
+        for (int i = 0; i < 4; ++i) {
+            code[if_pc + 4 + i] =
+                static_cast<std::uint8_t>((rel >> (8 * i)) & 0xff);
+        }
+        // default element [1] is null -> mask |= 2
+        push_const32(code, 3, 1);
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::OBJ, 5, 0, 3});
+        const std::size_t ifz_pc = code.size();
+        code.push_back(shld::opcode::IF_OBJZ);
+        code.insert(code.end(), {5, shld::branch_condition::NE});
+        push_i32_le(code, 0);
+        push_const32(code, 6, 2);
+        code.push_back(shld::opcode::OR_I32);
+        code.insert(code.end(), {4, 4, 6});
+        const std::size_t after_ifz = code.size();
+        const std::int32_t relz = static_cast<std::int32_t>(after_ifz) -
+                                  static_cast<std::int32_t>(ifz_pc);
+        for (int i = 0; i < 4; ++i) {
+            code[ifz_pc + 3 + i] =
+                static_cast<std::uint8_t>((relz >> (8 * i)) & 0xff);
+        }
+        // aput null at [2], aget back null -> mask |= 4
+        code.push_back(shld::opcode::CONST_NULL);
+        code.push_back(5);
+        push_const32(code, 3, 2);
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::OBJ, 5, 0, 3});
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::OBJ, 5, 0, 3});
+        const std::size_t ifz2_pc = code.size();
+        code.push_back(shld::opcode::IF_OBJZ);
+        code.insert(code.end(), {5, shld::branch_condition::NE});
+        push_i32_le(code, 0);
+        push_const32(code, 6, 4);
+        code.push_back(shld::opcode::OR_I32);
+        code.insert(code.end(), {4, 4, 6});
+        const std::size_t after_ifz2 = code.size();
+        const std::int32_t relz2 = static_cast<std::int32_t>(after_ifz2) -
+                                   static_cast<std::int32_t>(ifz2_pc);
+        for (int i = 0; i < 4; ++i) {
+            code[ifz2_pc + 3 + i] =
+                static_cast<std::uint8_t>((relz2 >> (8 * i)) & 0xff);
+        }
+        code.push_back(shld::opcode::ARRAY_LEN);
+        code.insert(code.end(), {6, 0});
+        code.push_back(shld::opcode::ADD_I32);
+        code.insert(code.end(), {4, 4, 6});             // mask + length
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(4);
+        auto prog = make_single_method_program(7, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("[Lx/Item;", "[Lx/Item;");
+        pool.type("Lx/Item;", "x/Item");
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == (1 | 2 | 4) + 3);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Bounds and null faults, each caught by a typed handler:
+    // aget/aput at -1 and at length (int, long and object kinds),
+    // aget on a null array, array-length on null, negative
+    // new-array size. The handler verifies the exception type
+    // with instance-of and returns a per-case sentinel.
+    struct FaultCase {
+        const char* array_desc;
+        std::uint8_t kind;
+        bool is_put;
+        std::int32_t index;
+        bool null_array;
+        bool negative_size;
+        bool length_op;
+        const char* catch_desc;
+        const char* catch_name;
+        const char* raised_class;
+    };
+    const FaultCase cases[] = {
+        {"[I", shld::value_kind::INT, false, -1, false, false, false,
+         "Ljava/lang/ArrayIndexOutOfBoundsException;",
+         "java/lang/ArrayIndexOutOfBoundsException",
+         "java/lang/ArrayIndexOutOfBoundsException"},
+        {"[I", shld::value_kind::INT, true, 2, false, false, false,
+         "Ljava/lang/ArrayIndexOutOfBoundsException;",
+         "java/lang/ArrayIndexOutOfBoundsException",
+         "java/lang/ArrayIndexOutOfBoundsException"},
+        {"[J", shld::value_kind::LONG, false, 2, false, false, false,
+         "Ljava/lang/ArrayIndexOutOfBoundsException;",
+         "java/lang/ArrayIndexOutOfBoundsException",
+         "java/lang/ArrayIndexOutOfBoundsException"},
+        {"[Lx/Item;", shld::value_kind::OBJ, true, -1, false, false,
+         false, "Ljava/lang/ArrayIndexOutOfBoundsException;",
+         "java/lang/ArrayIndexOutOfBoundsException",
+         "java/lang/ArrayIndexOutOfBoundsException"},
+        {"[I", shld::value_kind::INT, false, 0, true, false, false,
+         "Ljava/lang/NullPointerException;",
+         "java/lang/NullPointerException",
+         "java/lang/NullPointerException"},
+        {"[I", shld::value_kind::INT, false, 0, true, false, true,
+         "Ljava/lang/NullPointerException;",
+         "java/lang/NullPointerException",
+         "java/lang/NullPointerException"},
+        {"[I", shld::value_kind::INT, false, 0, false, true, false,
+         "Ljava/lang/NegativeArraySizeException;",
+         "java/lang/NegativeArraySizeException",
+         "java/lang/NegativeArraySizeException"},
+    };
+    for (const FaultCase& c : cases) {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        if (c.null_array) {
+            code.push_back(shld::opcode::CONST_NULL);
+            code.push_back(0);
+        } else {
+            push_const32(code, 1, c.negative_size ? -3 : 2);
+            code.push_back(shld::opcode::NEW_ARRAY);
+            code.insert(code.end(), {0, 1});
+            push_u32_le(code, 0);                       // array type
+        }
+        push_const32(code, 2, 7);
+        push_const32(code, 3, c.index);
+        const std::size_t fault_pc = code.size();
+        if (c.length_op) {
+            code.push_back(shld::opcode::ARRAY_LEN);
+            code.insert(code.end(), {2, 0});
+        } else if (c.negative_size) {
+            // The new-array above already faulted; unreachable.
+            code.push_back(shld::opcode::NOP);
+        } else {
+            code.push_back(c.is_put ? shld::opcode::APUT
+                                    : shld::opcode::AGET);
+            code.insert(code.end(), {c.kind, 2, 0, 3});
+        }
+        push_const32(code, 2, -1);                      // not caught
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(2);
+        const std::size_t handler_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(5);
+        code.push_back(shld::opcode::INSTANCE_OF);
+        code.insert(code.end(), {2, 5});
+        push_u32_le(code, 1);                           // catch type
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(2);
+        auto prog = make_single_method_program(6, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type(c.array_desc, c.array_desc);
+        pool.type(c.catch_desc, c.catch_name);
+        pool.finish();
+        // Negative size faults at the new-array, before fault_pc.
+        add_try(prog, c.negative_size ? 6 : fault_pc, handler_pc,
+                handler_pc, 1);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 1);  // caught, and of the right type
+        CHECK(jni.state.last_raised_class == c.raised_class);
+        CHECK(jni.env.ExceptionCheck() == JNI_FALSE);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Last valid index is in bounds; primitive defaults are zero.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 1, 2);
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.insert(code.end(), {0, 1});
+        push_u32_le(code, 0);                           // [I
+        push_const32(code, 3, 1);
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(),
+                    {shld::value_kind::INT, 2, 0, 3});  // default 0
+        push_const32(code, 4, 41);
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::INT, 4, 0, 3});
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::INT, 4, 0, 3});
+        code.push_back(shld::opcode::ADD_I32);
+        code.insert(code.end(), {2, 2, 4});
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(2);
+        auto prog = make_single_method_program(5, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("[I", "[I");
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 41);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    return 0;
+}
+
+// filled-new-array: boolean elements normalize like aput-boolean,
+// object elements keep identity, float elements keep bit patterns.
+int test_filled_new_array_equivalence() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    shield::testing::MockJniHarness jni;
+
+    // boolean[] {2, 3, 1} -> {false, true, true}: sum of aget == 2
+    {
+        std::vector<std::uint8_t> code;
+        push_const32(code, 1, 2);
+        push_const32(code, 2, 3);
+        push_const32(code, 3, 1);
+        code.push_back(shld::opcode::FILLED_NEW_ARRAY);
+        push_u32_le(code, 0);                           // [Z
+        code.push_back(3);
+        code.insert(code.end(), {1, 2, 3});
+        code.push_back(shld::opcode::MOVE_RESULT_OBJ);
+        code.push_back(0);
+        push_const32(code, 4, 0);
+        for (int i = 0; i < 3; ++i) {
+            push_const32(code, 5, i);
+            code.push_back(shld::opcode::AGET);
+            code.insert(code.end(), {shld::value_kind::BOOL, 6, 0, 5});
+            code.push_back(shld::opcode::ADD_I32);
+            code.insert(code.end(), {4, 4, 6});
+        }
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(4);
+        auto prog = make_single_method_program(7, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("[Z", "[Z");
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 2);
+    }
+
+    // String[] {"a", "a"}: elements are the identical interned
+    // object; float[] {NaN payload} keeps its bits.
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::CONST_STR);
+        code.push_back(1);
+        push_u32_le(code, 0);                           // "filled"
+        code.push_back(shld::opcode::CONST_STR);
+        code.push_back(2);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::FILLED_NEW_ARRAY);
+        push_u32_le(code, 0);                           // type 0
+        code.push_back(2);
+        code.insert(code.end(), {1, 2});
+        code.push_back(shld::opcode::MOVE_RESULT_OBJ);
+        code.push_back(0);
+        push_const32(code, 3, 0);
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::OBJ, 4, 0, 3});
+        push_const32(code, 3, 1);
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::OBJ, 5, 0, 3});
+        const std::size_t if_pc = code.size();
+        code.push_back(shld::opcode::IF_OBJ);
+        code.insert(code.end(), {4, 5, shld::branch_condition::EQ});
+        push_i32_le(code, 0);
+        push_const32(code, 6, 0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(6);
+        const std::size_t eq_pc = code.size();
+        push_const32(code, 6, 1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(6);
+        const std::int32_t rel = static_cast<std::int32_t>(eq_pc) -
+                                 static_cast<std::int32_t>(if_pc);
+        for (int i = 0; i < 4; ++i) {
+            code[if_pc + 4 + i] =
+                static_cast<std::uint8_t>((rel >> (8 * i)) & 0xff);
+        }
+        auto prog = make_single_method_program(7, 0, code, false);
+        PoolBuilder pool(prog);
+        // String pool index 0 must be the literal, so build the
+        // type entries after it and reference them by position.
+        pool.string("filled");
+        pool.type("[Ljava/lang/String;", "[Ljava/lang/String;");
+        pool.finish();
+        // The array descriptor is the only type entry (index 0),
+        // matching the FILLED_NEW_ARRAY operand above.
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 1);
+    }
+    CHECK(jni.state.live_local_refs == 0);
+    return 0;
+}
+
+
+// invoke-virtual / invoke-direct / invoke-interface dispatch:
+// virtual and interface go through the virtual JNI call with the
+// receiver, direct through the nonvirtual call anchored at the
+// reference owner. Argument marshalling covers wide slots,
+// boolean normalization and float bit patterns; a null receiver
+// raises NullPointerException for every instance form, and a
+// throwing callee routes through the try table.
+int test_invoke_virtual_direct_interface_dispatch() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+
+    struct Shape {
+        std::uint8_t op;
+        std::uint16_t method_flags;
+        bool nonvirtual;
+        const char* owner_desc;
+        const char* owner_name;
+    };
+    const Shape shapes[] = {
+        {shld::opcode::INVOKE_VIRTUAL, 0x0000, false, "Lx/Impl;",
+         "x/Impl"},
+        {shld::opcode::INVOKE_DIRECT, 0x0000, true, "Lx/Impl;",
+         "x/Impl"},
+        {shld::opcode::INVOKE_INTERFACE, 0x0004, false, "Lx/Api;",
+         "x/Api"},
+    };
+    for (const Shape& shape : shapes) {
+        shield::testing::MockJniHarness jni;
+        static jobject seen_receiver = nullptr;
+        static jvalue seen_args[4];
+        static std::string seen_nonvirtual_owner;
+        seen_receiver = nullptr;
+        seen_nonvirtual_owner.clear();
+        std::memset(seen_args, 0, sizeof(seen_args));
+        jni.jni_table.CallIntMethodA =
+            [](JNIEnv*, jobject obj, jmethodID,
+               const jvalue* args) -> jint {
+            seen_receiver = obj;
+            std::memcpy(seen_args, args, sizeof(seen_args));
+            return args[0].i + static_cast<jint>(args[1].j);
+        };
+        jni.jni_table.CallNonvirtualIntMethodA =
+            [](JNIEnv*, jobject obj, jclass clazz, jmethodID,
+               const jvalue* args) -> jint {
+            seen_receiver = obj;
+            auto* mock_cls =
+                static_cast<shield::testing::MockClassObject*>(clazz);
+            seen_nonvirtual_owner =
+                mock_cls != nullptr ? mock_cls->name : "";
+            std::memcpy(seen_args, args, sizeof(seen_args));
+            return args[0].i + static_cast<jint>(args[1].j);
+        };
+
+        // v1 receiver; v2 int 40; v3/v4 long 2 (wide pair);
+        // v5 boolean raw 3; v6 float bits of 1.5f.
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(1);
+        push_u32_le(code, 0);                           // Lx/Impl;
+        push_const32(code, 2, 40);
+        push_const64(code, 3, 2);
+        push_const32(code, 5, 3);
+        std::uint32_t fbits = 0;
+        const float fv = 1.5f;
+        std::memcpy(&fbits, &fv, sizeof(fbits));
+        push_const32(code, 6, static_cast<std::int32_t>(fbits));
+        push_invoke(code, shape.op, 0, {1, 2, 3, 4, 5, 6});
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(7, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("Lx/Impl;", "x/Impl");                // type 0
+        const std::uint32_t owner =
+            pool.type(shape.owner_desc, shape.owner_name);
+        pool.method(owner, "combine", "(IJZF)I", shape.method_flags,
+                    shld::value_kind::INT,
+                    {shld::value_kind::INT, shld::value_kind::LONG,
+                     shld::value_kind::BOOL, shld::value_kind::FLOAT});
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 42);
+        CHECK(seen_receiver != nullptr);
+        CHECK(seen_args[0].i == 40);
+        CHECK(seen_args[1].j == 2);
+        CHECK(seen_args[2].z == JNI_TRUE);   // raw 3 normalized
+        CHECK(seen_args[3].f == 1.5f);       // bits reinterpreted
+        CHECK(jni.state.last_get_method_owner == shape.owner_name);
+        if (shape.nonvirtual) {
+            CHECK(seen_nonvirtual_owner == shape.owner_name);
+        } else {
+            CHECK(seen_nonvirtual_owner.empty());
+        }
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Null receiver: NullPointerException, catchable, for each
+    // instance invoke form.
+    for (const Shape& shape : shapes) {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::CONST_NULL);
+        code.push_back(1);
+        const std::size_t invoke_pc = code.size();
+        push_invoke(code, shape.op, 0, {1});
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(2);
+        push_const32(code, 0, -7);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t owner =
+            pool.type(shape.owner_desc, shape.owner_name);
+        const std::uint32_t npe = pool.type(
+            "Ljava/lang/NullPointerException;",
+            "java/lang/NullPointerException");
+        pool.method(owner, "value", "()I", shape.method_flags,
+                    shld::value_kind::INT, {});
+        pool.finish();
+        add_try(prog, invoke_pc, handler_pc, handler_pc, npe);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == -7);
+        CHECK(jni.state.last_raised_class ==
+              "java/lang/NullPointerException");
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Throwing callee: the pending exception is routed to a
+    // typed handler; uncaught, it propagates as kJniException
+    // with the same throwable pending.
+    for (bool caught : {true, false}) {
+        shield::testing::MockJniHarness jni;
+        jni.jni_table.CallIntMethodA =
+            [](JNIEnv* env, jobject, jmethodID,
+               const jvalue*) -> jint {
+            jclass cls = env->FindClass("x/Boom");
+            env->ThrowNew(cls, "boom");
+            env->DeleteLocalRef(cls);
+            return 0;
+        };
+        jni.state.superclass_by_name["x/Boom"] =
+            "java/lang/RuntimeException";
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(1);
+        push_u32_le(code, 0);
+        const std::size_t invoke_pc = code.size();
+        push_invoke(code, shld::opcode::INVOKE_VIRTUAL, 0, {1});
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(2);
+        push_const32(code, 0, 99);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t owner = pool.type("Lx/Impl;", "x/Impl");
+        const std::uint32_t boom = pool.type("Lx/Boom;", "x/Boom");
+        pool.method(owner, "value", "()I", 0, shld::value_kind::INT,
+                    {});
+        pool.finish();
+        if (caught) {
+            add_try(prog, invoke_pc, handler_pc, handler_pc, boom);
+            CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+                  shield::Status::kOk);
+            CHECK(res.i32_value == 99);
+            CHECK(jni.env.ExceptionCheck() == JNI_FALSE);
+        } else {
+            CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+                  shield::Status::kJniException);
+            CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+            CHECK(jni.state.last_thrown_class == "x/Boom");
+            CHECK(jni.state.last_thrown != nullptr);
+            jni.env.ExceptionClear();
+        }
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    return 0;
+}
+
+// The ISA has no separate range opcode: an invoke carries its
+// register list explicitly, and the DEX invoke-*/range form maps
+// to a consecutive list. Wide parameters consume two consecutive
+// slots in that list and must not shift the arguments after them,
+// including past the stack argument buffer (>16 parameters take
+// the heap path).
+int test_invoke_consecutive_wide_args_range_style() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    shield::testing::MockJniHarness jni;
+    static jvalue seen[24];
+    static jobject seen_receiver = nullptr;
+    std::memset(seen, 0, sizeof(seen));
+    seen_receiver = nullptr;
+    jni.jni_table.CallLongMethodA =
+        [](JNIEnv*, jobject obj, jmethodID,
+           const jvalue* args) -> jlong {
+        seen_receiver = obj;
+        std::memcpy(seen, args, sizeof(seen));
+        return args[1].j + args[2].i;
+    };
+
+    // 20 parameters: I J I D Z B C S F OBJ then ten ints.
+    // Register layout from v1 (receiver): each wide parameter
+    // takes its register plus the following slot.
+    std::vector<std::uint8_t> code;
+    code.push_back(shld::opcode::NEW_INSTANCE);
+    code.push_back(1);
+    push_u32_le(code, 0);
+    push_const32(code, 2, 10);                          // I
+    push_const64(code, 3, 1000);                        // J (v3,v4)
+    push_const32(code, 5, 20);                          // I
+    std::uint64_t dbits = 0;
+    const double dv = 2.5;
+    std::memcpy(&dbits, &dv, sizeof(dbits));
+    push_const64(code, 6, dbits);                       // D (v6,v7)
+    push_const32(code, 8, 1);                           // Z
+    push_const32(code, 9, -5);                          // B
+    push_const32(code, 10, 0x4e2d);                     // C
+    push_const32(code, 11, -2000);                      // S
+    std::uint32_t fbits = 0;
+    const float fv = -0.5f;
+    std::memcpy(&fbits, &fv, sizeof(fbits));
+    push_const32(code, 12, static_cast<std::int32_t>(fbits));  // F
+    code.push_back(shld::opcode::CONST_NULL);           // OBJ v13
+    code.push_back(13);
+    for (int i = 0; i < 10; ++i) {
+        push_const32(code, static_cast<std::uint8_t>(14 + i), i);
+    }
+    push_invoke(code, shld::opcode::INVOKE_VIRTUAL, 0,
+                {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                 16, 17, 18, 19, 20, 21, 22, 23});
+    code.push_back(shld::opcode::MOVE_RESULT_64);
+    code.push_back(0);
+    code.push_back(shld::opcode::RETURN_64);
+    code.push_back(0);
+    auto prog = make_single_method_program(24, 0, code, false);
+    PoolBuilder pool(prog);
+    const std::uint32_t owner = pool.type("Lx/Impl;", "x/Impl");
+    std::vector<std::uint8_t> params = {
+        shld::value_kind::INT,   shld::value_kind::LONG,
+        shld::value_kind::INT,   shld::value_kind::DOUBLE,
+        shld::value_kind::BOOL,  shld::value_kind::BYTE,
+        shld::value_kind::CHAR,  shld::value_kind::SHORT,
+        shld::value_kind::FLOAT, shld::value_kind::OBJ};
+    for (int i = 0; i < 10; ++i) {
+        params.push_back(shld::value_kind::INT);
+    }
+    pool.method(owner, "wide", "(IJIDZBCSFLjava/lang/Object;"
+                               "IIIIIIIIII)J",
+                0, shld::value_kind::LONG, params);
+    pool.finish();
+    CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+          shield::Status::kOk);
+    CHECK(res.i64_value == 1020);
+    CHECK(seen_receiver != nullptr);
+    CHECK(seen[0].i == 10);
+    CHECK(seen[1].j == 1000);
+    CHECK(seen[2].i == 20);
+    CHECK(seen[3].d == 2.5);
+    CHECK(seen[4].z == JNI_TRUE);
+    CHECK(seen[5].b == -5);
+    CHECK(seen[6].c == 0x4e2d);
+    CHECK(seen[7].s == -2000);
+    CHECK(seen[8].f == -0.5f);
+    CHECK(seen[9].l == nullptr);
+    for (int i = 0; i < 10; ++i) {
+        CHECK(seen[10 + i].i == i);
+    }
+    CHECK(jni.state.live_local_refs == 0);
+    return 0;
+}
+
+
+// Typed catch selection is first-match in declaration order over
+// the class hierarchy; a fault at end_pc is outside the try
+// range; throw of null is a NullPointerException; throw of an
+// object preserves identity through move-exception, and a
+// rethrow reaches an outer handler as the same object (or
+// propagates uncaught with that object pending).
+int test_exception_typed_catch_rethrow_and_throw_null() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+
+    // div by zero with two typed handlers; order decides.
+    for (bool runtime_first : {false, true}) {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, 1);
+        push_const32(code, 1, 0);
+        const std::size_t div_pc = code.size();
+        code.push_back(shld::opcode::DIV_I32);
+        code.insert(code.end(), {0, 0, 1});
+        push_const32(code, 0, -1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler1_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(2);
+        push_const32(code, 0, 11);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler2_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(2);
+        push_const32(code, 0, 22);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t npe = pool.type(
+            "Ljava/lang/NullPointerException;",
+            "java/lang/NullPointerException");
+        const std::uint32_t arith = pool.type(
+            "Ljava/lang/ArithmeticException;",
+            "java/lang/ArithmeticException");
+        const std::uint32_t runtime = pool.type(
+            "Ljava/lang/RuntimeException;", "java/lang/RuntimeException");
+        pool.finish();
+        if (runtime_first) {
+            // Supertype first wins even though a subtype handler
+            // follows (first match, as in DEX catch lists).
+            add_try(prog, div_pc, handler1_pc, handler1_pc, runtime);
+            add_try(prog, div_pc, handler1_pc, handler2_pc, arith);
+        } else {
+            // Non-matching type is skipped, subtype matches.
+            add_try(prog, div_pc, handler1_pc, handler1_pc, npe);
+            add_try(prog, div_pc, handler1_pc, handler2_pc, arith);
+        }
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == (runtime_first ? 11 : 22));
+        CHECK(jni.state.last_raised_class ==
+              "java/lang/ArithmeticException");
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Try range is [start_pc, end_pc): a fault exactly at
+    // end_pc is not caught by that entry.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, 1);
+        push_const32(code, 1, 0);
+        const std::size_t div_pc = code.size();
+        code.push_back(shld::opcode::DIV_I32);
+        code.insert(code.end(), {0, 0, 1});
+        push_const32(code, 0, -1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(2);
+        push_const32(code, 0, 33);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(3, 0, code, false);
+        add_try(prog, 0, div_pc, handler_pc, kCatchAll);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kJniException);
+        CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+        CHECK(jni.state.last_thrown_class ==
+              "java/lang/ArithmeticException");
+        jni.env.ExceptionClear();
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // throw null -> NullPointerException; throw object ->
+    // move-exception yields the identical object.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::CONST_NULL);
+        code.push_back(1);
+        const std::size_t throw_pc = code.size();
+        code.push_back(shld::opcode::THROW);
+        code.push_back(1);
+        push_const32(code, 0, -1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(2);
+        push_const32(code, 0, 44);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t npe = pool.type(
+            "Ljava/lang/NullPointerException;",
+            "java/lang/NullPointerException");
+        pool.finish();
+        add_try(prog, throw_pc, handler_pc, handler_pc, npe);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 44);
+        CHECK(jni.state.last_raised_class ==
+              "java/lang/NullPointerException");
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(1);
+        push_u32_le(code, 0);
+        const std::size_t throw_pc = code.size();
+        code.push_back(shld::opcode::THROW);
+        code.push_back(1);
+        push_const32(code, 0, 0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(2);
+        const std::size_t if_pc = code.size();
+        code.push_back(shld::opcode::IF_OBJ);
+        code.insert(code.end(), {1, 2, shld::branch_condition::EQ});
+        push_i32_le(code, 0);
+        push_const32(code, 0, 0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t eq_pc = code.size();
+        push_const32(code, 0, 1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::int32_t rel = static_cast<std::int32_t>(eq_pc) -
+                                 static_cast<std::int32_t>(if_pc);
+        for (int i = 0; i < 4; ++i) {
+            code[if_pc + 4 + i] =
+                static_cast<std::uint8_t>((rel >> (8 * i)) & 0xff);
+        }
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("Lx/Boom;", "x/Boom");
+        pool.finish();
+        add_try(prog, throw_pc, handler_pc, handler_pc, kCatchAll);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 1);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Catch, rethrow, outer catch: same object both times.
+    // Without the outer entry the rethrow propagates uncaught.
+    for (bool outer : {true, false}) {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, 1);
+        push_const32(code, 1, 0);
+        const std::size_t div_pc = code.size();
+        code.push_back(shld::opcode::DIV_I32);
+        code.insert(code.end(), {0, 0, 1});
+        push_const32(code, 0, -1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t inner_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(2);
+        const std::size_t rethrow_pc = code.size();
+        code.push_back(shld::opcode::THROW);
+        code.push_back(2);
+        push_const32(code, 0, -2);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t outer_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(3);
+        const std::size_t if_pc = code.size();
+        code.push_back(shld::opcode::IF_OBJ);
+        code.insert(code.end(), {2, 3, shld::branch_condition::EQ});
+        push_i32_le(code, 0);
+        push_const32(code, 0, 0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t eq_pc = code.size();
+        push_const32(code, 0, 55);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::int32_t rel = static_cast<std::int32_t>(eq_pc) -
+                                 static_cast<std::int32_t>(if_pc);
+        for (int i = 0; i < 4; ++i) {
+            code[if_pc + 4 + i] =
+                static_cast<std::uint8_t>((rel >> (8 * i)) & 0xff);
+        }
+        auto prog = make_single_method_program(4, 0, code, false);
+        add_try(prog, div_pc, inner_pc, inner_pc, kCatchAll);
+        if (outer) {
+            add_try(prog, rethrow_pc, outer_pc, outer_pc, kCatchAll);
+            CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+                  shield::Status::kOk);
+            CHECK(res.i32_value == 55);
+            CHECK(jni.env.ExceptionCheck() == JNI_FALSE);
+        } else {
+            CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+                  shield::Status::kJniException);
+            CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+            CHECK(jni.state.last_thrown_class ==
+                  "java/lang/ArithmeticException");
+            CHECK(jni.state.last_thrown != nullptr);
+            jni.env.ExceptionClear();
+        }
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    return 0;
+}
+
+// Monitor semantics: reentrant enter/exit nesting, distinct
+// objects tracked separately, null monitor is a
+// NullPointerException, exiting a monitor not held is an
+// IllegalMonitorStateException, an exception inside the block
+// still allows the handler to exit, and returning while holding
+// releases the monitor instead of leaking it.
+int test_monitor_enter_exit_semantics() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+
+    // enter a, enter a, enter b, exit b, exit a, exit a
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(1);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(2);
+        push_u32_le(code, 0);
+        for (int reg : {1, 1, 2}) {
+            code.push_back(shld::opcode::MONITOR_ENTER);
+            code.push_back(static_cast<std::uint8_t>(reg));
+        }
+        for (int reg : {2, 1, 1}) {
+            code.push_back(shld::opcode::MONITOR_EXIT);
+            code.push_back(static_cast<std::uint8_t>(reg));
+        }
+        push_const32(code, 0, 1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("Lx/Lock;", "x/Lock");
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(jni.state.monitor_enter_objects.size() == 3);
+        CHECK(jni.state.monitor_exit_objects.size() == 3);
+        CHECK(jni.state.monitor_enter_objects[0] ==
+              jni.state.monitor_enter_objects[1]);
+        CHECK(jni.state.monitor_enter_objects[2] !=
+              jni.state.monitor_enter_objects[0]);
+        CHECK(jni.state.monitor_exit_objects[0] ==
+              jni.state.monitor_enter_objects[2]);
+        for (const auto& kv : jni.state.monitor_depths) {
+            CHECK(kv.second == 0);
+        }
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Null monitor and unbalanced exit, both typed and caught.
+    struct Case {
+        bool null_monitor;
+        const char* catch_name;
+        const char* raised_class;
+    };
+    const Case cases[] = {
+        {true, "java/lang/NullPointerException",
+         "java/lang/NullPointerException"},
+        {false, "java/lang/IllegalMonitorStateException",
+         "java/lang/IllegalMonitorStateException"},
+    };
+    for (const Case& c : cases) {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        if (c.null_monitor) {
+            code.push_back(shld::opcode::CONST_NULL);
+            code.push_back(1);
+        } else {
+            code.push_back(shld::opcode::NEW_INSTANCE);
+            code.push_back(1);
+            push_u32_le(code, 0);
+        }
+        const std::size_t fault_pc = code.size();
+        code.push_back(c.null_monitor ? shld::opcode::MONITOR_ENTER
+                                      : shld::opcode::MONITOR_EXIT);
+        code.push_back(1);
+        push_const32(code, 0, -1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(2);
+        push_const32(code, 0, 66);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("Lx/Lock;", "x/Lock");
+        const std::string catch_desc =
+            std::string("L") + c.catch_name + ";";
+        const std::uint32_t catch_type =
+            pool.type(catch_desc.c_str(), c.catch_name);
+        pool.finish();
+        add_try(prog, fault_pc, handler_pc, handler_pc, catch_type);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 66);
+        CHECK(jni.state.last_raised_class == c.raised_class);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Exception inside the monitor: handler exits, depth ends 0.
+    // Return while holding: cleanup exits exactly once.
+    for (bool fault_inside : {true, false}) {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(1);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::MONITOR_ENTER);
+        code.push_back(1);
+        const std::size_t fault_pc = code.size();
+        if (fault_inside) {
+            push_const32(code, 2, 1);
+            push_const32(code, 3, 0);
+            code.push_back(shld::opcode::DIV_I32);
+            code.insert(code.end(), {2, 2, 3});
+            code.push_back(shld::opcode::MONITOR_EXIT);
+            code.push_back(1);
+            push_const32(code, 0, -1);
+            code.push_back(shld::opcode::RETURN_32);
+            code.push_back(0);
+            const std::size_t handler_pc = code.size();
+            code.push_back(shld::opcode::MOVE_EXC);
+            code.push_back(4);
+            code.push_back(shld::opcode::MONITOR_EXIT);
+            code.push_back(1);
+            push_const32(code, 0, 77);
+            code.push_back(shld::opcode::RETURN_32);
+            code.push_back(0);
+            auto prog = make_single_method_program(5, 0, code, false);
+            PoolBuilder pool(prog);
+            pool.type("Lx/Lock;", "x/Lock");
+            pool.finish();
+            add_try(prog, fault_pc, handler_pc, handler_pc, kCatchAll);
+            CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+                  shield::Status::kOk);
+            CHECK(res.i32_value == 77);
+        } else {
+            push_const32(code, 0, 88);
+            code.push_back(shld::opcode::RETURN_32);
+            code.push_back(0);
+            auto prog = make_single_method_program(2, 0, code, false);
+            PoolBuilder pool(prog);
+            pool.type("Lx/Lock;", "x/Lock");
+            pool.finish();
+            CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+                  shield::Status::kOk);
+            CHECK(res.i32_value == 88);
+        }
+        CHECK(jni.state.monitor_enter_objects.size() == 1);
+        CHECK(jni.state.monitor_exit_objects.size() == 1);
+        CHECK(jni.state.monitor_exit_objects[0] ==
+              jni.state.monitor_enter_objects[0]);
+        for (const auto& kv : jni.state.monitor_depths) {
+            CHECK(kv.second == 0);
+        }
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    return 0;
+}
+
+// const-string identity: the same pool entry, two pool entries
+// with equal text, and repeated execution all yield the
+// identical interned object; different text yields a different
+// object (JLS string literal interning).
+int test_const_string_identity() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    shield::testing::MockJniHarness jni;
+
+    // v1 = "alpha" (entry 0), v2 = "alpha" (entry 1),
+    // v3 = "beta" (entry 2): mask bit0 v1==v2, bit1 v1!=v3.
+    {
+        std::vector<std::uint8_t> code;
+        push_const32(code, 4, 0);
+        for (int i = 0; i < 3; ++i) {
+            code.push_back(shld::opcode::CONST_STR);
+            code.push_back(static_cast<std::uint8_t>(1 + i));
+            push_u32_le(code, static_cast<std::uint32_t>(i));
+        }
+        auto emit_if_or = [&](std::uint8_t a, std::uint8_t b,
+                              std::uint8_t cond, std::int32_t bit) {
+            const std::size_t if_pc = code.size();
+            code.push_back(shld::opcode::IF_OBJ);
+            code.insert(code.end(), {a, b, cond});
+            push_i32_le(code, 0);
+            push_const32(code, 5, bit);
+            code.push_back(shld::opcode::OR_I32);
+            code.insert(code.end(), {4, 4, 5});
+            const std::size_t after = code.size();
+            const std::int32_t rel = static_cast<std::int32_t>(after) -
+                                     static_cast<std::int32_t>(if_pc);
+            for (int i = 0; i < 4; ++i) {
+                code[if_pc + 4 + i] =
+                    static_cast<std::uint8_t>((rel >> (8 * i)) & 0xff);
+            }
+        };
+        // Skip the OR when not identical / when identical.
+        emit_if_or(1, 2, shld::branch_condition::NE, 1);
+        emit_if_or(1, 3, shld::branch_condition::EQ, 2);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(4);
+        auto prog = make_single_method_program(6, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.string("alpha");
+        pool.string("alpha");
+        pool.string("beta");
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 3);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Identity is stable across executions of the same literal.
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::CONST_STR);
+        code.push_back(0);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::RETURN_OBJ);
+        code.push_back(0);
+        auto prog = make_single_method_program(1, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.string("alpha");
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        jobject first = res.obj_value;
+        CHECK(first != nullptr);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.obj_value == first);
+        jni.env.DeleteLocalRef(first);
+        jni.env.DeleteLocalRef(res.obj_value);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    return 0;
+}
+
+// Boolean normalization on every path that crosses the JNI
+// boundary: array get/put, field get/put (static and instance),
+// invoke argument and invoke return for the instance forms
+// (invoke-static return is covered earlier). A non-canonical
+// jboolean keeps only its low bit.
+int test_boolean_normalization_all_paths() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+
+    // aput-boolean raw 2 -> aget 0; raw 3 -> aget 1; and a
+    // non-canonical byte already in the array reads back masked.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 1, 2);
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.insert(code.end(), {0, 1});
+        push_u32_le(code, 0);                           // [Z
+        push_const32(code, 2, 2);
+        push_const32(code, 3, 0);
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::BOOL, 2, 0, 3});
+        push_const32(code, 2, 3);
+        push_const32(code, 3, 1);
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::BOOL, 2, 0, 3});
+        push_const32(code, 3, 0);
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::BOOL, 4, 0, 3});
+        push_const32(code, 3, 1);
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::BOOL, 5, 0, 3});
+        code.push_back(shld::opcode::ADD_I32);
+        code.insert(code.end(), {4, 4, 5});
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(4);
+        auto prog = make_single_method_program(6, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("[Z", "[Z");
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 1);  // 0 + 1
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Field get returns 2/3 -> 0/1; field put of raw 2/3 hands
+    // JNI 0/1. Static and instance forms.
+    for (bool is_static : {true, false}) {
+        shield::testing::MockJniHarness jni;
+        static jboolean field_value = 2;
+        static jboolean captured_put = 0xff;
+        field_value = 2;
+        captured_put = 0xff;
+        jni.jni_table.GetStaticBooleanField =
+            [](JNIEnv*, jclass, jfieldID) -> jboolean {
+            return field_value;
+        };
+        jni.jni_table.GetBooleanField =
+            [](JNIEnv*, jobject, jfieldID) -> jboolean {
+            return field_value;
+        };
+        jni.jni_table.SetStaticBooleanField =
+            [](JNIEnv*, jclass, jfieldID, jboolean v) {
+            captured_put = v;
+        };
+        jni.jni_table.SetBooleanField =
+            [](JNIEnv*, jobject, jfieldID, jboolean v) {
+            captured_put = v;
+        };
+        std::vector<std::uint8_t> code;
+        if (!is_static) {
+            code.push_back(shld::opcode::NEW_INSTANCE);
+            code.push_back(1);
+            push_u32_le(code, 0);
+        }
+        // get -> v0; put raw 3; return v0
+        code.push_back(is_static ? shld::opcode::SGET
+                                 : shld::opcode::IGET);
+        code.push_back(0);
+        if (!is_static) code.push_back(1);
+        push_u32_le(code, 0);
+        code.push_back(shld::value_kind::BOOL);
+        push_const32(code, 2, 3);
+        code.push_back(is_static ? shld::opcode::SPUT
+                                 : shld::opcode::IPUT);
+        code.push_back(2);
+        if (!is_static) code.push_back(1);
+        push_u32_le(code, 0);
+        code.push_back(shld::value_kind::BOOL);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t owner = pool.type("Lx/Flags;", "x/Flags");
+        pool.field(owner, "on", "Z", is_static ? 0x0001 : 0x0000,
+                   shld::value_kind::BOOL);
+        pool.finish();
+        field_value = 2;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 0);
+        CHECK(captured_put == JNI_TRUE);
+        field_value = 3;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 1);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Invoke return (virtual/direct/interface) 2/3 -> 0/1 and
+    // invoke argument raw 2 -> JNI_FALSE.
+    const std::uint8_t ops[] = {shld::opcode::INVOKE_VIRTUAL,
+                                shld::opcode::INVOKE_DIRECT,
+                                shld::opcode::INVOKE_INTERFACE};
+    for (std::uint8_t op : ops) {
+        shield::testing::MockJniHarness jni;
+        static jboolean ret_bool = 2;
+        static jboolean seen_arg = 0xff;
+        ret_bool = 2;
+        seen_arg = 0xff;
+        jni.jni_table.CallBooleanMethodA =
+            [](JNIEnv*, jobject, jmethodID,
+               const jvalue* args) -> jboolean {
+            seen_arg = args[0].z;
+            return ret_bool;
+        };
+        jni.jni_table.CallNonvirtualBooleanMethodA =
+            [](JNIEnv*, jobject, jclass, jmethodID,
+               const jvalue* args) -> jboolean {
+            seen_arg = args[0].z;
+            return ret_bool;
+        };
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(1);
+        push_u32_le(code, 0);
+        push_const32(code, 2, 2);                       // raw boolean
+        push_invoke(code, op, 0, {1, 2});
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t owner = pool.type("Lx/Flags;", "x/Flags");
+        pool.method(owner, "flip", "(Z)Z",
+                    op == shld::opcode::INVOKE_INTERFACE ? 0x0004 : 0,
+                    shld::value_kind::BOOL, {shld::value_kind::BOOL});
+        pool.finish();
+        ret_bool = 2;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 0);
+        CHECK(seen_arg == JNI_FALSE);
+        ret_bool = 3;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 1);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    return 0;
+}
+
+// Float/double bit patterns: signed zeros, infinities, NaN
+// production and comparison bias (cmpl/cmpg), saturating
+// float-to-integral casts, rounding on narrowing, and exact
+// payload preservation through array storage. NaN sign and
+// payload of arithmetic results are unspecified in JVMS, so
+// those are checked by class, not by exact bits.
+int test_float_double_bit_patterns() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    auto is_nan32 = [](std::uint32_t bits) {
+        return (bits & 0x7f800000u) == 0x7f800000u &&
+               (bits & 0x007fffffu) != 0;
+    };
+    auto is_nan64 = [](std::uint64_t bits) {
+        return (bits & 0x7ff0000000000000ull) ==
+                   0x7ff0000000000000ull &&
+               (bits & 0x000fffffffffffffull) != 0;
+    };
+
+    // Binary float ops on exact bit patterns.
+    struct BinCase {
+        std::uint8_t op;
+        std::uint32_t a;
+        std::uint32_t b;
+        std::uint32_t expected;  // ignored when expect_nan
+        bool expect_nan;
+    };
+    const std::uint32_t kPosZero = 0x00000000u;
+    const std::uint32_t kNegZero = 0x80000000u;
+    const std::uint32_t kPosInf = 0x7f800000u;
+    const std::uint32_t kNegInf = 0xff800000u;
+    const std::uint32_t kOne = 0x3f800000u;
+    const std::uint32_t kNegOne = 0xbf800000u;
+    const BinCase bin_cases[] = {
+        {shld::opcode::ADD_F32, kNegZero, kNegZero, kNegZero, false},
+        {shld::opcode::ADD_F32, kNegZero, kPosZero, kPosZero, false},
+        {shld::opcode::SUB_F32, kPosZero, kPosZero, kPosZero, false},
+        {shld::opcode::MUL_F32, kNegZero, kOne, kNegZero, false},
+        {shld::opcode::DIV_F32, kOne, kPosZero, kPosInf, false},
+        {shld::opcode::DIV_F32, kNegOne, kPosZero, kNegInf, false},
+        {shld::opcode::DIV_F32, kOne, kNegZero, kNegInf, false},
+        {shld::opcode::ADD_F32, kPosInf, kNegInf, 0, true},
+        {shld::opcode::DIV_F32, kPosZero, kPosZero, 0, true},
+        {shld::opcode::MUL_F32, kPosInf, kPosZero, 0, true},
+        // -5.5f rem 2.0f == -1.5f (truncating remainder)
+        {shld::opcode::REM_F32, 0xc0b00000u, 0x40000000u, 0xbfc00000u,
+         false},
+        {shld::opcode::REM_F32, 0x40b00000u, 0xc0000000u, 0x3fc00000u,
+         false},
+    };
+    for (const BinCase& c : bin_cases) {
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, static_cast<std::int32_t>(c.a));
+        push_const32(code, 1, static_cast<std::int32_t>(c.b));
+        code.push_back(c.op);
+        code.insert(code.end(), {2, 0, 1});
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(2);
+        auto prog = make_single_method_program(3, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) ==
+              shield::Status::kOk);
+        const std::uint32_t bits =
+            static_cast<std::uint32_t>(res.i32_value);
+        if (c.expect_nan) {
+            CHECK(is_nan32(bits));
+        } else {
+            CHECK(bits == c.expected);
+        }
+    }
+
+    // Double division by signed zero and NaN production.
+    {
+        std::vector<std::uint8_t> code;
+        push_const64(code, 0, 0x3ff0000000000000ull);   // 1.0
+        push_const64(code, 1, 0x8000000000000000ull);   // -0.0
+        code.push_back(shld::opcode::DIV_F64);
+        code.insert(code.end(), {2, 0, 1});
+        code.push_back(shld::opcode::RETURN_64);
+        code.push_back(2);
+        auto prog = make_single_method_program(3, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) ==
+              shield::Status::kOk);
+        CHECK(static_cast<std::uint64_t>(res.i64_value) ==
+              0xfff0000000000000ull);                   // -inf
+    }
+    {
+        std::vector<std::uint8_t> code;
+        push_const64(code, 0, 0x7ff0000000000000ull);   // +inf
+        push_const64(code, 1, 0x7ff0000000000000ull);
+        code.push_back(shld::opcode::SUB_F64);
+        code.insert(code.end(), {2, 0, 1});
+        code.push_back(shld::opcode::RETURN_64);
+        code.push_back(2);
+        auto prog = make_single_method_program(3, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) ==
+              shield::Status::kOk);
+        CHECK(is_nan64(static_cast<std::uint64_t>(res.i64_value)));
+    }
+
+    // cmp-float/double bias with NaN on either side, signed
+    // zeros equal, infinity above the largest finite value.
+    struct CmpCase {
+        std::uint8_t kind;
+        std::uint64_t a;
+        std::uint64_t b;
+        bool wide;
+        std::int32_t expected;
+    };
+    const CmpCase cmp_cases[] = {
+        {shld::cmp_kind::FLOAT_GT, 0x7fc00000u, kOne, false, 1},
+        {shld::cmp_kind::FLOAT_LT, 0x7fc00000u, kOne, false, -1},
+        {shld::cmp_kind::FLOAT_GT, kOne, 0xffc00000u, false, 1},
+        {shld::cmp_kind::FLOAT_LT, kOne, 0xffc00000u, false, -1},
+        {shld::cmp_kind::FLOAT_GT, kNegZero, kPosZero, false, 0},
+        {shld::cmp_kind::FLOAT_LT, kNegZero, kPosZero, false, 0},
+        {shld::cmp_kind::FLOAT_GT, kPosInf, 0x7f7fffffu, false, 1},
+        {shld::cmp_kind::DOUBLE_GT, 0x7ff8000000000000ull,
+         0x3ff0000000000000ull, true, 1},
+        {shld::cmp_kind::DOUBLE_LT, 0x7ff8000000000000ull,
+         0x3ff0000000000000ull, true, -1},
+        {shld::cmp_kind::DOUBLE_GT, 0x8000000000000000ull, 0, true,
+         0},
+        {shld::cmp_kind::LONG, 0xffffffffffffffffull, 0, true, -1},
+        {shld::cmp_kind::LONG, 0x7fffffffffffffffull,
+         0x8000000000000000ull, true, 1},
+    };
+    for (const CmpCase& c : cmp_cases) {
+        std::vector<std::uint8_t> code;
+        if (c.wide) {
+            push_const64(code, 0, c.a);
+            push_const64(code, 1, c.b);
+        } else {
+            push_const32(code, 0, static_cast<std::int32_t>(c.a));
+            push_const32(code, 1, static_cast<std::int32_t>(c.b));
+        }
+        code.push_back(shld::opcode::CMP_WIDE);
+        code.insert(code.end(), {2, 0, 1, c.kind});
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(2);
+        auto prog = make_single_method_program(3, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == c.expected);
+    }
+
+    // Saturating and rounding casts.
+    struct CastCase {
+        std::uint8_t sub;
+        std::uint64_t in;
+        bool wide_in;
+        std::uint64_t expected;
+        bool wide_out;
+        bool expect_nan32;
+    };
+    const CastCase cast_cases[] = {
+        {shld::cast_op::FLOAT_TO_INT, kPosInf, false, 0x7fffffffu,
+         false, false},
+        {shld::cast_op::FLOAT_TO_INT, kNegInf, false, 0x80000000u,
+         false, false},
+        {shld::cast_op::DOUBLE_TO_LONG, 0x7ff0000000000000ull, true,
+         0x7fffffffffffffffull, true, false},
+        {shld::cast_op::DOUBLE_TO_LONG, 0xfff0000000000000ull, true,
+         0x8000000000000000ull, true, false},
+        {shld::cast_op::DOUBLE_TO_LONG, 0x7ff8000000000000ull, true,
+         0, true, false},
+        // 1e300 narrows to +inf; -1e300 to -inf.
+        {shld::cast_op::DOUBLE_TO_FLOAT, 0x7e37e43c8800759cull, true,
+         kPosInf, false, false},
+        {shld::cast_op::DOUBLE_TO_FLOAT, 0xfe37e43c8800759cull, true,
+         kNegInf, false, false},
+        // NaN stays NaN through narrowing and widening.
+        {shld::cast_op::DOUBLE_TO_FLOAT, 0x7ff8000000000001ull, true,
+         0, false, true},
+        // 16777217 rounds to 16777216f (ties-to-even spacing 2).
+        {shld::cast_op::INT_TO_FLOAT, 16777217u, false, 0x4b800000u,
+         false, false},
+        // -0.0f widens to -0.0; checked via wide_out bits below.
+        {shld::cast_op::FLOAT_TO_DOUBLE, kNegZero, false,
+         0x8000000000000000ull, true, false},
+        // Truncation toward zero: -1.5f -> -1.
+        {shld::cast_op::FLOAT_TO_INT, 0xbfc00000u, false, 0xffffffffu,
+         false, false},
+    };
+    for (const CastCase& c : cast_cases) {
+        std::vector<std::uint8_t> code;
+        if (c.wide_in) {
+            push_const64(code, 0, c.in);
+        } else {
+            push_const32(code, 0, static_cast<std::int32_t>(c.in));
+        }
+        code.push_back(shld::opcode::CAST_NUM);
+        code.insert(code.end(), {1, 0, c.sub});
+        code.push_back(c.wide_out ? shld::opcode::RETURN_64
+                                  : shld::opcode::RETURN_32);
+        code.push_back(1);
+        auto prog = make_single_method_program(2, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) ==
+              shield::Status::kOk);
+        if (c.expect_nan32) {
+            CHECK(is_nan32(static_cast<std::uint32_t>(res.i32_value)));
+        } else if (c.wide_out) {
+            CHECK(static_cast<std::uint64_t>(res.i64_value) ==
+                  c.expected);
+        } else {
+            CHECK(static_cast<std::uint32_t>(res.i32_value) ==
+                  static_cast<std::uint32_t>(c.expected));
+        }
+    }
+
+    // Negation flips only the sign bit for zero and infinity.
+    for (std::uint32_t in : {kPosZero, kNegZero, kPosInf, kNegInf}) {
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, static_cast<std::int32_t>(in));
+        code.push_back(shld::opcode::UNARY_OP);
+        code.insert(code.end(), {1, 0, shld::unary_op::NEG_FLOAT});
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(1);
+        auto prog = make_single_method_program(2, 0, code, false);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res) ==
+              shield::Status::kOk);
+        CHECK(static_cast<std::uint32_t>(res.i32_value) ==
+              (in ^ 0x80000000u));
+    }
+
+    // NaN payloads survive array storage exactly (region copy),
+    // for both float and double components.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 1, 1);
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.insert(code.end(), {0, 1});
+        push_u32_le(code, 0);                           // [F
+        push_const32(code, 2, 0x7fc00001);
+        push_const32(code, 3, 0);
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::INT, 2, 0, 3});
+        push_const32(code, 2, 0);
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::INT, 2, 0, 3});
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(2);
+        auto prog = make_single_method_program(4, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("[F", "[F");
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(static_cast<std::uint32_t>(res.i32_value) ==
+              0x7fc00001u);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        push_const32(code, 1, 1);
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.insert(code.end(), {0, 1});
+        push_u32_le(code, 0);                           // [D
+        push_const64(code, 2, 0x7ff8000000000001ull);
+        push_const32(code, 3, 0);
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::LONG, 2, 0, 3});
+        push_const64(code, 2, 0);
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::LONG, 2, 0, 3});
+        code.push_back(shld::opcode::RETURN_64);
+        code.push_back(2);
+        auto prog = make_single_method_program(4, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.type("[D", "[D");
+        pool.finish();
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(static_cast<std::uint64_t>(res.i64_value) ==
+              0x7ff8000000000001ull);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+    return 0;
+}
+
 int main() {
     if (test_wrapping_arithmetic_and_conditions() != 0) {
         return 1;
@@ -1214,6 +2862,33 @@ int main() {
         return 1;
     }
     if (test_array_access_dispatches_by_component_type() != 0) {
+        return 1;
+    }
+    if (test_object_array_and_bounds_exceptions() != 0) {
+        return 1;
+    }
+    if (test_filled_new_array_equivalence() != 0) {
+        return 1;
+    }
+    if (test_invoke_virtual_direct_interface_dispatch() != 0) {
+        return 1;
+    }
+    if (test_invoke_consecutive_wide_args_range_style() != 0) {
+        return 1;
+    }
+    if (test_exception_typed_catch_rethrow_and_throw_null() != 0) {
+        return 1;
+    }
+    if (test_monitor_enter_exit_semantics() != 0) {
+        return 1;
+    }
+    if (test_const_string_identity() != 0) {
+        return 1;
+    }
+    if (test_boolean_normalization_all_paths() != 0) {
+        return 1;
+    }
+    if (test_float_double_bit_patterns() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";

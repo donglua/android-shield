@@ -29,6 +29,18 @@ struct MockObjectArray : _jobjectArray {
     std::vector<jobject> elements;
 };
 
+struct MockStringObject : _jstring {
+    std::string text;
+    explicit MockStringObject(std::string t) : text(std::move(t)) {}
+};
+
+struct MockThrowable : _jthrowable {
+    std::string class_name;
+    std::string message;
+    MockThrowable(std::string c, std::string m)
+        : class_name(std::move(c)), message(std::move(m)) {}
+};
+
 struct MockPrimArray : _jobjectArray {
     std::vector<jobject> elements;
     std::vector<std::uint8_t> bytes;
@@ -67,6 +79,22 @@ struct MockJniState {
     std::string last_nonvirtual_owner;
     std::unordered_set<std::string> interface_classes;
     std::unordered_map<std::string, std::string> superclass_by_name;
+    // Typed-exception modelling: the pending throwable object and
+    // the class of every throwable/string the mock created, so
+    // IsInstanceOf can answer catch-type questions the way a VM
+    // would instead of matching everything.
+    jobject exception_object = nullptr;
+    jobject last_thrown = nullptr;
+    std::string last_thrown_class;
+    std::string last_raised_class;
+    std::string last_raised_message;
+    std::unordered_map<const void*, std::string> object_class_names;
+    // String.intern() canonical table, keyed by text.
+    std::unordered_map<std::string, jobject> interned_strings;
+    // Monitor modelling: per-object depth plus entry/exit logs.
+    std::unordered_map<const void*, int> monitor_depths;
+    std::vector<jobject> monitor_enter_objects;
+    std::vector<jobject> monitor_exit_objects;
 };
 
 inline MockJniState*& mock_state_slot() noexcept {
@@ -131,18 +159,94 @@ inline jclass get_superclass(JNIEnv* /*env*/, jclass clazz) {
     return find_class(nullptr, super_name.c_str());
 }
 
-inline jint throw_new(JNIEnv* /*env*/, jclass clazz, const char* message) {
+// Superclass of `name` in the mock hierarchy: explicit entries
+// win, well-known JDK exception types chain to Throwable, and
+// anything else is a direct Object subclass.
+inline std::string mock_superclass_name(const std::string& name) {
     auto* st = mock_state_slot();
+    const auto it = st->superclass_by_name.find(name);
+    if (it != st->superclass_by_name.end()) {
+        return it->second;
+    }
+    static const std::unordered_map<std::string, std::string> kKnown = {
+        {"java/lang/Throwable", "java/lang/Object"},
+        {"java/lang/Exception", "java/lang/Throwable"},
+        {"java/lang/Error", "java/lang/Throwable"},
+        {"java/lang/RuntimeException", "java/lang/Exception"},
+        {"java/lang/ArithmeticException", "java/lang/RuntimeException"},
+        {"java/lang/NullPointerException", "java/lang/RuntimeException"},
+        {"java/lang/ClassCastException", "java/lang/RuntimeException"},
+        {"java/lang/IllegalMonitorStateException",
+         "java/lang/RuntimeException"},
+        {"java/lang/IndexOutOfBoundsException",
+         "java/lang/RuntimeException"},
+        {"java/lang/ArrayIndexOutOfBoundsException",
+         "java/lang/IndexOutOfBoundsException"},
+        {"java/lang/NegativeArraySizeException",
+         "java/lang/RuntimeException"},
+        {"java/lang/LinkageError", "java/lang/Error"},
+        {"java/lang/NoClassDefFoundError", "java/lang/LinkageError"},
+        {"java/lang/String", "java/lang/Object"},
+        {"java/lang/Class", "java/lang/Object"},
+    };
+    const auto known = kKnown.find(name);
+    if (known != kKnown.end()) {
+        return known->second;
+    }
+    return name == "java/lang/Object" ? std::string() : "java/lang/Object";
+}
+
+inline bool mock_is_subclass(const std::string& name,
+                             const std::string& target) {
+    std::string current = name;
+    for (int depth = 0; depth < 64 && !current.empty(); ++depth) {
+        if (current == target) {
+            return true;
+        }
+        current = mock_superclass_name(current);
+    }
+    return false;
+}
+
+// Create a typed throwable as the pending exception. A pending
+// exception is not itself a local reference; ExceptionOccurred
+// mints one for the caller, as in JNI.
+inline jobject raise_typed(const std::string& class_name,
+                           const std::string& message) {
+    auto* st = mock_state_slot();
+    auto thrown = std::make_shared<MockThrowable>(class_name, message);
+    jobject ptr = thrown.get();
+    {
+        std::lock_guard<std::mutex> lock(st->mutex);
+        st->object_class_names[ptr] = class_name;
+        st->owned_objects.push_back(std::move(thrown));
+    }
     st->has_exception = true;
+    st->exception_object = ptr;
+    st->exception_class = class_name;
+    st->exception_message = message;
+    st->last_raised_class = class_name;
+    st->last_raised_message = message;
+    return ptr;
+}
+
+inline jint throw_new(JNIEnv* /*env*/, jclass clazz, const char* message) {
     auto* mock_cls = static_cast<MockClassObject*>(clazz);
-    st->exception_class = mock_cls != nullptr ? mock_cls->name : "";
-    st->exception_message = message != nullptr ? message : "";
+    raise_typed(mock_cls != nullptr ? mock_cls->name : "",
+                message != nullptr ? message : "");
     return 0;
 }
 
 inline jthrowable exception_occurred(JNIEnv* /*env*/) {
     auto* st = mock_state_slot();
-    return st->has_exception ? dummy_throwable() : nullptr;
+    if (!st->has_exception) {
+        return nullptr;
+    }
+    ++st->live_local_refs;
+    ++st->total_local_refs_created;
+    return st->exception_object != nullptr
+               ? static_cast<jthrowable>(st->exception_object)
+               : dummy_throwable();
 }
 
 inline jboolean exception_check(JNIEnv* /*env*/) {
@@ -152,6 +256,7 @@ inline jboolean exception_check(JNIEnv* /*env*/) {
 inline void exception_clear(JNIEnv* /*env*/) {
     auto* st = mock_state_slot();
     st->has_exception = false;
+    st->exception_object = nullptr;
     st->exception_class.clear();
     st->exception_message.clear();
 }
@@ -279,11 +384,9 @@ inline jsize get_array_length(JNIEnv* /*env*/, jarray array) {
 }
 
 inline jobject get_object_array_element(JNIEnv* /*env*/, jobjectArray array, jsize index) {
-    auto* st = mock_state_slot();
     if (array == nullptr || index < 0 ||
         static_cast<std::size_t>(index) >= static_cast<MockObjectArray*>(array)->elements.size()) {
-        st->has_exception = true;
-        st->exception_class = "java/lang/ArrayIndexOutOfBoundsException";
+        raise_typed("java/lang/ArrayIndexOutOfBoundsException", "");
         return nullptr;
     }
     jobject elem = static_cast<MockObjectArray*>(array)->elements[static_cast<std::size_t>(index)];
@@ -368,7 +471,17 @@ public:
         jni_table.GetArrayLength = detail::get_array_length;
         jni_table.GetObjectArrayElement = detail::get_object_array_element;
         jni_table.RegisterNatives = detail::register_natives;
-        jni_table.Throw = [](JNIEnv*, jthrowable) -> jint { mock_state_slot()->has_exception = true; return 0; };
+        jni_table.Throw = [](JNIEnv*, jthrowable t) -> jint {
+            auto* st = mock_state_slot();
+            st->has_exception = true;
+            st->exception_object = t;
+            st->last_thrown = t;
+            const auto it = st->object_class_names.find(t);
+            st->last_thrown_class =
+                it != st->object_class_names.end() ? it->second : "";
+            st->exception_class = st->last_thrown_class;
+            return 0;
+        };
         jni_table.IsInstanceOf = [](JNIEnv*, jobject obj, jclass cls) -> jboolean {
             if (obj == nullptr) return JNI_FALSE;
             auto* mock_cls = static_cast<MockClassObject*>(cls);
@@ -381,6 +494,15 @@ public:
                 }
                 return JNI_FALSE;
             }
+            auto* st = mock_state_slot();
+            const auto known = st->object_class_names.find(obj);
+            if (known != st->object_class_names.end() &&
+                mock_cls != nullptr) {
+                return detail::mock_is_subclass(known->second,
+                                                mock_cls->name)
+                           ? JNI_TRUE
+                           : JNI_FALSE;
+            }
             return JNI_TRUE;
         };
         jni_table.GetObjectClass = [](JNIEnv* env, jobject) -> jclass { return detail::find_class(env, "java/lang/Object"); };
@@ -389,7 +511,20 @@ public:
         jni_table.GetStaticMethodID = [](JNIEnv*, jclass, const char*, const char*) -> jmethodID { ++mock_state_slot()->get_static_method_id_calls; static int tag = 3; return reinterpret_cast<_jmethodID*>(&tag); };
         jni_table.GetFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { ++mock_state_slot()->get_field_id_calls; static int tag = 4; return reinterpret_cast<_jfieldID*>(&tag); };
         jni_table.GetStaticFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { ++mock_state_slot()->get_static_field_id_calls; static int tag = 5; return reinterpret_cast<_jfieldID*>(&tag); };
-        jni_table.NewStringUTF = [](JNIEnv*, const char*) -> jstring { return static_cast<jstring>(detail::make_owned_object()); };
+        jni_table.NewStringUTF = [](JNIEnv*, const char* text) -> jstring {
+            auto* st = mock_state_slot();
+            auto str = std::make_shared<MockStringObject>(
+                text != nullptr ? text : "");
+            jstring ptr = str.get();
+            {
+                std::lock_guard<std::mutex> lock(st->mutex);
+                st->object_class_names[ptr] = "java/lang/String";
+                st->owned_objects.push_back(std::move(str));
+            }
+            ++st->live_local_refs;
+            ++st->total_local_refs_created;
+            return ptr;
+        };
         jni_table.NewObjectArray = [](JNIEnv*, jsize length, jclass, jobject) -> jobjectArray { return detail::make_mock_array(length, 0, 'L'); };
         jni_table.SetObjectArrayElement = [](JNIEnv*, jobjectArray array, jsize index, jobject value) {
             auto* arr = static_cast<MockObjectArray*>(array);
@@ -405,8 +540,25 @@ public:
                        : nullptr;
         };
         jni_table.ReleasePrimitiveArrayCritical = [](JNIEnv*, jarray, void*, jint) {};
-        jni_table.MonitorEnter = [](JNIEnv*, jobject) -> jint { return 0; };
-        jni_table.MonitorExit = [](JNIEnv*, jobject) -> jint { return 0; };
+        jni_table.MonitorEnter = [](JNIEnv*, jobject obj) -> jint {
+            auto* st = mock_state_slot();
+            ++st->monitor_depths[obj];
+            st->monitor_enter_objects.push_back(obj);
+            return 0;
+        };
+        jni_table.MonitorExit = [](JNIEnv*, jobject obj) -> jint {
+            auto* st = mock_state_slot();
+            const auto it = st->monitor_depths.find(obj);
+            if (it == st->monitor_depths.end() || it->second <= 0) {
+                // Exiting a monitor the thread does not hold.
+                detail::raise_typed(
+                    "java/lang/IllegalMonitorStateException", "");
+                return -1;
+            }
+            --it->second;
+            st->monitor_exit_objects.push_back(obj);
+            return 0;
+        };
         jni_table.GetByteArrayRegion = [](JNIEnv*, jbyteArray array, jsize start, jsize len, jbyte* buf) {
             auto* arr = reinterpret_cast<MockPrimArray*>(array);
             if (arr != nullptr && buf != nullptr && start >= 0 && len >= 0 &&
@@ -454,9 +606,18 @@ public:
         jni_table.CallStaticDoubleMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jdouble { return jdouble{}; };
         jni_table.CallNonvirtualDoubleMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jdouble { return obj != nullptr ? static_cast<jdouble>(static_cast<MockIntObject*>(obj)->value) : jdouble{}; };
         jni_table.CallObjectMethodA = [](JNIEnv*, jobject obj, jmethodID method_id, const jvalue*) -> jobject {
-            // String.intern(): canonical form is the receiver in
-            // the mock heap; identity is then cache-driven.
+            // String.intern(): equal texts canonicalize to one
+            // object, as in a real VM, so identity comparisons
+            // between separately created literals hold.
             if (method_id == intern_method_id()) {
+                auto* st = mock_state_slot();
+                auto* str = static_cast<MockStringObject*>(obj);
+                const std::string text = str != nullptr ? str->text : "";
+                const auto it = st->interned_strings.find(text);
+                if (it != st->interned_strings.end()) {
+                    return detail::new_local_ref(nullptr, it->second);
+                }
+                st->interned_strings.emplace(text, obj);
                 return detail::new_local_ref(nullptr, obj);
             }
             return nullptr;
