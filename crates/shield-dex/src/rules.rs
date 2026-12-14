@@ -836,6 +836,19 @@ impl AutoExcludeIndex {
     }
 }
 
+/// AndroidX package prefix. AndroidX library code is a built-in
+/// exclusion at the same level as Compose: framework-adjacent
+/// library internals (lifecycle, fragment, appcompat, core, and
+/// the Compose packages under it) stay plain DEX and are never
+/// virtualized, regardless of scope or explicit include rules.
+pub const ANDROIDX_PACKAGE_PREFIX: &str = "androidx.";
+
+/// Does a dotted class name belong to an AndroidX library package
+/// (`androidx.*`)? Accepts descriptors and dotted names.
+pub fn is_androidx_class_name(class_name: &str) -> bool {
+    normalize_class_name(class_name).starts_with(ANDROIDX_PACKAGE_PREFIX)
+}
+
 /// Jetpack Compose runtime package prefix. Compose UI code is a
 /// built-in exclusion (compatibility matrix §3): restartable
 /// composables, slot-table state reads/writes, and the dense
@@ -906,7 +919,14 @@ pub fn is_compose_method(class_name: &str, params: &str, composable_annotated: b
 pub struct SelectionOutcome {
     pub selected: Vec<SelectedMethod>,
     /// Methods that matched rules (and were not excluded by user
-    /// rules) but were kept plain by the built-in Compose exclusion.
+    /// rules) but were kept plain by the built-in AndroidX
+    /// exclusion (`androidx.*`, including the Compose packages).
+    pub androidx_excluded: usize,
+    /// Methods that matched rules (and were not excluded by user
+    /// rules) but were kept plain by the built-in Compose
+    /// exclusion. AndroidX-package methods are counted in
+    /// `androidx_excluded` instead, so this covers business
+    /// `@Composable` code outside `androidx.*`.
     pub compose_excluded: usize,
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion.
@@ -1004,10 +1024,12 @@ pub fn select_methods_with_stats(
 /// Precedence:
 /// 1. Built-in runtime exclusion (`com.shield.rt.*`) — always plain.
 /// 2. User `exclude` rules — always excluded.
-/// 3. Built-in Compose exclusion — always plain (`compose_excluded`).
-/// 4. Optional `auto_exclude` (`scope: core`) — skipped unless the
+/// 3. Built-in AndroidX exclusion (`androidx.*`) — always plain
+///    (`androidx_excluded`), explicit include does not override.
+/// 4. Built-in Compose exclusion — always plain (`compose_excluded`).
+/// 5. Optional `auto_exclude` (`scope: core`) — skipped unless the
 ///    method was explicitly marked by an annotation rule (`via_annotation`).
-/// 5. `(annotations ∪ include)` selection.
+/// 6. `(annotations ∪ include)` selection.
 pub fn select_methods_with_options(
     dex: &DexFile,
     rules: &RuleSet,
@@ -1017,6 +1039,7 @@ pub fn select_methods_with_options(
     let (annotation_hits, annotation_rule_hits) = annotation_method_hits_with_counts(dex, rules);
     let composable_hits = composable_annotation_hits(dex);
     let mut selected = Vec::new();
+    let mut androidx_excluded = 0usize;
     let mut compose_excluded = 0usize;
     let mut auto_excluded = 0usize;
     let mut include_hits = vec![0usize; rules.include.len()];
@@ -1134,6 +1157,14 @@ pub fn select_methods_with_options(
             if !included || excluded {
                 continue;
             }
+            let androidx = is_androidx_class_name(&class_name)
+                || original_class
+                    .as_deref()
+                    .is_some_and(is_androidx_class_name);
+            if androidx {
+                androidx_excluded += 1;
+                continue;
+            }
             let compose = is_compose_method(
                 &class_name,
                 &params,
@@ -1167,6 +1198,7 @@ pub fn select_methods_with_options(
     }
     SelectionOutcome {
         selected,
+        androidx_excluded,
         compose_excluded,
         auto_excluded,
         include_hits,
@@ -2421,5 +2453,48 @@ com.example.Unrenamed -> com.example.Unrenamed:
         assert_eq!(out.include_hits, vec![3, 0]);
         assert_eq!(out.exclude_hits, vec![1]);
         assert_eq!(out.annotation_rule_hits, vec![0]);
+    }
+
+    #[test]
+    fn androidx_methods_excluded_even_with_explicit_include() {
+        assert!(is_androidx_class_name("androidx.core.app.ActivityCompat"));
+        assert!(is_androidx_class_name(
+            "Landroidx/fragment/app/FragmentActivity;"
+        ));
+        assert!(is_androidx_class_name("androidx.compose.runtime.Composer"));
+        assert!(!is_androidx_class_name("com.example.androidx.Helper"));
+        assert!(!is_androidx_class_name("androidxexample.Helper"));
+
+        // Explicit include of the AndroidX package does not override
+        // the built-in exclusion; methods count as androidx_excluded,
+        // not compose_excluded, even for Compose packages.
+        let mut dex = fixture_dex();
+        dex.strings[0].value = "Landroidx/core/app/ActivityCompat;".to_string();
+        let rules = RuleSet::parse(&[], &["androidx.*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.androidx_excluded, 3);
+        assert_eq!(outcome.compose_excluded, 0);
+
+        let mut dex = fixture_dex();
+        dex.strings[0].value = "Landroidx/compose/material3/ButtonKt;".to_string();
+        let rules = RuleSet::parse(&[], &["androidx.compose.*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.androidx_excluded, 3);
+        assert_eq!(outcome.compose_excluded, 0);
+
+        // User exclude takes counting precedence, as with Compose.
+        let rules = RuleSet::parse(
+            &[],
+            &["androidx.*"],
+            &["androidx.core.app.ActivityCompat#a(*)"],
+        )
+        .unwrap();
+        let mut dex = fixture_dex();
+        dex.strings[0].value = "Landroidx/core/app/ActivityCompat;".to_string();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.androidx_excluded, 2);
     }
 }

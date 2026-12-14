@@ -124,8 +124,12 @@ pub struct DexCoverage {
     /// Defined methods no rule selected (rule-excluded or
     /// outside the include scope); they stay plain DEX.
     pub not_selected_methods: usize,
-    /// Rule-matched methods kept plain by the built-in Compose
+    /// Rule-matched methods kept plain by the built-in AndroidX
     /// exclusion (subset of `not_selected_methods`).
+    pub androidx_excluded_methods: usize,
+    /// Rule-matched methods kept plain by the built-in Compose
+    /// exclusion (subset of `not_selected_methods`); AndroidX
+    /// packages count under `androidx_excluded_methods` instead.
     pub compose_excluded_methods: usize,
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion (subset of `not_selected_methods`).
@@ -162,8 +166,12 @@ pub struct CoverageReport {
     pub protected_methods: usize,
     pub skipped_methods: usize,
     pub not_selected_methods: usize,
-    /// Rule-matched methods kept plain by the built-in Compose
+    /// Rule-matched methods kept plain by the built-in AndroidX
     /// exclusion (subset of `not_selected_methods`).
+    pub androidx_excluded_methods: usize,
+    /// Rule-matched methods kept plain by the built-in Compose
+    /// exclusion (subset of `not_selected_methods`); AndroidX
+    /// packages count under `androidx_excluded_methods` instead.
     pub compose_excluded_methods: usize,
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion (subset of `not_selected_methods`).
@@ -913,6 +921,7 @@ pub fn protect(
         })
         .collect();
     let mut dex_selected: Vec<usize> = vec![0; dex_files.len()];
+    let mut dex_androidx_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_compose_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_auto_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut total_include_hits = vec![0usize; effective.rules.include.len()];
@@ -934,6 +943,7 @@ pub fn protect(
                 options.r8_mapping,
                 auto_exclude.as_ref(),
             );
+            dex_androidx_excluded[dex_index] = outcome.androidx_excluded;
             dex_compose_excluded[dex_index] = outcome.compose_excluded;
             dex_auto_excluded[dex_index] = outcome.auto_excluded;
             for (slot, count) in total_include_hits
@@ -1551,6 +1561,7 @@ pub fn protect(
         &dex_names,
         &dex_totals,
         &dex_selected,
+        &dex_androidx_excluded,
         &dex_compose_excluded,
         &dex_auto_excluded,
         &report,
@@ -1592,6 +1603,7 @@ fn build_coverage(
     dex_names: &[String],
     dex_totals: &[usize],
     dex_selected: &[usize],
+    dex_androidx_excluded: &[usize],
     dex_compose_excluded: &[usize],
     dex_auto_excluded: &[usize],
     report: &ProtectReport,
@@ -1614,6 +1626,7 @@ fn build_coverage(
                 .filter(|m| &m.dex_entry == name)
                 .count(),
             not_selected_methods: 0,
+            androidx_excluded_methods: dex_androidx_excluded.get(i).copied().unwrap_or(0),
             compose_excluded_methods: dex_compose_excluded.get(i).copied().unwrap_or(0),
             auto_excluded_methods: dex_auto_excluded.get(i).copied().unwrap_or(0),
             extracted_dex: report
@@ -1667,6 +1680,7 @@ fn build_coverage(
         protected_methods: report.protected.len(),
         skipped_methods: report.skipped.len(),
         not_selected_methods: per_dex.iter().map(|d| d.not_selected_methods).sum(),
+        androidx_excluded_methods: per_dex.iter().map(|d| d.androidx_excluded_methods).sum(),
         compose_excluded_methods: per_dex.iter().map(|d| d.compose_excluded_methods).sum(),
         auto_excluded_methods: per_dex.iter().map(|d| d.auto_excluded_methods).sum(),
         extracted_methods: per_dex.iter().map(|d| d.extracted_methods).sum(),
@@ -1681,9 +1695,9 @@ fn build_coverage(
 /// selection scope is explainable without opening `report.json`.
 pub fn rules_summary(report: &ProtectReport) -> String {
     let builtin = if report.scope == "core" {
-        " (built-in: runtime, compose, UI inheritance, generated)"
+        " (built-in: runtime, androidx, compose, UI inheritance, generated)"
     } else {
-        " (built-in: runtime, compose)"
+        " (built-in: runtime, androidx, compose)"
     };
     format!(
         "rules ({}, scope={}): include [{}]\nrules ({}, scope={}): exclude [{}]{}\n",
@@ -1708,7 +1722,7 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         .map(|r| format!("{} {}", r.reason, r.count))
         .collect();
     format!(
-        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), extracted {} ({:.1}%), plaintext {} ({:.1}%), skipped {}, not selected {} (compose excluded {}, auto excluded {}){}\n",
+        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), extracted {} ({:.1}%), plaintext {} ({:.1}%), skipped {}, not selected {} (androidx excluded {}, compose excluded {}, auto excluded {}){}\n",
         cov.protected_methods,
         cov.total_methods,
         cov.protected_percent_of_total(),
@@ -1720,6 +1734,7 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         cov.plaintext_percent_of_total(),
         cov.skipped_methods,
         cov.not_selected_methods,
+        cov.androidx_excluded_methods,
         cov.compose_excluded_methods,
         cov.auto_excluded_methods,
         if top.is_empty() {
@@ -1914,13 +1929,14 @@ fn coverage_json(cov: &CoverageReport) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
+                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
                 json_escape(&d.dex_entry),
                 d.total_methods,
                 d.selected_methods,
                 d.protected_methods,
                 d.skipped_methods,
                 d.not_selected_methods,
+                d.androidx_excluded_methods,
                 d.compose_excluded_methods,
                 d.auto_excluded_methods,
                 d.extracted_dex,
@@ -1933,12 +1949,13 @@ fn coverage_json(cov: &CoverageReport) -> String {
         })
         .collect();
     format!(
-        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
+        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
         cov.total_methods,
         cov.selected_methods,
         cov.protected_methods,
         cov.skipped_methods,
         cov.not_selected_methods,
+        cov.androidx_excluded_methods,
         cov.compose_excluded_methods,
         cov.auto_excluded_methods,
         cov.extracted_methods,
