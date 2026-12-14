@@ -779,6 +779,132 @@ int test_capacity_floor_bounds_entries() {
     return 0;
 }
 
+int test_app_loader_fallback_cnf_becomes_ncdfe() {
+    shield::testing::MockJniHarness jni;
+    jobject loader = jni.make_object();
+    shield::runtime::set_app_class_loader(&jni.env, loader);
+    std::size_t optional_find_calls = 0;
+    // Keep counter accessible without capturing in JNI function pointer.
+    static std::size_t* find_counter = nullptr;
+    find_counter = &optional_find_calls;
+
+    jni.jni_table.FindClass = [](JNIEnv* env, const char* name) -> jclass {
+        if (name != nullptr && std::strcmp(name, "x/OptionalExt") == 0) {
+            ++(*find_counter);
+            shield::testing::detail::raise_typed(
+                "java/lang/NoClassDefFoundError", name);
+            return nullptr;
+        }
+        return shield::testing::detail::find_class(env, name);
+    };
+    jni.jni_table.CallStaticObjectMethodA = [](JNIEnv*, jclass, jmethodID,
+                                               const jvalue*) -> jobject {
+        shield::testing::detail::raise_typed("java/lang/ClassNotFoundException",
+                                             "x.OptionalExt");
+        return nullptr;
+    };
+
+    for (int i = 0; i < 2; ++i) {
+        CHECK(!resolve_class_cached(&jni.env, "x/OptionalExt"));
+        CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+        CHECK(jni.state.exception_class == "java/lang/NoClassDefFoundError");
+        jni.env.ExceptionClear();
+    }
+    CHECK(optional_find_calls == 2);
+    shield::runtime::set_app_class_loader(&jni.env, nullptr);
+    find_counter = nullptr;
+    CHECK(jni.state.live_local_refs == 0);
+    return 0;
+}
+
+int test_app_loader_fallback_synthesizes_ncdfe_when_find_exc_missing() {
+    shield::testing::MockJniHarness jni;
+    jobject loader = jni.make_object();
+    shield::runtime::set_app_class_loader(&jni.env, loader);
+
+    jni.jni_table.FindClass = [](JNIEnv* env, const char* name) -> jclass {
+        if (name != nullptr && std::strcmp(name, "x/OptionalExt") == 0) {
+            return nullptr;  // no exception set by FindClass
+        }
+        return shield::testing::detail::find_class(env, name);
+    };
+    jni.jni_table.CallStaticObjectMethodA = [](JNIEnv*, jclass, jmethodID,
+                                               const jvalue*) -> jobject {
+        shield::testing::detail::raise_typed("java/lang/ClassNotFoundException",
+                                             "x.OptionalExt");
+        return nullptr;
+    };
+
+    CHECK(!resolve_class_cached(&jni.env, "x/OptionalExt"));
+    CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+    CHECK(jni.state.exception_class == "java/lang/NoClassDefFoundError");
+    jni.env.ExceptionClear();
+    shield::runtime::set_app_class_loader(&jni.env, nullptr);
+    CHECK(jni.state.live_local_refs == 0);
+    return 0;
+}
+
+int test_app_loader_fallback_preserves_non_cnf_fallback_error() {
+    shield::testing::MockJniHarness jni;
+    jobject loader = jni.make_object();
+    shield::runtime::set_app_class_loader(&jni.env, loader);
+
+    jni.jni_table.FindClass = [](JNIEnv* env, const char* name) -> jclass {
+        if (name != nullptr && std::strcmp(name, "x/BadVerify") == 0) {
+            shield::testing::detail::raise_typed(
+                "java/lang/NoClassDefFoundError", name);
+            return nullptr;
+        }
+        return shield::testing::detail::find_class(env, name);
+    };
+    jni.jni_table.CallStaticObjectMethodA = [](JNIEnv*, jclass, jmethodID,
+                                               const jvalue*) -> jobject {
+        shield::testing::detail::raise_typed("java/lang/VerifyError",
+                                             "bad bytecode");
+        return nullptr;
+    };
+
+    CHECK(!resolve_class_cached(&jni.env, "x/BadVerify"));
+    CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+    CHECK(jni.state.exception_class == "java/lang/VerifyError");
+    jni.env.ExceptionClear();
+    shield::runtime::set_app_class_loader(&jni.env, nullptr);
+    CHECK(jni.state.live_local_refs == 0);
+    return 0;
+}
+
+int test_app_loader_fallback_skips_non_ncdfe_find_error() {
+    shield::testing::MockJniHarness jni;
+    jobject loader = jni.make_object();
+    shield::runtime::set_app_class_loader(&jni.env, loader);
+    static bool for_name_called = false;
+    for_name_called = false;
+
+    jni.jni_table.FindClass = [](JNIEnv* env, const char* name) -> jclass {
+        if (name != nullptr && std::strcmp(name, "x/ClinitBoom") == 0) {
+            shield::testing::detail::raise_typed(
+                "java/lang/ExceptionInInitializerError", "boom");
+            return nullptr;
+        }
+        return shield::testing::detail::find_class(env, name);
+    };
+    jni.jni_table.CallStaticObjectMethodA = [](JNIEnv*, jclass, jmethodID,
+                                               const jvalue*) -> jobject {
+        for_name_called = true;
+        return nullptr;
+    };
+
+    CHECK(!resolve_class_cached(&jni.env, "x/ClinitBoom"));
+    CHECK(!for_name_called);
+    CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+    CHECK(jni.state.exception_class ==
+          "java/lang/ExceptionInInitializerError");
+    jni.env.ExceptionClear();
+    shield::runtime::set_app_class_loader(&jni.env, nullptr);
+    CHECK(jni.state.live_local_refs == 0);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -797,6 +923,14 @@ int main() {
     if (test_concurrent_failure_not_cached() != 0) return 1;
     if (test_capacity_pressure_concurrent() != 0) return 1;
     if (test_capacity_floor_bounds_entries() != 0) return 1;
+    if (test_app_loader_fallback_cnf_becomes_ncdfe() != 0) return 1;
+    if (test_app_loader_fallback_synthesizes_ncdfe_when_find_exc_missing() != 0) {
+        return 1;
+    }
+    if (test_app_loader_fallback_preserves_non_cnf_fallback_error() != 0) {
+        return 1;
+    }
+    if (test_app_loader_fallback_skips_non_ncdfe_find_error() != 0) return 1;
     std::cout << "resolution_cache_test passed\n";
     return 0;
 }

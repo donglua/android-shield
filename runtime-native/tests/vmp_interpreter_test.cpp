@@ -942,6 +942,109 @@ int test_app_loader_fallback_and_array_classes() {
         CHECK(jni.state.live_local_refs == 0);
     }
 
+    // Case C: app ClassLoader set, class missing everywhere (like
+    // WindowExtensionsProvider in ExtensionsUtil.getSafeVendorApiLevel) ->
+    // ClassNotFoundException from Class.forName maps back to
+    // NoClassDefFoundError so the VMP try/catch handler catches it.
+    {
+        shield::testing::MockJniHarness jni;
+        jobject loader = jni.make_object();
+        shield::runtime::set_app_class_loader(&jni.env, loader);
+
+        jni.jni_table.FindClass = [](JNIEnv* env, const char* name) -> jclass {
+            if (name != nullptr &&
+                std::strcmp(name,
+                            "androidx/window/extensions/WindowExtensionsProvider") == 0) {
+                shield::testing::detail::raise_typed(
+                    "java/lang/NoClassDefFoundError", name);
+                return nullptr;
+            }
+            return shield::testing::detail::find_class(env, name);
+        };
+        jni.jni_table.CallStaticObjectMethodA = [](JNIEnv*, jclass clazz,
+                                                   jmethodID,
+                                                   const jvalue*) -> jobject {
+            auto* mock_cls = static_cast<shield::testing::MockClassObject*>(clazz);
+            if (mock_cls != nullptr && mock_cls->name == "java/lang/Class") {
+                shield::testing::detail::raise_typed(
+                    "java/lang/ClassNotFoundException",
+                    "androidx.window.extensions.WindowExtensionsProvider");
+            }
+            return nullptr;
+        };
+
+        std::vector<std::uint8_t> code;
+        const std::size_t try_start = code.size();
+        code.push_back(shld::opcode::INVOKE_STATIC);
+        push_u32_le(code, 0);
+        code.push_back(0);  // argc = 0
+        code.push_back(shld::opcode::MOVE_RESULT_OBJ);
+        code.push_back(0);
+        push_const32(code, 0, 1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        const std::size_t handler_pc = code.size();
+        code.push_back(shld::opcode::MOVE_EXC);
+        code.push_back(0);
+        push_const32(code, 0, 0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+
+        auto prog = make_single_method_program(1, 0, code, false);
+        const char* strings[] = {
+            "Landroidx/window/extensions/WindowExtensionsProvider;",
+            "androidx/window/extensions/WindowExtensionsProvider",
+            "getWindowExtensions",
+            "()Landroidx/window/extensions/WindowExtensions;",
+            "Ljava/lang/NoClassDefFoundError;",
+            "java/lang/NoClassDefFoundError",
+        };
+        std::vector<std::uint8_t> blob;
+        for (const char* text : strings) {
+            shield::container::PoolStringEntry entry;
+            entry.blob_off = static_cast<std::uint32_t>(blob.size());
+            entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+            prog.pools.strings.push_back(entry);
+            blob.insert(blob.end(), text, text + entry.byte_len + 1);
+        }
+        prog.pools.header.str_blob_off = 48;
+        prog.pools.plaintext.assign(48, 0);
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(),
+                                    blob.end());
+        prog.pools.types.push_back({0, 1});
+        prog.pools.types.push_back({4, 5});
+
+        shield::container::PoolMethodEntry method;
+        method.owner_type_idx = 0;
+        method.name_str_idx = 2;
+        method.desc_str_idx = 3;
+        method.param_kinds_rel_off = 0;
+        method.flags = 0x0008;
+        method.ret_kind = shld::value_kind::OBJ;
+        method.param_count = 0;
+        prog.pools.methods.push_back(method);
+
+        shield::container::TryEntry entry;
+        entry.start_pc = static_cast<std::uint32_t>(try_start);
+        entry.end_pc = static_cast<std::uint32_t>(handler_pc);
+        entry.handler_pc = static_cast<std::uint32_t>(handler_pc);
+        entry.catch_type_idx = 1;  // Ljava/lang/NoClassDefFoundError;
+        prog.methods.tries.push_back(entry);
+        prog.methods.try_entry_count = 1;
+        prog.methods.methods[0].try_start_idx = 0;
+        prog.methods.methods[0].try_count = 1;
+
+        shield::VmpInterpreter interp;
+        shield::ExecuteResult res;
+        const shield::Status st =
+            interp.execute(prog, 0, nullptr, 0, res, &jni.env);
+        shield::runtime::set_app_class_loader(&jni.env, nullptr);
+        CHECK(st == shield::Status::kOk);
+        CHECK(res.i32_value == 0);
+        CHECK(jni.env.ExceptionCheck() == JNI_FALSE);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
     return 0;
 }
 

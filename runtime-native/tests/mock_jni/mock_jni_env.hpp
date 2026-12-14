@@ -186,6 +186,11 @@ inline std::string mock_superclass_name(const std::string& name) {
          "java/lang/RuntimeException"},
         {"java/lang/LinkageError", "java/lang/Error"},
         {"java/lang/NoClassDefFoundError", "java/lang/LinkageError"},
+        {"java/lang/ExceptionInInitializerError", "java/lang/LinkageError"},
+        {"java/lang/VerifyError", "java/lang/LinkageError"},
+        {"java/lang/ReflectiveOperationException", "java/lang/Exception"},
+        {"java/lang/ClassNotFoundException",
+         "java/lang/ReflectiveOperationException"},
         {"java/lang/String", "java/lang/Object"},
         {"java/lang/Class", "java/lang/Object"},
     };

@@ -523,15 +523,45 @@ ResolutionHandle transient_handle(ResolutionEntry* entry) noexcept {
 
 thread_local bool in_loader_fallback = false;
 
+struct FallbackGuard {
+    bool previous;
+    FallbackGuard() noexcept : previous(in_loader_fallback) {
+        in_loader_fallback = true;
+    }
+    ~FallbackGuard() { in_loader_fallback = previous; }
+};
+
+ResolutionHandle resolve_class_no_fallback(JNIEnv* env,
+                                           const char* name) noexcept {
+    FallbackGuard guard;
+    ResolutionHandle cls = resolve_class_cached(env, name);
+    if (!cls && env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+    }
+    return cls;
+}
+
+bool throwable_is_a(JNIEnv* env, jthrowable exc,
+                    const char* class_name) noexcept {
+    if (exc == nullptr) {
+        return false;
+    }
+    const ResolutionHandle cls = resolve_class_no_fallback(env, class_name);
+    if (!cls) {
+        return false;
+    }
+    const bool match = env->IsInstanceOf(exc, cls.cls()) == JNI_TRUE;
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+    }
+    return match;
+}
+
 jclass load_via_app_loader(JNIEnv* env, const char* findclass_name,
                            jobject loader) noexcept {
     // Class.forName resolution itself must not re-enter the
     // loader fallback.
-    struct Guard {
-        bool previous;
-        explicit Guard(bool& flag) : previous(flag) { flag = true; }
-        ~Guard() { in_loader_fallback = previous; }
-    } guard(in_loader_fallback);
+    FallbackGuard guard;
 
     const ResolutionHandle class_cls =
         resolve_class_cached(env, "java/lang/Class");
@@ -573,10 +603,53 @@ jclass find_class_local(JNIEnv* env, const char* name) noexcept {
     if (loader == nullptr || in_loader_fallback) {
         return nullptr;  // keep FindClass exception pending
     }
-    // FindClass only sees the system loader on native threads;
-    // fall back to the cached application loader.
+    // FindClass only sees the system loader on native threads; fall back
+    // to the cached application loader only when FindClass reported a
+    // missing class (NoClassDefFoundError), not e.g. a <clinit> failure.
+    jthrowable find_exc = env->ExceptionOccurred();
     env->ExceptionClear();
-    return load_via_app_loader(env, name, loader);
+    if (find_exc != nullptr &&
+        !throwable_is_a(env, find_exc, "java/lang/NoClassDefFoundError")) {
+        env->Throw(find_exc);
+        env->DeleteLocalRef(find_exc);
+        return nullptr;
+    }
+
+    cls = load_via_app_loader(env, name, loader);
+    if (cls != nullptr) {
+        if (find_exc != nullptr) {
+            env->DeleteLocalRef(find_exc);
+        }
+        return cls;
+    }
+
+    // Class.forName(name, false, loader) throws ClassNotFoundException
+    // when the class is absent from the app loader too. Restore
+    // NoClassDefFoundError so Dalvik bytecode (and catch handlers) see
+    // the linkage error that class resolution produces.
+    jthrowable fallback_exc = env->ExceptionOccurred();
+    env->ExceptionClear();
+    const bool fallback_is_cnf =
+        throwable_is_a(env, fallback_exc, "java/lang/ClassNotFoundException");
+    if (fallback_exc != nullptr && !fallback_is_cnf) {
+        env->Throw(fallback_exc);
+        env->DeleteLocalRef(fallback_exc);
+        if (find_exc != nullptr) {
+            env->DeleteLocalRef(find_exc);
+        }
+        return nullptr;
+    }
+    if (fallback_exc != nullptr) {
+        env->DeleteLocalRef(fallback_exc);
+    }
+    if (find_exc != nullptr) {
+        env->Throw(find_exc);
+        env->DeleteLocalRef(find_exc);
+    } else if (const ResolutionHandle ncdfe =
+                   resolve_class_no_fallback(env, "java/lang/NoClassDefFoundError")) {
+        env->ThrowNew(ncdfe.cls(), name);
+    }
+    return nullptr;
 }
 
 bool class_is_interface(JNIEnv* env, jclass cls) noexcept {
