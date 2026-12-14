@@ -39,7 +39,20 @@ struct MockJniState {
     bool has_exception = false;
     std::string exception_class;
     std::string exception_message;
-    std::vector<std::unique_ptr<_jobject>> owned_objects;
+    // Shared ownership: a global reference must keep its object
+    // alive past the harness that created it, as in a real VM.
+    std::vector<std::shared_ptr<_jobject>> owned_objects;
+    // One class object per name per harness, as in a real VM
+    // (FindClass returns the same Class, wrapped in a new local
+    // reference).
+    std::unordered_map<std::string, MockClassObject*> class_by_name;
+    // Resolution call counters for cache tests and benchmarks.
+    std::size_t find_class_calls = 0;
+    std::size_t get_method_id_calls = 0;
+    std::size_t get_static_method_id_calls = 0;
+    std::size_t get_field_id_calls = 0;
+    std::size_t get_static_field_id_calls = 0;
+    std::size_t get_superclass_calls = 0;
     std::vector<std::string> registered_method_names;
     std::string last_get_method_owner;
     std::unordered_map<const void*, char> array_kinds;
@@ -78,9 +91,18 @@ namespace detail {
 
 inline jclass find_class(JNIEnv* /*env*/, const char* name) {
     auto* st = mock_state_slot();
-    auto cls = std::make_unique<MockClassObject>(name != nullptr ? name : "");
-    jclass ptr = cls.get();
-    st->owned_objects.push_back(std::move(cls));
+    ++st->find_class_calls;
+    const std::string key = name != nullptr ? name : "";
+    const auto it = st->class_by_name.find(key);
+    jclass ptr = nullptr;
+    if (it != st->class_by_name.end()) {
+        ptr = it->second;
+    } else {
+        auto cls = std::make_shared<MockClassObject>(key);
+        ptr = cls.get();
+        st->class_by_name.emplace(key, cls.get());
+        st->owned_objects.push_back(std::move(cls));
+    }
     ++st->live_local_refs;
     ++st->total_local_refs_created;
     return ptr;
@@ -88,6 +110,7 @@ inline jclass find_class(JNIEnv* /*env*/, const char* name) {
 
 inline jclass get_superclass(JNIEnv* /*env*/, jclass clazz) {
     auto* st = mock_state_slot();
+    ++st->get_superclass_calls;
     auto* mock_cls = static_cast<MockClassObject*>(clazz);
     if (mock_cls != nullptr) {
         auto it = st->superclass_by_name.find(mock_cls->name);
@@ -123,11 +146,44 @@ inline void exception_clear(JNIEnv* /*env*/) {
     st->exception_message.clear();
 }
 
+// Process-wide global-reference registry: holds shared ownership
+// of the referenced object until DeleteGlobalRef, modelling the
+// VM guarantee that a global reference keeps its object (and, for
+// a class, its defining loader) alive.
+inline std::unordered_map<jobject, std::vector<std::shared_ptr<_jobject>>>&
+global_ref_registry() {
+    static std::unordered_map<jobject,
+                              std::vector<std::shared_ptr<_jobject>>>
+        registry;
+    return registry;
+}
+
 inline jobject new_global_ref(JNIEnv* /*env*/, jobject obj) {
+    if (obj == nullptr) {
+        return nullptr;
+    }
+    auto* st = mock_state_slot();
+    if (st != nullptr) {
+        for (const auto& owned : st->owned_objects) {
+            if (owned.get() == obj) {
+                global_ref_registry()[obj].push_back(owned);
+                break;
+            }
+        }
+    }
     return obj;
 }
 
-inline void delete_global_ref(JNIEnv* /*env*/, jobject /*global_ref*/) {}
+inline void delete_global_ref(JNIEnv* /*env*/, jobject global_ref) {
+    auto& registry = global_ref_registry();
+    const auto it = registry.find(global_ref);
+    if (it != registry.end() && !it->second.empty()) {
+        it->second.pop_back();
+        if (it->second.empty()) {
+            registry.erase(it);
+        }
+    }
+}
 
 inline jobject new_local_ref(JNIEnv* /*env*/, jobject ref) {
     if (ref == nullptr) {
@@ -155,6 +211,7 @@ inline jboolean is_same_object(JNIEnv* /*env*/, jobject ref1, jobject ref2) {
 }
 
 inline jmethodID get_method_id(JNIEnv* /*env*/, jclass clazz, const char* name, const char* sig) {
+    ++mock_state_slot()->get_method_id_calls;
     auto* mock_cls = static_cast<MockClassObject*>(clazz);
     if (mock_cls != nullptr) {
         mock_state_slot()->last_get_method_owner = mock_cls->name;
@@ -210,7 +267,7 @@ inline jobject get_object_array_element(JNIEnv* /*env*/, jobjectArray array, jsi
 
 inline jobject make_owned_object() {
     auto* st = mock_state_slot();
-    auto obj = std::make_unique<_jobject>();
+    auto obj = std::make_shared<_jobject>();
     jobject ptr = obj.get();
     st->owned_objects.push_back(std::move(obj));
     ++st->live_local_refs;
@@ -220,7 +277,7 @@ inline jobject make_owned_object() {
 
 inline jobjectArray make_mock_array(jsize length, std::size_t elem_bytes, char elem_kind = 0) {
     auto* st = mock_state_slot();
-    auto arr = std::make_unique<MockPrimArray>();
+    auto arr = std::make_shared<MockPrimArray>();
     arr->elements.assign(length > 0 ? static_cast<std::size_t>(length) : 0, nullptr);
     arr->bytes.assign(arr->elements.size() * elem_bytes, 0);
     arr->elem_kind = elem_kind;
@@ -297,9 +354,9 @@ public:
         jni_table.GetObjectClass = [](JNIEnv* env, jobject) -> jclass { return detail::find_class(env, "java/lang/Object"); };
         jni_table.AllocObject = [](JNIEnv*, jclass) -> jobject { return detail::make_owned_object(); };
         jni_table.NewObjectA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jobject { return detail::make_owned_object(); };
-        jni_table.GetStaticMethodID = [](JNIEnv*, jclass, const char*, const char*) -> jmethodID { static int tag = 3; return reinterpret_cast<_jmethodID*>(&tag); };
-        jni_table.GetFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { static int tag = 4; return reinterpret_cast<_jfieldID*>(&tag); };
-        jni_table.GetStaticFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { static int tag = 5; return reinterpret_cast<_jfieldID*>(&tag); };
+        jni_table.GetStaticMethodID = [](JNIEnv*, jclass, const char*, const char*) -> jmethodID { ++mock_state_slot()->get_static_method_id_calls; static int tag = 3; return reinterpret_cast<_jmethodID*>(&tag); };
+        jni_table.GetFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { ++mock_state_slot()->get_field_id_calls; static int tag = 4; return reinterpret_cast<_jfieldID*>(&tag); };
+        jni_table.GetStaticFieldID = [](JNIEnv*, jclass, const char*, const char*) -> jfieldID { ++mock_state_slot()->get_static_field_id_calls; static int tag = 5; return reinterpret_cast<_jfieldID*>(&tag); };
         jni_table.NewStringUTF = [](JNIEnv*, const char*) -> jstring { return static_cast<jstring>(detail::make_owned_object()); };
         jni_table.NewObjectArray = [](JNIEnv*, jsize length, jclass, jobject) -> jobjectArray { return detail::make_mock_array(length, 0, 'L'); };
         jni_table.SetObjectArrayElement = [](JNIEnv*, jobjectArray array, jsize index, jobject value) {
@@ -583,21 +640,21 @@ public:
     }
 
     jobject make_int(jint value) {
-        auto obj = std::make_unique<MockIntObject>(value);
+        auto obj = std::make_shared<MockIntObject>(value);
         jobject ptr = obj.get();
         state.owned_objects.push_back(std::move(obj));
         return ptr;
     }
 
     jobject make_object() {
-        auto obj = std::make_unique<_jobject>();
+        auto obj = std::make_shared<_jobject>();
         jobject ptr = obj.get();
         state.owned_objects.push_back(std::move(obj));
         return ptr;
     }
 
     jobjectArray make_object_array(std::initializer_list<jobject> elems) {
-        auto arr = std::make_unique<MockObjectArray>();
+        auto arr = std::make_shared<MockObjectArray>();
         arr->elements.assign(elems.begin(), elems.end());
         jobjectArray ptr = arr.get();
         state.owned_objects.push_back(std::move(arr));

@@ -85,6 +85,12 @@ else()
         target_link_libraries(shield_vmp_interpreter_test PRIVATE shield_runtime)
         add_test(NAME shield_vmp_interpreter_test COMMAND shield_vmp_interpreter_test)
 
+        # Manual benchmark, not a CTest test (see file header).
+        add_executable(shield_resolution_bench
+            tests/resolution_bench.cpp
+        )
+        target_link_libraries(shield_resolution_bench PRIVATE shield_runtime)
+
         add_executable(shield_root_key_test
             tests/root_key_test.cpp
         )
