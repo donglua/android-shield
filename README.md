@@ -31,6 +31,7 @@ android-shield/
 │   ├── shield-core/       # SHLD 容器、ChaCha20-Poly1305 (AEAD)、Opcode 置换与 VMP IR 模型
 │   ├── shield-dex/        # 纯 Rust DEX 解析、指令解码、Stub 生成与重映射写回
 │   ├── shield-apk/        # 纯 Rust ZIP 16 KB 对齐打包与 APK v2/v3 签名校验
+│   ├── shield-optimize/   # 虚拟化前保守优化：类层次分析、死 private 方法消除、未引用字符串清理
 │   └── shield-cli/        # 单二进制 CLI、Pass 调度、YAML 配置与映射报告输出
 ├── runtime-bridge/        # 极简 Java 桥接层（编译为 vmp-bridge.dex）
 ├── runtime-native/        # 模块化 C/C++17 Native 运行时（CMake + NDK / OLLVM Clang）

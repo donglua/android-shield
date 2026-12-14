@@ -191,6 +191,7 @@ Nonce 与密钥派生约定：
 | `version` | 只支持 `1` | 配置格式版本，其他值报错 |
 | `mode` | 只支持 `fast`，默认 `fast` | 保护模式；其他值（如 `hardened`）报错，不降级执行 |
 | `abiFilter` | `auto`（默认）/ `arm64-only` | 只影响 `libshield.so` 注入哪些 ABI，不删除原有原生库：APK 已含原生库时向其已有每个 ABI 注入，本字段不生效；无原生库时 `auto` 注入 `arm64-v8a` + `armeabi-v7a`，`arm64-only` 只注入 `arm64-v8a`（产物不能在纯 32 位设备运行） |
+| `optimize` | `conservative`（默认）/ `off` | 虚拟化前保守优化（`shield-optimize`）：跨 DEX 类层次分析后，仅删除确定无引用且无反射痕迹的 `private` 方法（名字/类名不出现在字符串常量中、类无 native 方法与反射调用点、非构造器/序列化回调/synthetic/带注解），并清理未引用字符串；删除清单与保留原因计数写入 `report.json` 的 `optimize` 段，覆盖率分母为优化后方法数。`off` 或 CLI `--optimize off` 关闭。任一 DEX 优化后无法安全重写时该 DEX 保持原样并警告 |
 | `vmp.enabled` | `true`（默认）/ `false` | `false` 时不选中、不虚拟化任何方法并给出警告；重打包、签名照常，显式传入的 bridge dex / native 库仍注入 |
 | `vmp.scope` | `core` / `app` / `all`（无配置文件时默认 `core`；配置文件省略时仅按 `rules` 生效） | 控制入选基线与 `core` 自动 UI/生成代码排除开关 |
 | `vmp.rules.annotations` | 列表，默认空 | 按注解选方法，见 §5.2（`core` 下可穿透自动 UI 排除） |
@@ -243,6 +244,7 @@ shield-cli verify --input app-protected.apk
 version: 1
 mode: fast
 abiFilter: auto
+optimize: conservative
 
 vmp:
   enabled: true
