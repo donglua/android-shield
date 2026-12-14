@@ -1,3 +1,4 @@
+#include <shield/runtime_state.hpp>
 #include <shield/vmp_interpreter.hpp>
 
 #include <cstring>
@@ -699,6 +700,176 @@ int test_float_double_field_put_bits() {
     return 0;
 }
 
+int test_app_loader_fallback_and_array_classes() {
+    struct MockString : _jstring {
+        std::string text;
+        explicit MockString(std::string s) : text(std::move(s)) {}
+    };
+    static std::string last_for_name_arg;
+    static jobject expected_loader = nullptr;
+    static bool saw_expected_loader = false;
+
+    auto populate_pools = [](shield::container::VmpProgram& prog) {
+        const char* strings[] = {"[Lcom/app/Item;", "[Lcom/app/Item;"};
+        std::vector<std::uint8_t> blob;
+        for (const char* text : strings) {
+            shield::container::PoolStringEntry entry;
+            entry.blob_off = static_cast<std::uint32_t>(blob.size());
+            entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+            prog.pools.strings.push_back(entry);
+            blob.insert(blob.end(), text, text + entry.byte_len + 1);
+        }
+        prog.pools.header.str_blob_off = 48;
+        prog.pools.plaintext.assign(48, 0);
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+        shield::container::PoolTypeEntry type;
+        type.desc_str_idx = 0;
+        type.findclass_str_idx = 1;
+        prog.pools.types.push_back(type);
+    };
+
+    // Case A: app ClassLoader set -> CONST_CLASS and NEW_ARRAY fall back
+    // to Class.forName(dotted, false, loader).
+    {
+        shield::testing::MockJniHarness jni;
+        last_for_name_arg.clear();
+        saw_expected_loader = false;
+        jobject loader = jni.make_object();
+        expected_loader = loader;
+        shield::runtime::set_app_class_loader(&jni.env, loader);
+
+        jni.jni_table.FindClass = [](JNIEnv* env, const char* name) -> jclass {
+            if (name != nullptr &&
+                (std::strcmp(name, "[Lcom/app/Item;") == 0 ||
+                 std::strcmp(name, "com/app/Item") == 0)) {
+                auto* st = shield::testing::mock_state_slot();
+                st->has_exception = true;
+                st->exception_class = "java/lang/NoClassDefFoundError";
+                st->exception_message = name;
+                return nullptr;
+            }
+            return shield::testing::detail::find_class(env, name);
+        };
+        jni.jni_table.NewStringUTF = [](JNIEnv*, const char* s) -> jstring {
+            auto* st = shield::testing::mock_state_slot();
+            auto str = std::make_unique<MockString>(s != nullptr ? s : "");
+            jstring ptr = str.get();
+            st->owned_objects.push_back(std::move(str));
+            ++st->live_local_refs;
+            ++st->total_local_refs_created;
+            return ptr;
+        };
+        jni.jni_table.CallStaticObjectMethodA = [](JNIEnv* env, jclass clazz, jmethodID,
+                                                   const jvalue* args) -> jobject {
+            auto* mock_cls = static_cast<shield::testing::MockClassObject*>(clazz);
+            if (mock_cls != nullptr && mock_cls->name == "java/lang/Class" && args != nullptr) {
+                auto* name_str = static_cast<MockString*>(args[0].l);
+                last_for_name_arg = name_str != nullptr ? name_str->text : "";
+                saw_expected_loader = (args[2].l == expected_loader && args[1].z == JNI_FALSE);
+                return shield::testing::detail::find_class(env, last_for_name_arg.c_str());
+            }
+            return nullptr;
+        };
+
+        // 1) CONST_CLASS on "[Lcom/app/Item;"
+        {
+            std::vector<std::uint8_t> code;
+            code.push_back(shld::opcode::CONST_CLASS);
+            code.push_back(0);
+            push_u32_le(code, 0);
+            code.push_back(shld::opcode::RETURN_OBJ);
+            code.push_back(0);
+            auto prog = make_single_method_program(1, 0, code, false);
+            populate_pools(prog);
+
+            shield::VmpInterpreter interp;
+            shield::ExecuteResult res;
+            const shield::Status st = interp.execute(prog, 0, nullptr, 0, res, &jni.env);
+            if (res.obj_value != nullptr) {
+                jni.env.DeleteLocalRef(res.obj_value);
+            }
+            if (st != shield::Status::kOk ||
+                last_for_name_arg != "[Lcom.app.Item;" ||
+                !saw_expected_loader ||
+                jni.state.live_local_refs != 0) {
+                shield::runtime::set_app_class_loader(&jni.env, nullptr);
+                CHECK(false);
+            }
+        }
+
+        // 2) NEW_ARRAY on "[Lcom/app/Item;" (resolves component "com/app/Item")
+        {
+            last_for_name_arg.clear();
+            saw_expected_loader = false;
+            std::vector<std::uint8_t> code;
+            push_const32(code, 1, 2);
+            code.push_back(shld::opcode::NEW_ARRAY);
+            code.push_back(0);
+            code.push_back(1);
+            push_u32_le(code, 0);
+            code.push_back(shld::opcode::RETURN_OBJ);
+            code.push_back(0);
+            auto prog = make_single_method_program(2, 0, code, false);
+            populate_pools(prog);
+
+            shield::VmpInterpreter interp;
+            shield::ExecuteResult res;
+            const shield::Status st = interp.execute(prog, 0, nullptr, 0, res, &jni.env);
+            if (res.obj_value != nullptr) {
+                jni.env.DeleteLocalRef(res.obj_value);
+            }
+            if (st != shield::Status::kOk ||
+                last_for_name_arg != "com.app.Item" ||
+                !saw_expected_loader ||
+                jni.state.live_local_refs != 0) {
+                shield::runtime::set_app_class_loader(&jni.env, nullptr);
+                CHECK(false);
+            }
+        }
+
+        shield::runtime::set_app_class_loader(&jni.env, nullptr);
+    }
+
+    // Case B: no app ClassLoader -> FindClass failure keeps pending JNI exception.
+    {
+        shield::testing::MockJniHarness jni;
+        shield::runtime::set_app_class_loader(&jni.env, nullptr);
+        static bool rethrown = false;
+        rethrown = false;
+        jni.jni_table.FindClass = [](JNIEnv*, const char* name) -> jclass {
+            auto* st = shield::testing::mock_state_slot();
+            st->has_exception = true;
+            st->exception_class = "java/lang/NoClassDefFoundError";
+            st->exception_message = name != nullptr ? name : "";
+            return nullptr;
+        };
+        jni.jni_table.Throw = [](JNIEnv*, jthrowable t) -> jint {
+            rethrown = (t != nullptr);
+            shield::testing::mock_state_slot()->has_exception = true;
+            return 0;
+        };
+
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::CONST_CLASS);
+        code.push_back(0);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::RETURN_VOID);
+        auto prog = make_single_method_program(1, 0, code, false);
+        populate_pools(prog);
+
+        shield::VmpInterpreter interp;
+        shield::ExecuteResult res;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kJniException);
+        CHECK(rethrown);
+        CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+        jni.env.ExceptionClear();
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -724,6 +895,9 @@ int main() {
         return 1;
     }
     if (test_float_double_field_put_bits() != 0) {
+        return 1;
+    }
+    if (test_app_loader_fallback_and_array_classes() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";

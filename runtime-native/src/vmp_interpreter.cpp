@@ -462,6 +462,27 @@ private:
         return false;
     }
 
+    jclass find_class_by_name(const char* findclass_name) noexcept {
+        if (findclass_name == nullptr || env_ == nullptr) {
+            return nullptr;
+        }
+        jclass cls = env_->FindClass(findclass_name);
+        if (cls == nullptr) {
+            jobject loader = runtime::app_class_loader();
+            if (loader == nullptr) {
+                return nullptr;  // keep FindClass exception pending for caller
+            }
+            // FindClass only sees the system loader on native
+            // threads; fall back to the cached application loader.
+            env_->ExceptionClear();
+            cls = load_via_app_loader(findclass_name, loader);
+            if (cls == nullptr) {
+                return nullptr;  // exception left pending for caller
+            }
+        }
+        return cls;
+    }
+
     jclass resolve_class(std::uint32_t type_idx) noexcept {
         auto it = class_cache_.find(type_idx);
         if (it != class_cache_.end()) {
@@ -472,36 +493,27 @@ private:
             return nullptr;
         }
         const char* name = program_.pools.string_at(type->findclass_str_idx);
-        if (name == nullptr) {
-            return nullptr;
-        }
-        jclass cls = env_->FindClass(name);
+        jclass cls = find_class_by_name(name);
         if (cls == nullptr) {
-            // FindClass only sees the system loader on native
-            // threads; fall back to the cached application loader.
-            env_->ExceptionClear();
-            cls = load_via_app_loader(name);
-            if (cls == nullptr) {
-                return nullptr;  // exception left pending for caller
-            }
+            return nullptr;
         }
         class_cache_[type_idx] = cls;
         return cls;
     }
 
-    jclass load_via_app_loader(const char* findclass_name) noexcept {
-        jobject loader = runtime::app_class_loader();
-        if (loader == nullptr || findclass_name[0] == '[') {
+    jclass load_via_app_loader(const char* findclass_name, jobject loader) noexcept {
+        if (loader == nullptr || findclass_name == nullptr) {
             return nullptr;
         }
-        jclass loader_cls = env_->GetObjectClass(loader);
-        if (loader_cls == nullptr) {
+        jclass class_cls = env_->FindClass("java/lang/Class");
+        if (class_cls == nullptr) {
             return nullptr;
         }
-        jmethodID load_class = env_->GetMethodID(
-            loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-        env_->DeleteLocalRef(loader_cls);
-        if (load_class == nullptr) {
+        jmethodID for_name = env_->GetStaticMethodID(
+            class_cls, "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
+        if (for_name == nullptr) {
+            env_->DeleteLocalRef(class_cls);
             return nullptr;
         }
         std::string dotted(findclass_name);
@@ -510,12 +522,16 @@ private:
         }
         jstring name_str = env_->NewStringUTF(dotted.c_str());
         if (name_str == nullptr) {
+            env_->DeleteLocalRef(class_cls);
             return nullptr;
         }
-        jvalue arg{};
-        arg.l = name_str;
-        jobject cls = env_->CallObjectMethodA(loader, load_class, &arg);
+        jvalue args[3]{};
+        args[0].l = name_str;
+        args[1].z = JNI_FALSE;
+        args[2].l = loader;
+        jobject cls = env_->CallStaticObjectMethodA(class_cls, for_name, args);
         env_->DeleteLocalRef(name_str);
+        env_->DeleteLocalRef(class_cls);
         return static_cast<jclass>(cls);
     }
 
@@ -1095,7 +1111,7 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
         } else {
             component = desc + 1;
         }
-        jclass elem_cls = env_->FindClass(component.c_str());
+        jclass elem_cls = find_class_by_name(component.c_str());
         if (elem_cls == nullptr) return false;
         out = env_->NewObjectArray(length, elem_cls, nullptr);
         env_->DeleteLocalRef(elem_cls);
