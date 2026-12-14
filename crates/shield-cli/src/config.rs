@@ -79,11 +79,14 @@ pub const EXAMPLE_CONFIG: &str = r#"# android-shield 配置示例
 version: 1
 mode: fast
 abiFilter: auto # auto | arm64-only
-# 保守优化（虚拟化前，默认 off）：开启 conservative 会尝试删除
-# 无引用的 private 方法；因成品 APK 缺少 -keep 规则且原生 .so
-# JNI/跨类反射可能调用 private 方法，仅在核对 report.json 的
-# optimize 段并实机验证后开启。
-optimize: off # off | conservative
+# 优化（虚拟化前，默认 off）：成品 APK 缺少 -keep 规则，删除
+# 方法为显式开启。strict 仅删除在 DEX、manifest 与原生 .so 中
+# 均无任何引用痕迹的 private 方法（类名点分/描述符/JNI 斜杠
+# 形式、方法名、JNI 签名与符号均未出现，且无 const-class、
+# native/反射调用点与注解）；conservative 只做 DEX 内守卫。
+# 删除清单与保留原因见 report.json 的 optimize 段，开启后应
+# 核对该段并实机验证。
+optimize: off # off | strict | conservative
 
 vmp:
   enabled: true
@@ -215,7 +218,7 @@ pub struct Config {
     /// Skip unsupported methods with a report entry instead of
     /// failing the whole run.
     pub skip_unsupported: bool,
-    /// Pre-virtualization conservative optimization level.
+    /// Pre-virtualization optimization level (default `Off`).
     pub optimize: OptimizeLevel,
     /// Extract secondary DEX files (`classes2.dex` and up) into
     /// encrypted SHLD sections and remove them from the APK.
@@ -634,7 +637,7 @@ mod tests {
 version: 1
 mode: fast
 abiFilter: auto # auto | arm64-only
-optimize: conservative # conservative | off
+optimize: conservative # strict | conservative | off
 
 vmp:
   enabled: true

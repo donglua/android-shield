@@ -18,7 +18,7 @@
 use std::fmt;
 
 use shield_apk::align::audit_alignment;
-use shield_apk::axml::{inject_content_provider, manifest_info};
+use shield_apk::axml::{inject_content_provider, manifest_info, manifest_strings};
 use shield_apk::deflate::{crc32, deflate};
 use shield_apk::digest::{sha256, to_hex};
 use shield_apk::elf_audit::{audit_elf64, ElfViolation};
@@ -254,7 +254,7 @@ impl SizeBreakdown {
     }
 }
 
-/// One method removed by conservative optimization.
+/// One method removed by optimization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovedMethod {
     pub dex_entry: String,
@@ -265,10 +265,10 @@ pub struct RemovedMethod {
     pub code_bytes: usize,
 }
 
-/// Conservative optimization accounting for a `protect` run.
+/// Optimization accounting for a `protect` run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OptimizeReport {
-    /// `conservative` | `off`.
+    /// `strict` | `conservative` | `off`.
     pub level: String,
     pub removed_methods: Vec<RemovedMethod>,
     pub removed_code_bytes: usize,
@@ -336,7 +336,7 @@ pub struct ProtectReport {
     pub sizes: SizeBreakdown,
     /// Virtualization coverage accounting (see [`CoverageReport`]).
     pub coverage: CoverageReport,
-    /// Conservative optimization accounting (see [`OptimizeReport`]).
+    /// Optimization accounting (see [`OptimizeReport`]).
     pub optimize: OptimizeReport,
     /// DEX extraction accounting (see [`DexEncryptReport`]).
     pub dex_encrypt: DexEncryptReport,
@@ -824,18 +824,30 @@ pub fn protect(
         dex_files.push(dex);
     }
 
-    // Conservative optimization before selection/virtualization:
+    // Optimization before selection/virtualization:
     // dead private methods and unreferenced strings are removed
     // from the model; a DEX whose optimized form cannot be
     // rewritten safely keeps its original bytes and plan entries
     // for it are discarded with a warning.
     let mut optimized_dex_bytes: Vec<Option<Vec<u8>>> = vec![None; dex_files.len()];
-    if config.optimize == OptimizeLevel::Conservative && !dex_files.is_empty() {
-        let has_native_libs = workspace
+    if config.optimize != OptimizeLevel::Off && !dex_files.is_empty() {
+        let native_blobs: Vec<&[u8]> = workspace
             .entries()
             .iter()
-            .any(|entry| entry.name.starts_with("lib/") && entry.name.ends_with(".so"));
-        if has_native_libs {
+            .filter(|entry| entry.name.starts_with("lib/") && entry.name.ends_with(".so"))
+            .map(|entry| entry.data.as_slice())
+            .collect();
+        let manifest_pool = workspace
+            .entry("AndroidManifest.xml")
+            .and_then(|entry| manifest_strings(&entry.data));
+        if config.optimize == OptimizeLevel::Strict && manifest_pool.is_none() {
+            report.warnings.push(
+                "optimize: strict kept every private method; the binary manifest \
+                 string pool could not be scanned"
+                    .to_string(),
+            );
+        }
+        if config.optimize == OptimizeLevel::Conservative && !native_blobs.is_empty() {
             report.warnings.push(
                 "optimize: conservative ran on an APK containing pre-existing .so native \
                  libraries; native JNI (FindClass/GetMethodID/GetStaticMethodID) may invoke \
@@ -844,7 +856,14 @@ pub fn protect(
                     .to_string(),
             );
         }
-        let plan = shield_optimize::analyze(&dex_files);
+        let plan = shield_optimize::analyze_with(
+            &dex_files,
+            &shield_optimize::AnalyzeContext {
+                level: config.optimize,
+                manifest_strings: manifest_pool.as_deref(),
+                native_blobs: &native_blobs,
+            },
+        );
         report.optimize.duplicate_string_values = plan.duplicate_string_values;
         report.optimize.hierarchy_classes = plan.hierarchy_classes;
         report.optimize.kept_reasons = plan
@@ -1745,7 +1764,7 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
     )
 }
 
-/// One-line conservative-optimization summary for the console.
+/// One-line optimization summary for the console.
 pub fn optimize_summary(report: &ProtectReport) -> String {
     let opt = &report.optimize;
     if opt.level == "off" {
@@ -3253,7 +3272,7 @@ mod tests {
             WriteEntry::new(
                 "AndroidManifest.xml",
                 CompressionMethod::Deflated,
-                [3, 0, 8, 0].repeat(16),
+                manifest_with_package("com.example"),
             ),
             WriteEntry::new("classes.dex", CompressionMethod::Deflated, dex_bytes),
         ])
@@ -3262,6 +3281,7 @@ mod tests {
 
         for (cfg_text, expected_level, expect_removed) in [
             ("version: 1\noptimize: conservative\nvmp:\n  rules:\n    include:\n      - com.example.Calc#add(*)I\n", "conservative", 1usize),
+            ("version: 1\noptimize: strict\nvmp:\n  rules:\n    include:\n      - com.example.Calc#add(*)I\n", "strict", 1usize),
             ("version: 1\noptimize: off\nvmp:\n  rules:\n    include:\n      - com.example.Calc#add(*)I\n", "off", 0usize),
             ("version: 1\nvmp:\n  rules:\n    include:\n      - com.example.Calc#add(*)I\n", "off", 0usize),
         ] {
@@ -3276,7 +3296,7 @@ mod tests {
             };
             let (signed, report) = protect(&apk, &options).unwrap();
             assert_eq!(report.optimize.level, expected_level);
-            assert_eq!(report.optimize.removed_methods.len(), expect_removed);
+            assert_eq!(report.optimize.removed_methods.len(), expect_removed, "kept: {:?}", report.optimize.kept_reasons);
             assert!(report_json(&report).contains("\"optimize\""));
             assert!(optimize_summary(&report).contains("optimize:"));
             let workspace = ApkWorkspace::load(&signed).unwrap();
