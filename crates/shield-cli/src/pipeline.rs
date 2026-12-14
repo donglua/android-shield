@@ -57,7 +57,7 @@ const ACC_STATIC: u32 = 0x0008;
 /// Marker embedded in libshield.so (`kNativeAbiMarker` in
 /// `runtime-native/include/shield/vmp_interpreter.hpp`); bump
 /// both together when the payload/interpreter contract changes.
-const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-8";
+const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-9";
 
 /// Pipeline failure. Messages never contain passwords or key material.
 #[derive(Debug)]
@@ -522,6 +522,36 @@ fn random_u64() -> u64 {
     nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15
 }
 
+/// Wrap one VMP section for the container. Bytecode, pool tables
+/// and string blobs compress well, and the ciphertext that
+/// follows is incompressible, so compression must happen before
+/// encryption or the payload ships at plaintext size. The
+/// envelope matches DEX_ENCRYPTED sections (flags = 1):
+/// reserved u32 (0) | raw_size | compressed_size | crc32, then
+/// the raw DEFLATE stream. Sections that do not shrink (tiny or
+/// already-dense) stay plain with flags = 0.
+fn vmp_section(section_type: u16, raw: Vec<u8>) -> SectionInput {
+    let compressed = deflate(&raw);
+    if compressed.len() + 16 >= raw.len() {
+        return SectionInput {
+            section_type,
+            flags: 0,
+            plaintext: raw,
+        };
+    }
+    let mut plaintext = Vec::with_capacity(16 + compressed.len());
+    plaintext.extend_from_slice(&0u32.to_le_bytes());
+    plaintext.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    plaintext.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    plaintext.extend_from_slice(&crc32(&raw).to_le_bytes());
+    plaintext.extend_from_slice(&compressed);
+    SectionInput {
+        section_type,
+        flags: 1,
+        plaintext,
+    }
+}
+
 /// SplitMix64 stream for deterministic derivation from one seed.
 fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -704,9 +734,8 @@ pub fn protect(
                         .to_string(),
                 )
             })?;
-            let bridge = DexFile::parse(bridge_dex).map_err(|e| {
-                message(format!("--bridge-dex is not a parseable DEX: {e}"))
-            })?;
+            let bridge = DexFile::parse(bridge_dex)
+                .map_err(|e| message(format!("--bridge-dex is not a parseable DEX: {e}")))?;
             let has_provider = bridge.class_defs.iter().any(|class_def| {
                 bridge.type_descriptor(class_def.class_idx)
                     == Some(isa::bridge::PROVIDER_CLASS_DESCRIPTOR)
@@ -1313,21 +1342,9 @@ pub fn protect(
             }
             let emitted = emit_sections(&extracted_all, &symbols, &perm)
                 .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
-            sections.push(SectionInput {
-                section_type: isa::section::VMP_ISA,
-                flags: 0,
-                plaintext: emitted.isa,
-            });
-            sections.push(SectionInput {
-                section_type: isa::section::VMP_POOLS,
-                flags: 0,
-                plaintext: emitted.pools,
-            });
-            sections.push(SectionInput {
-                section_type: isa::section::VMP_METHODS,
-                flags: 0,
-                plaintext: emitted.methods,
-            });
+            sections.push(vmp_section(isa::section::VMP_ISA, emitted.isa));
+            sections.push(vmp_section(isa::section::VMP_POOLS, emitted.pools));
+            sections.push(vmp_section(isa::section::VMP_METHODS, emitted.methods));
         }
         for (name, index, bytes) in &extracted_dex_bytes {
             let compressed = deflate(bytes);
@@ -3482,7 +3499,7 @@ mod tests {
         put_u32(&mut out, 108, data_off as u32);
         out.extend_from_slice(&(data_off as u32).to_le_bytes()); // string id
         out.extend_from_slice(&0u32.to_le_bytes()); // type id -> string 0
-        // class_def: ShieldProvider, public, no superclass/data.
+                                                    // class_def: ShieldProvider, public, no superclass/data.
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
@@ -3639,8 +3656,7 @@ mod tests {
             let raw_size = read_u32(4) as usize;
             let compressed_size = read_u32(8) as usize;
             assert_eq!(compressed_size, plain.len() - 16);
-            let inflated =
-                shield_apk::deflate::inflate(&plain[16..], raw_size).unwrap();
+            let inflated = shield_apk::deflate::inflate(&plain[16..], raw_size).unwrap();
             assert_eq!(inflated.len(), raw_size);
             assert_eq!(crc32(&inflated), read_u32(12));
             DexFile::parse(&inflated).unwrap();
@@ -3750,4 +3766,41 @@ mod tests {
         assert_eq!(report.coverage.protected_methods, 2);
     }
 
+    #[test]
+    fn vmp_section_compresses_repetitive_payload() {
+        // Pool/bytecode-like content: repeated descriptors and
+        // instruction patterns must shrink well under half.
+        let mut raw = Vec::new();
+        for i in 0..2000u32 {
+            raw.extend_from_slice(b"Lcom/example/Feature;");
+            raw.extend_from_slice(&i.to_le_bytes());
+            raw.extend_from_slice(&[0x64, 0x01, 0x02, 0x03]);
+        }
+        let section = vmp_section(isa::section::VMP_POOLS, raw.clone());
+        assert_eq!(section.flags, 1);
+        assert!(
+            section.plaintext.len() * 2 < raw.len(),
+            "compressed {} vs raw {}",
+            section.plaintext.len(),
+            raw.len()
+        );
+        let plain = &section.plaintext;
+        let read_u32 = |at: usize| u32::from_le_bytes(plain[at..at + 4].try_into().unwrap());
+        assert_eq!(read_u32(0), 0);
+        assert_eq!(read_u32(4) as usize, raw.len());
+        assert_eq!(read_u32(8) as usize, plain.len() - 16);
+        let inflated = shield_apk::deflate::inflate(&plain[16..], raw.len()).unwrap();
+        assert_eq!(inflated, raw);
+        assert_eq!(crc32(&inflated), read_u32(12));
+    }
+
+    #[test]
+    fn vmp_section_keeps_tiny_payload_plain() {
+        let raw: Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let section = vmp_section(isa::section::VMP_ISA, raw.clone());
+        assert_eq!(section.flags, 0);
+        assert_eq!(section.plaintext, raw);
+    }
 }
