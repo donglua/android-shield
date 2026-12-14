@@ -570,18 +570,33 @@ private:
         frame_.regs[dst].set_ref(ref, alias);
     }
 
+    // jvalue argument buffer: stack storage for the common
+    // parameter counts, heap only beyond that, so invoke does
+    // not allocate per call.
+    struct ArgBuffer {
+        jvalue stack[16];
+        std::vector<jvalue> heap;
+        jvalue* data = stack;
+        void prepare(std::uint8_t param_count) {
+            if (param_count > 16) {
+                heap.resize(param_count);
+                data = heap.data();
+            }
+        }
+    };
+
     // Build jvalue arguments from argv register slots. `first` is
     // the argv index of the first business argument (1 when argv[0]
-    // is the receiver). Wide kinds consume two slots.
+    // is the receiver). Wide kinds consume two slots. `out` must
+    // hold param_count values.
     bool build_args(const std::uint8_t* argv,
                     std::size_t argc,
                     std::size_t first,
                     const std::uint8_t* param_kinds,
                     std::uint8_t param_count,
-                    std::vector<jvalue>& out) noexcept {
+                    jvalue* out) noexcept {
         result_.fault_register = -1;
         std::size_t slot = first;
-        out.clear();
         for (std::uint8_t i = 0; i < param_count; ++i) {
             if (slot >= argc) {
                 return false;
@@ -603,7 +618,7 @@ private:
                 case shld::value_kind::OBJ: v.l = reg.ref_handle; break;
                 default: return false;
             }
-            out.push_back(v);
+            out[i] = v;
             slot += (param_kinds[i] == shld::value_kind::LONG ||
                      param_kinds[i] == shld::value_kind::DOUBLE)
                         ? 2
@@ -1031,8 +1046,10 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
             if (method == nullptr) return fail_flow(Status::kInvalidOpcode);
             const std::uint8_t* kinds = program_.pools.method_param_kinds(*method);
             if (kinds == nullptr) return fail_flow(Status::kInvalidOpcode);
-            std::vector<jvalue> args;
-            if (!build_args(c + 11, argc, 1, kinds, method->param_count, args)) {
+            ArgBuffer args;
+            args.prepare(method->param_count);
+            if (!build_args(c + 11, argc, 1, kinds, method->param_count,
+                            args.data)) {
                 return fail_flow(result_.fault_register >= 0
                                      ? Status::kRegisterOutOfBounds
                                      : Status::kInvalidOpcode);
@@ -1051,8 +1068,9 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
             }
-            jobject obj = env_->NewObjectA(ctor.cls(), ctor.mid(),
-                                           args.empty() ? nullptr : args.data());
+            jobject obj = env_->NewObjectA(
+                ctor.cls(), ctor.mid(),
+                method->param_count == 0 ? nullptr : args.data);
             if (jni_failed(flow)) return flow;
             store_ref(dst, obj);
             pc_ += 11 + argc;
@@ -1545,8 +1563,10 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
             return raise("java/lang/NullPointerException", Status::kJniException);
         }
     }
-    std::vector<jvalue> args;
-    if (!build_args(argv, argc, is_static ? 0 : 1, kinds, method->param_count, args)) {
+    ArgBuffer args;
+    args.prepare(method->param_count);
+    if (!build_args(argv, argc, is_static ? 0 : 1, kinds, method->param_count,
+                    args.data)) {
         return fail_flow(result_.fault_register >= 0 ? Status::kRegisterOutOfBounds
                                                       : Status::kInvalidOpcode);
     }
@@ -1567,8 +1587,9 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
             if (jni_failed(flow)) return flow;
             return fail_flow(Status::kInvalidOpcode);
         }
-        jobject obj = env_->NewObjectA(ctor.cls(), ctor.mid(),
-                                       args.empty() ? nullptr : args.data());
+        jobject obj = env_->NewObjectA(
+            ctor.cls(), ctor.mid(),
+            method->param_count == 0 ? nullptr : args.data);
         if (jni_failed(flow)) return flow;
         frame_.uninit_strings.erase(receiver_alias);
         for (auto& reg : frame_.regs) {
@@ -1618,7 +1639,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
     const jclass cls = resolved.cls();
     const jclass dispatch_cls = cls;
     const jmethodID mid = resolved.mid();
-    const jvalue* argv_j = args.empty() ? nullptr : args.data();
+    const jvalue* argv_j = method->param_count == 0 ? nullptr : args.data;
     const std::uint8_t ret = method->ret_kind;
     std::uint64_t raw = 0;
     jobject ref = nullptr;
