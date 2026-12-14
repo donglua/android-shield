@@ -395,3 +395,88 @@ fn fixture_dex_roundtrip_after_optimization() {
     assert_eq!(before - after, plan.removed_methods());
     assert!(reparsed.strings.len() <= dex.strings.len());
 }
+
+const ACC_PROTECTED: u32 = 0x0004;
+
+#[test]
+fn non_private_dead_methods_are_never_removed() {
+    // Public, protected, and package-private methods form the
+    // reachable surface (other packages, subclasses, reflection);
+    // only private methods are candidates.
+    let dex = build(
+        &[
+            ("deadPublic", ACC_PUBLIC | ACC_STATIC, ret()),
+            ("deadProtected", ACC_PROTECTED | ACC_STATIC, ret()),
+            ("deadPackage", ACC_STATIC, ret()),
+            ("deadPrivate", ACC_PRIVATE | ACC_STATIC, ret()),
+        ],
+        &[],
+        false,
+    );
+    let plan = analyze(std::slice::from_ref(&dex));
+    let removed: Vec<&str> = plan.per_dex[0]
+        .removals
+        .iter()
+        .map(|r| r.method_name.as_str())
+        .collect();
+    assert_eq!(removed, vec!["deadPrivate"]);
+}
+
+#[test]
+fn cross_dex_reference_keeps_private_method() {
+    // Reachability is cross-DEX: an invoke in a second DEX whose
+    // method reference names the same owner/name/signature keeps
+    // the private method in the first DEX alive.
+    let owner = build(&[("helper", ACC_PRIVATE | ACC_STATIC, ret())], &[], false);
+    let alone = analyze(std::slice::from_ref(&owner));
+    assert_eq!(alone.removed_methods(), 1, "unreferenced alone");
+    let caller = build(
+        &[
+            ("entry", ACC_PUBLIC | ACC_STATIC, invoke(1)),
+            ("helper", ACC_PUBLIC | ACC_STATIC, ret()),
+        ],
+        &[],
+        false,
+    );
+    let plan = analyze(&[owner, caller]);
+    assert_eq!(plan.per_dex.len(), 2);
+    assert!(
+        plan.per_dex[0].removals.is_empty(),
+        "cross-dex invoke must keep helper: {:?}",
+        plan.per_dex[0].removals
+    );
+}
+
+#[test]
+fn self_recursive_dead_private_method_is_removed() {
+    // A private method that only calls itself is a dead cluster of
+    // one; self-reference must not keep it alive.
+    let dex = build(
+        &[("loopDead", ACC_PRIVATE | ACC_STATIC, invoke(0))],
+        &[],
+        false,
+    );
+    let plan = analyze(std::slice::from_ref(&dex));
+    assert_eq!(plan.removed_methods(), 1);
+    assert_eq!(plan.per_dex[0].removals[0].method_name, "loopDead");
+}
+
+#[test]
+fn optimize_level_parsing_is_strict() {
+    assert_eq!(OptimizeLevel::parse("off").unwrap(), OptimizeLevel::Off);
+    assert_eq!(
+        OptimizeLevel::parse("conservative").unwrap(),
+        OptimizeLevel::Conservative
+    );
+    assert_eq!(OptimizeLevel::default(), OptimizeLevel::Conservative);
+    for bad in ["", "aggressive", "CONSERVATIVE", "on", " conservative"] {
+        assert!(OptimizeLevel::parse(bad).is_err(), "{bad:?} must reject");
+    }
+}
+
+#[test]
+fn empty_dex_set_yields_empty_plan() {
+    let plan = analyze(&[]);
+    assert_eq!(plan.removed_methods(), 0);
+    assert!(plan.per_dex.is_empty());
+}

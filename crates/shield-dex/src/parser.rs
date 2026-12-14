@@ -477,11 +477,11 @@ fn parse_encoded_value(
     // spec maximum. Wider payloads would truncate narrow types and
     // underflow the float/double shifts below.
     let max_value_arg = match value_type {
-        0x00 => 0,                    // byte
-        0x02 | 0x03 => 1,             // short, char
-        0x04 | 0x10 => 3,             // int, float
-        0x06 | 0x11 => 7,             // long, double
-        0x15..=0x1b => 3,             // index types
+        0x00 => 0,        // byte
+        0x02 | 0x03 => 1, // short, char
+        0x04 | 0x10 => 3, // int, float
+        0x06 | 0x11 => 7, // long, double
+        0x15..=0x1b => 3, // index types
         _ => 7,
     };
     if value_arg > max_value_arg {
@@ -1647,5 +1647,496 @@ mod tests {
         assert_eq!(debug.opcodes.last(), Some(&DebugOpcode::EndSequence));
         // Missing END_SEQUENCE is truncated.
         assert!(parse_debug_info(&bytes[..bytes.len() - 1], 0, test_counts()).is_err());
+    }
+
+    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn get_u32(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    /// Recompute signature and checksum after mutating a fixture so
+    /// parsing reaches the structural checks past the header.
+    fn reseal(bytes: &mut [u8]) {
+        let signature = sha1(&bytes[32..]);
+        bytes[12..32].copy_from_slice(&signature);
+        let checksum = adler32(&bytes[12..]);
+        put_u32(bytes, 8, checksum);
+    }
+
+    #[test]
+    fn rejects_id_tables_extending_past_eof() {
+        // Absurd string_ids size.
+        let mut bytes = minimal_dex(35);
+        put_u32(&mut bytes, 56, u32::MAX);
+        reseal(&mut bytes);
+        assert_eq!(
+            DexFile::parse(&bytes),
+            Err(DexError::TableOutOfBounds {
+                table: "string_ids"
+            })
+        );
+        // class_defs table starting too close to EOF for one item.
+        let mut bytes = minimal_dex(35);
+        let near_eof = (bytes.len() - 16) as u32;
+        put_u32(&mut bytes, 100, near_eof);
+        reseal(&mut bytes);
+        assert_eq!(
+            DexFile::parse(&bytes),
+            Err(DexError::TableOutOfBounds {
+                table: "class_defs"
+            })
+        );
+        // Table offset near u32::MAX must not wrap into range.
+        let mut bytes = minimal_dex(35);
+        put_u32(&mut bytes, 68, u32::MAX - 1); // type_ids_off
+        reseal(&mut bytes);
+        assert_eq!(
+            DexFile::parse(&bytes),
+            Err(DexError::TableOutOfBounds { table: "type_ids" })
+        );
+        // A zero-size table ignores its offset entirely.
+        let mut bytes = minimal_dex(35);
+        put_u32(&mut bytes, 96, 0); // class_defs_size
+        put_u32(&mut bytes, 100, u32::MAX);
+        reseal(&mut bytes);
+        assert!(DexFile::parse(&bytes).unwrap().class_defs.is_empty());
+    }
+
+    #[test]
+    fn rejects_unsorted_string_and_type_tables() {
+        // Swap the first two string_id offsets: "Lcom/example/A;"
+        // now precedes "I".
+        let mut bytes = minimal_dex(35);
+        let string_ids_off = get_u32(&bytes, 60) as usize;
+        let first = get_u32(&bytes, string_ids_off);
+        let second = get_u32(&bytes, string_ids_off + 4);
+        put_u32(&mut bytes, string_ids_off, second);
+        put_u32(&mut bytes, string_ids_off + 4, first);
+        reseal(&mut bytes);
+        assert_eq!(
+            DexFile::parse(&bytes),
+            Err(DexError::SortOrderViolation {
+                table: "string_ids"
+            })
+        );
+        // Duplicate type descriptor index.
+        let mut bytes = minimal_dex(35);
+        let type_ids_off = get_u32(&bytes, 68) as usize;
+        put_u32(&mut bytes, type_ids_off + 4, 0);
+        reseal(&mut bytes);
+        assert_eq!(
+            DexFile::parse(&bytes),
+            Err(DexError::SortOrderViolation { table: "type_ids" })
+        );
+    }
+
+    #[test]
+    fn id_table_index_bounds_and_sort_order() {
+        let counts = test_counts();
+        // type_ids descriptor index.
+        assert_eq!(
+            parse_types(&9u32.to_le_bytes(), 1, 0, counts.strings),
+            Err(DexError::IndexOutOfBounds {
+                table: "string_ids",
+                index: 9
+            })
+        );
+        // proto_ids shorty / return type indices and duplicate key.
+        let proto = |shorty: u32, ret: u32| {
+            let mut bytes = Vec::new();
+            for value in [shorty, ret, 0] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes
+        };
+        assert!(matches!(
+            parse_protos(&proto(9, 0), 1, 0, counts.strings, counts.types),
+            Err(DexError::IndexOutOfBounds {
+                table: "string_ids",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_protos(&proto(0, 9), 1, 0, counts.strings, counts.types),
+            Err(DexError::IndexOutOfBounds {
+                table: "type_ids",
+                ..
+            })
+        ));
+        let mut dup = proto(0, 0);
+        dup.extend_from_slice(&proto(1, 0));
+        assert_eq!(
+            parse_protos(&dup, 2, 0, counts.strings, counts.types),
+            Err(DexError::SortOrderViolation { table: "proto_ids" })
+        );
+        // field_ids / method_ids indices and duplicate keys.
+        let field = |class: u16, ty: u16, name: u32| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&class.to_le_bytes());
+            bytes.extend_from_slice(&ty.to_le_bytes());
+            bytes.extend_from_slice(&name.to_le_bytes());
+            bytes
+        };
+        assert!(matches!(
+            parse_fields(&field(9, 0, 0), 1, 0, counts.strings, counts.types),
+            Err(DexError::IndexOutOfBounds {
+                table: "type_ids",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_fields(&field(0, 0, 9), 1, 0, counts.strings, counts.types),
+            Err(DexError::IndexOutOfBounds {
+                table: "string_ids",
+                ..
+            })
+        ));
+        let mut dup = field(0, 0, 0);
+        dup.extend_from_slice(&field(0, 0, 0));
+        assert_eq!(
+            parse_fields(&dup, 2, 0, counts.strings, counts.types),
+            Err(DexError::SortOrderViolation { table: "field_ids" })
+        );
+        let method = |class: u16, proto_idx: u16, name: u32| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&class.to_le_bytes());
+            bytes.extend_from_slice(&proto_idx.to_le_bytes());
+            bytes.extend_from_slice(&name.to_le_bytes());
+            bytes
+        };
+        assert!(matches!(
+            parse_methods(
+                &method(0, 9, 0),
+                1,
+                0,
+                counts.strings,
+                counts.types,
+                counts.protos
+            ),
+            Err(DexError::IndexOutOfBounds {
+                table: "proto_ids",
+                ..
+            })
+        ));
+        let mut dup = method(0, 0, 0);
+        dup.extend_from_slice(&method(0, 0, 0));
+        assert_eq!(
+            parse_methods(&dup, 2, 0, counts.strings, counts.types, counts.protos),
+            Err(DexError::SortOrderViolation {
+                table: "method_ids"
+            })
+        );
+        // class_defs indices; NO_INDEX is accepted only for
+        // superclass and source file.
+        let class_def = |class: u32, superclass: u32, source: u32| {
+            let mut bytes = vec![0u8; 32];
+            put_u32(&mut bytes, 0, class);
+            put_u32(&mut bytes, 8, superclass);
+            put_u32(&mut bytes, 16, source);
+            bytes
+        };
+        assert!(parse_class_defs(&class_def(1, NO_INDEX, NO_INDEX), 1, 0, counts).is_ok());
+        for (bytes, table) in [
+            (class_def(9, NO_INDEX, NO_INDEX), "type_ids"),
+            (class_def(1, 9, NO_INDEX), "type_ids"),
+            (class_def(1, NO_INDEX, 9), "string_ids"),
+        ] {
+            assert!(matches!(
+                parse_class_defs(&bytes, 1, 0, counts),
+                Err(DexError::IndexOutOfBounds { table: t, .. }) if t == table
+            ));
+        }
+    }
+
+    #[test]
+    fn string_data_malformed_variants() {
+        // Empty string: utf16_size 0 and an immediate terminator.
+        let empty = parse_string_data(&[0, 0], 0).unwrap();
+        assert_eq!(empty.value, "");
+        // Declared UTF-16 length disagrees with the payload.
+        assert_eq!(
+            parse_string_data(&[2, b'A', 0], 0),
+            Err(DexError::BadStringData { offset: 0 })
+        );
+        assert_eq!(
+            parse_string_data(&[0, b'A', 0], 0),
+            Err(DexError::BadStringData { offset: 0 })
+        );
+        // Missing NUL terminator runs to EOF.
+        assert_eq!(
+            parse_string_data(&[1, b'A'], 0),
+            Err(DexError::BadStringData { offset: 0 })
+        );
+        // Offset past EOF fails in the length prefix.
+        assert!(matches!(
+            parse_string_data(b"abc", 100),
+            Err(DexError::Leb128 { offset: 100, .. })
+        ));
+        // Invalid MUTF-8 payload byte.
+        assert!(parse_string_data(&[1, 0xff, 0], 0).is_err());
+    }
+
+    #[test]
+    fn type_list_malformed_variants() {
+        // Offset zero means "no list" regardless of buffer contents.
+        assert_eq!(parse_type_list(&[], 0, 2).unwrap(), Vec::<u16>::new());
+        // A real list lives at a non-zero offset (0 is the sentinel).
+        let mut bytes = vec![0u8; 4];
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        assert_eq!(parse_type_list(&bytes, 4, 2).unwrap(), vec![0, 1]);
+        // Declared size overruns the buffer.
+        let mut bad = bytes.clone();
+        put_u32(&mut bad, 4, 3);
+        assert_eq!(
+            parse_type_list(&bad, 4, 4),
+            Err(DexError::BadTypeList { offset: 4 })
+        );
+        // Entry index out of bounds.
+        assert_eq!(
+            parse_type_list(&bytes, 4, 1),
+            Err(DexError::IndexOutOfBounds {
+                table: "type_ids",
+                index: 1
+            })
+        );
+        // Truncated size field and offset past EOF.
+        assert_eq!(
+            parse_type_list(&[0, 1, 0], 1, 2),
+            Err(DexError::BadTypeList { offset: 1 })
+        );
+        assert_eq!(
+            parse_type_list(&bytes, 100, 2),
+            Err(DexError::BadTypeList { offset: 100 })
+        );
+    }
+
+    #[test]
+    fn map_section_call_site_and_method_handle_malformed() {
+        use crate::header::MapItem;
+        let counts = test_counts();
+        let item = |type_code: u16, size: u32, offset: u32| MapItem {
+            type_code,
+            size,
+            offset,
+        };
+        // A duplicated section type in the map list is rejected.
+        let dup = vec![
+            item(map_type::METHOD_HANDLE_ITEM, 1, 0),
+            item(map_type::METHOD_HANDLE_ITEM, 1, 8),
+        ];
+        assert_eq!(
+            map_section(&dup, map_type::METHOD_HANDLE_ITEM),
+            Err(DexError::TableOutOfBounds { table: "map_list" })
+        );
+        // Method handle: unknown type, field index out of bounds,
+        // misaligned section offset; a valid method handle parses.
+        let handle = |handle_type: u16, idx: u16| {
+            let mut bytes = vec![0u8; 8];
+            bytes[0..2].copy_from_slice(&handle_type.to_le_bytes());
+            bytes[4..6].copy_from_slice(&idx.to_le_bytes());
+            bytes
+        };
+        let section = vec![item(map_type::METHOD_HANDLE_ITEM, 1, 0)];
+        assert_eq!(
+            parse_method_handles(&handle(9, 0), &section, counts),
+            Err(DexError::TableOutOfBounds {
+                table: "method_handles"
+            })
+        );
+        assert_eq!(
+            parse_method_handles(&handle(0, 99), &section, counts),
+            Err(DexError::IndexOutOfBounds {
+                table: "field_ids",
+                index: 99
+            })
+        );
+        assert_eq!(
+            parse_method_handles(&handle(4, 1), &section, counts).unwrap()[0].field_or_method_idx,
+            1
+        );
+        let misaligned = vec![item(map_type::METHOD_HANDLE_ITEM, 1, 2)];
+        assert!(parse_method_handles(&handle(4, 1), &misaligned, counts).is_err());
+        // Call sites: misaligned section, entry offset past EOF, and
+        // a valid one-element encoded array.
+        let misaligned = vec![item(map_type::CALL_SITE_ID_ITEM, 1, 2)];
+        assert!(matches!(
+            parse_call_sites(&[0u8; 8], &misaligned, counts),
+            Err(DexError::BadAnnotation { offset: 2 })
+        ));
+        let section = vec![item(map_type::CALL_SITE_ID_ITEM, 1, 0)];
+        assert!(parse_call_sites(&1000u32.to_le_bytes(), &section, counts).is_err());
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 0x1e]); // array of one null
+        assert_eq!(
+            parse_call_sites(&bytes, &section, counts).unwrap(),
+            vec![vec![EncodedValue::Null]]
+        );
+    }
+
+    #[test]
+    fn encoded_value_depth_width_and_index_limits() {
+        let counts = test_counts();
+        let parse = |bytes: &[u8]| {
+            let mut cursor = Cursor {
+                bytes,
+                pos: 0,
+                item_offset: 0,
+            };
+            parse_encoded_value(&mut cursor, counts, 0)
+        };
+        // Nesting past the depth cap is rejected, shallow nesting ok.
+        let mut deep = Vec::new();
+        for _ in 0..70 {
+            deep.extend_from_slice(&[0x1c, 0x01]); // array, one element
+        }
+        deep.push(0x1e);
+        assert_eq!(parse(&deep), Err(DexError::BadAnnotation { offset: 0 }));
+        let mut shallow = Vec::new();
+        for _ in 0..10 {
+            shallow.extend_from_slice(&[0x1c, 0x01]);
+        }
+        shallow.push(0x1e);
+        assert!(parse(&shallow).is_ok());
+        // value_arg wider than the type allows.
+        assert!(parse(&[0x5f]).is_err()); // boolean with arg 2
+        assert!(parse(&[0x20, 0x01, 0x02]).is_err()); // byte with arg 1
+        assert!(parse(&[0x3c, 0x00]).is_err()); // array with arg 1
+        assert!(parse(&[0x3e]).is_err()); // null with arg 1
+                                          // Index payloads are bounds-checked per table.
+        assert_eq!(
+            parse(&[0x17, 99]),
+            Err(DexError::IndexOutOfBounds {
+                table: "string_ids",
+                index: 99
+            })
+        );
+        assert_eq!(
+            parse(&[0x1b, 99]),
+            Err(DexError::IndexOutOfBounds {
+                table: "field_ids",
+                index: 99
+            })
+        );
+        // Truncated payload.
+        assert!(parse(&[0x04]).is_err());
+        // Absurd encoded-array element count fails before allocation.
+        let mut bytes = Vec::new();
+        write_uleb128(&mut bytes, u32::MAX);
+        assert_eq!(
+            parse_encoded_array(&bytes, 0, counts),
+            Err(DexError::BadAnnotation { offset: 0 })
+        );
+    }
+
+    #[test]
+    fn code_item_register_handler_and_debug_bounds() {
+        let counts = test_counts();
+        let bytes = code_item_bytes();
+        // ins_size larger than registers_size.
+        let mut bad = bytes.clone();
+        bad[0..2].copy_from_slice(&1u16.to_le_bytes());
+        bad[2..4].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            parse_code_item(&bad, 0, counts),
+            Err(DexError::BadCodeItem { offset: 0 })
+        );
+        // insns_size that cannot fit in the file.
+        let mut bad = bytes.clone();
+        put_u32(&mut bad, 12, u32::MAX);
+        assert_eq!(
+            parse_code_item(&bad, 0, counts),
+            Err(DexError::BadCodeItem { offset: 0 })
+        );
+        // Handler and catch-all addresses must land inside insns
+        // (handler list layout: size, sleb size, type, addr, catch).
+        let mut bad = bytes.clone();
+        bad[35] = 3; // handler addr == insns_size
+        assert_eq!(
+            parse_code_item(&bad, 0, counts),
+            Err(DexError::BadCodeItem { offset: 0 })
+        );
+        let mut bad = bytes.clone();
+        bad[36] = 3; // catch-all addr == insns_size
+        assert_eq!(
+            parse_code_item(&bad, 0, counts),
+            Err(DexError::BadCodeItem { offset: 0 })
+        );
+        // Absurd handler count and a missing handler list.
+        let mut bad = bytes.clone();
+        bad[32] = 100;
+        assert_eq!(
+            parse_code_item(&bad, 0, counts),
+            Err(DexError::BadCodeItem { offset: 0 })
+        );
+        assert!(parse_code_item(&bytes[..32], 0, counts).is_err());
+        // debug_info_off past EOF.
+        let mut bad = bytes.clone();
+        put_u32(&mut bad, 8, 1000);
+        assert!(matches!(
+            parse_code_item(&bad, 0, counts),
+            Err(DexError::Leb128 { offset: 1000, .. })
+        ));
+    }
+
+    #[test]
+    fn debug_info_index_and_count_bounds() {
+        let counts = test_counts();
+        // Absurd parameter count fails before allocation.
+        let mut bytes = Vec::new();
+        write_uleb128(&mut bytes, 1); // line_start
+        write_uleb128(&mut bytes, u32::MAX); // parameters_size
+        assert_eq!(
+            parse_debug_info(&bytes, 0, counts),
+            Err(DexError::BadDebugInfo { offset: 0 })
+        );
+        // Parameter name index out of bounds (uleb128p1: 99 -> 98).
+        let mut bytes = Vec::new();
+        write_uleb128(&mut bytes, 1);
+        write_uleb128(&mut bytes, 1);
+        write_uleb128(&mut bytes, 99);
+        bytes.push(0x00);
+        assert_eq!(
+            parse_debug_info(&bytes, 0, counts),
+            Err(DexError::IndexOutOfBounds {
+                table: "string_ids",
+                index: 98
+            })
+        );
+        // START_LOCAL with an out-of-bounds type index.
+        let mut bytes = Vec::new();
+        write_uleb128(&mut bytes, 1);
+        write_uleb128(&mut bytes, 0);
+        bytes.push(0x03);
+        write_uleb128(&mut bytes, 0); // register
+        write_uleb128(&mut bytes, 0); // no name
+        write_uleb128(&mut bytes, 99); // type idx 98
+        bytes.push(0x00);
+        assert_eq!(
+            parse_debug_info(&bytes, 0, counts),
+            Err(DexError::IndexOutOfBounds {
+                table: "type_ids",
+                index: 98
+            })
+        );
+        // SET_FILE with an out-of-bounds name index.
+        let mut bytes = Vec::new();
+        write_uleb128(&mut bytes, 1);
+        write_uleb128(&mut bytes, 0);
+        bytes.push(0x09);
+        write_uleb128(&mut bytes, 99);
+        bytes.push(0x00);
+        assert!(matches!(
+            parse_debug_info(&bytes, 0, counts),
+            Err(DexError::IndexOutOfBounds {
+                table: "string_ids",
+                ..
+            })
+        ));
     }
 }

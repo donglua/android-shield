@@ -811,4 +811,113 @@ vmp:
         assert!(Config::parse("vmp:\n  rules:\n    incldue:\n      - a.B#c\n").is_err());
         assert!(Config::parse("vmp:\n\tenabled: true\n").is_err());
     }
+
+    #[test]
+    fn rejects_duplicate_keys_and_unsupported_yaml_constructs() {
+        // Duplicate keys at the top level and nested.
+        assert!(Config::parse("version: 1\nversion: 1\n").is_err());
+        assert!(Config::parse("vmp:\n  enabled: true\n  enabled: false\n").is_err());
+        assert!(Config::parse(
+            "vmp:\n  rules:\n    include:\n      - a.B\n    include:\n      - a.C\n"
+        )
+        .is_err());
+        // Flow collections, anchors, aliases, block scalars, tags.
+        assert!(Config::parse("vmp:\n  rules:\n    include: [a.B]\n").is_err());
+        assert!(Config::parse("mode: &anchor fast\n").is_err());
+        assert!(Config::parse("mode: *anchor\n").is_err());
+        assert!(Config::parse("mode: |\n  fast\n").is_err());
+        assert!(Config::parse("mode: !!str fast\n").is_err());
+        // An unquoted `*` list item is a YAML alias, not a rule;
+        // the quoted form is the whole-APK pattern.
+        assert!(Config::parse("vmp:\n  rules:\n    include:\n      - *\n").is_err());
+        let config = Config::parse("vmp:\n  rules:\n    include:\n      - \"*\"\n").unwrap();
+        assert_eq!(config.rules.include[0].class_pattern, "*");
+        // Unterminated quote.
+        assert!(Config::parse("mode: \"fast\n").is_err());
+    }
+
+    #[test]
+    fn rejects_bad_scalar_values() {
+        // Version must be exactly 1.
+        for text in [
+            "version: 2\n",
+            "version: 1.0\n",
+            "version: one\n",
+            "version:\n",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text:?}");
+        }
+        // Case-sensitive enum and boolean spellings.
+        assert!(Config::parse("mode: FAST\n").is_err());
+        assert!(Config::parse("abiFilter: ARM64-ONLY\n").is_err());
+        assert!(Config::parse("vmp:\n  scope: Core\n").is_err());
+        for value in ["yes", "True", "1", "on", ""] {
+            assert!(
+                Config::parse(&format!("vmp:\n  enabled: {value}\n")).is_err(),
+                "enabled: {value:?}"
+            );
+            assert!(
+                Config::parse(&format!("vmp:\n  skipUnsupported: {value}\n")).is_err(),
+                "skipUnsupported: {value:?}"
+            );
+        }
+        // The accepted spellings still parse.
+        let config = Config::parse(
+            "version: 1\nabiFilter: arm64-only\nvmp:\n  enabled: false\n  scope: app\n  skipUnsupported: false\n",
+        )
+        .unwrap();
+        assert_eq!(config.abi_filter, AbiFilter::Arm64Only);
+        assert!(!config.vmp_enabled);
+        assert_eq!(config.scope, Some(Scope::App));
+        assert!(!config.skip_unsupported);
+    }
+
+    #[test]
+    fn rejects_structure_mismatches() {
+        // Indented top level.
+        assert!(Config::parse("  version: 1\n").is_err());
+        // Line without a mapping colon, and a key with whitespace.
+        assert!(Config::parse("version 1\n").is_err());
+        assert!(Config::parse("my key: 1\n").is_err());
+        assert!(Config::parse(": 1\n").is_err());
+        // Scalar where a list belongs and vice versa.
+        assert!(Config::parse("vmp:\n  rules:\n    include: a.B\n").is_err());
+        assert!(Config::parse("vmp: true\n").is_err());
+        assert!(Config::parse("vmp:\n  rules: true\n").is_err());
+        assert!(Config::parse("version:\n  - 1\n").is_err());
+        // Empty list item (nested block in a list).
+        assert!(Config::parse("vmp:\n  rules:\n    include:\n      -\n").is_err());
+        // Inconsistent indentation: dedent to a level no block owns.
+        assert!(Config::parse("vmp:\n    enabled: true\n  scope: core\n").is_err());
+        // Unknown keys at every nesting level.
+        assert!(Config::parse("vmp:\n  bogus: true\n").is_err());
+    }
+
+    #[test]
+    fn quoted_scalars_comments_and_crlf() {
+        // Quoted scalars, a `#` inside a quoted rule, and a trailing
+        // comment after a rule containing `#method`.
+        let config = Config::parse(
+            "version: \"1\"\nmode: 'fast'\nvmp:\n  scope: \"core\"\n  rules:\n    include:\n      - 'com.example.A#run(*)'\n      - com.example.B#run(*) # trailing comment\n",
+        )
+        .unwrap();
+        assert_eq!(config.scope, Some(Scope::Core));
+        assert_eq!(config.rules.include.len(), 2);
+        assert_eq!(config.rules.include[0].method_pattern, "run");
+        assert_eq!(config.rules.include[1].class_pattern, "com.example.B");
+        // CRLF line endings parse identically.
+        let crlf = SAMPLE.replace('\n', "\r\n");
+        let config = Config::parse(&crlf).unwrap();
+        assert_eq!(config.rules.include.len(), 2);
+        // Comment-only and whitespace-only files are empty configs.
+        for text in [
+            "# just a comment\n",
+            "   \n\n",
+            "#c\n  # indented comment\n",
+        ] {
+            let config = Config::parse(text).unwrap();
+            assert_eq!(config.scope, None, "{text:?}");
+            assert_eq!(config.rules_source, RulesSource::Config);
+        }
+    }
 }

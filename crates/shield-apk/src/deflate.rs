@@ -1113,4 +1113,159 @@ mod tests {
         // cross-checked here only against inflate; reference-decoder
         // verification is part of the compatibility gate.
     }
+
+    /// Emit a fixed-Huffman literal/length symbol (RFC 1951 §3.2.6).
+    fn fixed_lit(writer: &mut BitWriter, symbol: u32) {
+        match symbol {
+            0..=143 => writer.huffman(0x30 + symbol, 8),
+            144..=255 => writer.huffman(0x190 + (symbol - 144), 9),
+            256..=279 => writer.huffman(symbol - 256, 7),
+            _ => writer.huffman(0xc0 + (symbol - 280), 8),
+        }
+    }
+
+    fn fixed_block(build: impl Fn(&mut BitWriter)) -> Vec<u8> {
+        let mut writer = BitWriter::new();
+        writer.bits(1, 1); // BFINAL
+        writer.bits(1, 2); // BTYPE = fixed Huffman
+        build(&mut writer);
+        writer.finish()
+    }
+
+    #[test]
+    fn inflate_distance_and_symbol_boundaries() {
+        // Distance reaching before the start of the output.
+        let stream = fixed_block(|w| {
+            fixed_lit(w, u32::from(b'A'));
+            fixed_lit(w, 257); // length 3
+            w.huffman(1, 5); // distance 2, only 1 byte emitted
+        });
+        assert!(inflate(&stream, 10).is_err());
+        // Invalid distance symbols 30 and 31.
+        for dist_symbol in [30, 31] {
+            let stream = fixed_block(|w| {
+                fixed_lit(w, u32::from(b'A'));
+                fixed_lit(w, 257);
+                w.huffman(dist_symbol, 5);
+            });
+            assert!(inflate(&stream, 10).is_err(), "dist {dist_symbol}");
+        }
+        // Invalid literal/length symbols 286 and 287.
+        for symbol in [286, 287] {
+            let stream = fixed_block(|w| fixed_lit(w, symbol));
+            assert!(inflate(&stream, 10).is_err(), "symbol {symbol}");
+        }
+        // Distance exactly equal to the output length is legal.
+        let stream = fixed_block(|w| {
+            fixed_lit(w, u32::from(b'a'));
+            fixed_lit(w, u32::from(b'b'));
+            fixed_lit(w, 257); // length 3
+            w.huffman(1, 5); // distance 2
+            fixed_lit(w, 256);
+        });
+        assert_eq!(inflate(&stream, 5).unwrap(), b"ababa");
+        // Maximum length symbol 285 (258 bytes) at distance 1.
+        let stream = fixed_block(|w| {
+            fixed_lit(w, u32::from(b'A'));
+            fixed_lit(w, 285);
+            w.huffman(0, 5);
+            fixed_lit(w, 256);
+        });
+        assert_eq!(inflate(&stream, 259).unwrap(), vec![b'A'; 259]);
+    }
+
+    #[test]
+    fn inflate_dynamic_table_malformed() {
+        // Header: BFINAL=1, BTYPE=10, HLIT=257, HDIST=1, HCLEN=4.
+        // The four code-length-code lengths cover symbols
+        // [16, 17, 18, 0] in CLEN_ORDER.
+        let dynamic = |clen: [u32; 4], body: &dyn Fn(&mut BitWriter)| {
+            let mut writer = BitWriter::new();
+            writer.bits(1, 1);
+            writer.bits(2, 2);
+            writer.bits(0, 5); // HLIT
+            writer.bits(0, 5); // HDIST
+            writer.bits(0, 4); // HCLEN
+            for len in clen {
+                writer.bits(len, 3);
+            }
+            body(&mut writer);
+            writer.finish()
+        };
+        // Over-subscribed code-length code (four 1-bit codes).
+        assert!(inflate(&dynamic([1, 1, 1, 1], &|_| {}), 0).is_err());
+        // Repeat-previous (16) as the very first length symbol.
+        // Symbols 0 and 16 get 1-bit codes 0 and 1 respectively.
+        let stream = dynamic([1, 0, 0, 1], &|w| w.bits(1, 1));
+        assert!(inflate(&stream, 0).is_err());
+        // All-zero lengths via symbol 18 repeats: the end-of-block
+        // code (256) ends up missing. Symbols 0 and 18 get 1-bit
+        // codes 0 and 1; repeats of 138 + 120 fill all 258 lengths.
+        let stream = dynamic([0, 0, 1, 1], &|w| {
+            w.bits(1, 1);
+            w.bits(127, 7); // repeat 138
+            w.bits(1, 1);
+            w.bits(109, 7); // repeat 120
+        });
+        assert!(inflate(&stream, 0).is_err());
+        // A repeat that overflows the declared table size.
+        let stream = dynamic([0, 0, 1, 1], &|w| {
+            w.bits(1, 1);
+            w.bits(127, 7);
+            w.bits(1, 1);
+            w.bits(127, 7); // 138 + 138 > 258
+        });
+        assert!(inflate(&stream, 0).is_err());
+        // Truncated dynamic header.
+        assert!(inflate(&[0b0000_0101], 0).is_err());
+        assert!(inflate(&[], 0).is_err());
+    }
+
+    #[test]
+    fn inflate_stored_block_boundaries() {
+        // Empty final stored block.
+        assert_eq!(
+            inflate(&[0x01, 0x00, 0x00, 0xff, 0xff], 0).unwrap(),
+            Vec::<u8>::new()
+        );
+        // Non-final stored block followed by a final one.
+        let mut stream = vec![0x00, 0x02, 0x00, 0xfd, 0xff];
+        stream.extend_from_slice(b"ab");
+        stream.extend_from_slice(&[0x01, 0x01, 0x00, 0xfe, 0xff]);
+        stream.extend_from_slice(b"c");
+        assert_eq!(inflate(&stream, 3).unwrap(), b"abc");
+        // Declared LEN longer than the remaining payload.
+        let mut stream = vec![0x01, 0x05, 0x00, 0xfa, 0xff];
+        stream.extend_from_slice(b"ab");
+        assert!(inflate(&stream, 5).is_err());
+        // Stored payload exceeding the declared uncompressed size.
+        let mut stream = vec![0x01, 0x03, 0x00, 0xfc, 0xff];
+        stream.extend_from_slice(b"abc");
+        assert!(inflate(&stream, 2).is_err());
+        // Non-final block with nothing after it.
+        let mut stream = vec![0x00, 0x01, 0x00, 0xfe, 0xff];
+        stream.extend_from_slice(b"a");
+        assert!(inflate(&stream, 1).is_err());
+    }
+
+    #[test]
+    fn deflate_roundtrip_max_distance_and_long_runs() {
+        // A repeat at the maximum DEFLATE distance (32768).
+        let mut state = 0x8765_4321u32;
+        let mut data: Vec<u8> = (0..32_768)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let head = data[..200].to_vec();
+        data.extend_from_slice(&head);
+        roundtrip(&data);
+        // Long periodic run crossing many maximum-length matches.
+        roundtrip(&b"abc".repeat(30_000));
+        // Exactly one maximum match plus a trailing literal.
+        let mut data = vec![b'z'; 259];
+        data.push(b'y');
+        roundtrip(&data);
+    }
 }

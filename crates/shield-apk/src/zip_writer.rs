@@ -321,4 +321,87 @@ mod tests {
             Err(ApkError::BadWorkspace { .. })
         ));
     }
+
+    #[test]
+    fn rejects_empty_name_directory_payload_and_oversized_fields() {
+        let bad = |entries: Vec<WriteEntry>| {
+            assert!(matches!(
+                write_zip(&entries),
+                Err(ApkError::BadWorkspace { .. })
+            ));
+        };
+        bad(vec![WriteEntry::new(
+            "",
+            CompressionMethod::Stored,
+            vec![1],
+        )]);
+        // Directory entries must not carry a payload.
+        bad(vec![WriteEntry::new(
+            "assets/",
+            CompressionMethod::Stored,
+            vec![1],
+        )]);
+        // Name and extra fields are u16-length-prefixed in ZIP.
+        bad(vec![WriteEntry::new(
+            &"a".repeat(u16::MAX as usize + 1),
+            CompressionMethod::Stored,
+            vec![1],
+        )]);
+        let mut entry = WriteEntry::new("a.txt", CompressionMethod::Stored, vec![1]);
+        entry.local_extra = vec![0u8; u16::MAX as usize + 1];
+        bad(vec![entry]);
+        let mut entry = WriteEntry::new("a.txt", CompressionMethod::Stored, vec![1]);
+        entry.central_extra = vec![0u8; u16::MAX as usize + 1];
+        bad(vec![entry]);
+    }
+
+    #[test]
+    fn empty_archive_directory_and_empty_file_roundtrip() {
+        // No entries: a bare EOCD that our reader accepts.
+        let bytes = write_zip(&[]).unwrap();
+        assert_eq!(bytes.len(), 22);
+        assert!(ZipArchive::parse(&bytes).unwrap().entries.is_empty());
+        // Directory entry plus an empty deflated file.
+        let entries = vec![
+            WriteEntry::new("assets/", CompressionMethod::Stored, Vec::new()),
+            WriteEntry::new("assets/empty.txt", CompressionMethod::Deflated, Vec::new()),
+        ];
+        let bytes = write_zip(&entries).unwrap();
+        let archive = ZipArchive::parse(&bytes).unwrap();
+        assert!(archive.entries[0].is_directory());
+        let empty = archive.entry("assets/empty.txt").unwrap();
+        assert_eq!(empty.uncompressed_size, 0);
+        assert_eq!(
+            inflate(&bytes[empty.data_range()], 0).unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn incompressible_fallback_except_dex_entries() {
+        // Deterministic pseudo-random payload: DEFLATE cannot shrink
+        // it, so a plain entry falls back to STORED while a dex
+        // entry stays DEFLATED (dex entries must remain deflated
+        // for the runtime loader policy).
+        let mut state = 0x1234_5678u32;
+        let data: Vec<u8> = (0..4096)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let entries = vec![
+            WriteEntry::new("assets/blob.bin", CompressionMethod::Deflated, data.clone()),
+            WriteEntry::new("classes2.dex", CompressionMethod::Deflated, data.clone()),
+        ];
+        let bytes = write_zip(&entries).unwrap();
+        let archive = ZipArchive::parse(&bytes).unwrap();
+        assert_eq!(
+            archive.entry("assets/blob.bin").unwrap().method,
+            CompressionMethod::Stored
+        );
+        let dex = archive.entry("classes2.dex").unwrap();
+        assert_eq!(dex.method, CompressionMethod::Deflated);
+        assert_eq!(inflate(&bytes[dex.data_range()], data.len()).unwrap(), data);
+    }
 }

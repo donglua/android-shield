@@ -323,4 +323,206 @@ mod tests {
             ]
         );
     }
+
+    /// Smallest structurally valid header: 0x70 bytes, no sections.
+    fn bare_header() -> Vec<u8> {
+        let mut bytes = vec![0u8; HEADER_SIZE];
+        bytes[0..8].copy_from_slice(b"dex\n035\0");
+        let put = |bytes: &mut Vec<u8>, offset: usize, value: u32| {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(&mut bytes, 32, HEADER_SIZE as u32); // file_size
+        put(&mut bytes, 36, HEADER_SIZE as u32); // header_size
+        put(&mut bytes, 40, ENDIAN_TAG);
+        let signature = sha1(&bytes[32..]);
+        bytes[12..32].copy_from_slice(&signature);
+        let checksum = adler32(&bytes[12..]);
+        put(&mut bytes, 8, checksum);
+        bytes
+    }
+
+    #[test]
+    fn parse_header_accepts_bare_header_and_rejects_magic_variants() {
+        let header = parse_header(&bare_header()).unwrap();
+        assert_eq!(header.version, 35);
+        assert_eq!(header.file_size as usize, HEADER_SIZE);
+        assert_eq!(header.map_off, 0);
+        assert_eq!(header.string_ids_size, 0);
+
+        // Truncation at and below the fixed header size.
+        assert_eq!(
+            parse_header(&bare_header()[..HEADER_SIZE - 1]),
+            Err(DexError::Truncated { offset: 0 })
+        );
+        assert_eq!(parse_header(&[]), Err(DexError::Truncated { offset: 0 }));
+
+        // Non-digit version bytes and a missing NUL terminator are
+        // bad magic, not an unsupported version.
+        for magic in [b"dex\n03a\0", b"dex\n035x", b"dex 035\0", b"odex035\0"] {
+            let mut bytes = bare_header();
+            bytes[0..8].copy_from_slice(magic);
+            assert_eq!(parse_header(&bytes), Err(DexError::BadMagic), "{magic:?}");
+        }
+        // Digit versions outside 35..=40 report the parsed number.
+        for (magic, version) in [(b"dex\n034\0", 34), (b"dex\n999\0", 999)] {
+            let mut bytes = bare_header();
+            bytes[0..8].copy_from_slice(magic);
+            assert_eq!(
+                parse_header(&bytes),
+                Err(DexError::UnsupportedVersion(version))
+            );
+        }
+    }
+
+    #[test]
+    fn parse_header_rejects_bad_header_size_endian_and_file_size() {
+        // These fields are validated before signature/checksum, so
+        // mutating them in place reaches the specific error.
+        for bad_size in [0u32, 0x6c, 0x74, u32::MAX] {
+            let mut bytes = bare_header();
+            bytes[36..40].copy_from_slice(&bad_size.to_le_bytes());
+            assert_eq!(parse_header(&bytes), Err(DexError::BadHeaderSize(bad_size)));
+        }
+        for bad_tag in [0u32, REVERSE_ENDIAN_TAG, ENDIAN_TAG ^ 1] {
+            let mut bytes = bare_header();
+            bytes[40..44].copy_from_slice(&bad_tag.to_le_bytes());
+            assert_eq!(parse_header(&bytes), Err(DexError::BadEndianTag(bad_tag)));
+        }
+        // file_size smaller and larger than the actual input, plus a
+        // trailing byte appended to an otherwise valid file.
+        for bad_len in [0u32, (HEADER_SIZE - 1) as u32, (HEADER_SIZE + 1) as u32] {
+            let mut bytes = bare_header();
+            bytes[32..36].copy_from_slice(&bad_len.to_le_bytes());
+            assert_eq!(
+                parse_header(&bytes),
+                Err(DexError::FileSizeMismatch {
+                    header: bad_len,
+                    actual: HEADER_SIZE,
+                })
+            );
+        }
+        let mut bytes = bare_header();
+        bytes.push(0);
+        assert_eq!(
+            parse_header(&bytes),
+            Err(DexError::FileSizeMismatch {
+                header: HEADER_SIZE as u32,
+                actual: HEADER_SIZE + 1,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_map_list_boundaries() {
+        // Zero map_off is an empty list even for an empty file.
+        assert_eq!(parse_map_list(&[], 0).unwrap(), Vec::new());
+        assert_eq!(parse_map_list(&bare_header(), 0).unwrap(), Vec::new());
+
+        // One exact-fit item; the two padding bytes are ignored.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&map_type::STRING_ID_ITEM.to_le_bytes());
+        bytes.extend_from_slice(&0xbeefu16.to_le_bytes()); // unused padding
+        bytes.extend_from_slice(&7u32.to_le_bytes());
+        bytes.extend_from_slice(&0x70u32.to_le_bytes());
+        assert_eq!(
+            parse_map_list(&bytes, 0).unwrap(),
+            Vec::new(),
+            "map_off 0 never reads the list"
+        );
+        let mut prefixed = vec![0u8; 4];
+        prefixed.extend_from_slice(&bytes);
+        assert_eq!(
+            parse_map_list(&prefixed, 4).unwrap(),
+            vec![MapItem {
+                type_code: map_type::STRING_ID_ITEM,
+                size: 7,
+                offset: 0x70,
+            }]
+        );
+
+        // Zero items at a valid offset.
+        assert_eq!(parse_map_list(&[9, 0, 0, 0, 0], 1).unwrap(), Vec::new());
+
+        // Offset at/past EOF cannot even read the size field.
+        assert_eq!(
+            parse_map_list(&bytes, bytes.len() as u32),
+            Err(DexError::Truncated {
+                offset: bytes.len()
+            })
+        );
+        assert!(matches!(
+            parse_map_list(&bytes, u32::MAX),
+            Err(DexError::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_map_list_rejects_size_overrun_without_huge_allocation() {
+        // Declared size one item past what the buffer can hold, and
+        // the maximal size: both must fail on the bounds check that
+        // runs before any allocation sized by the corrupt field.
+        for size in [2u32, 1_000_000, u32::MAX] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&size.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 12]); // room for one item
+            let mut prefixed = vec![0u8; 4];
+            prefixed.extend_from_slice(&bytes);
+            assert_eq!(
+                parse_map_list(&prefixed, 4),
+                Err(DexError::TableOutOfBounds { table: "map_list" }),
+                "size={size}"
+            );
+        }
+        // A list whose last item is cut short by one byte.
+        let mut bytes = vec![0u8; 4];
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 11]);
+        assert_eq!(
+            parse_map_list(&bytes, 4),
+            Err(DexError::TableOutOfBounds { table: "map_list" })
+        );
+    }
+
+    #[test]
+    fn sha1_padding_boundaries() {
+        // Lengths around the 55/56-byte padding edge and block
+        // boundaries; digests cross-checked against a reference
+        // implementation for data[i] = (i * 7 + 3) % 256.
+        let cases: [(usize, &str); 6] = [
+            (55, "ddf57317ef34bfee3b6df83d359098930eb278bc"),
+            (56, "a0d492bb0fc889d0eca3bc137066ab6f4f74f369"),
+            (63, "c55856749bef509bdfe6bfebfc7bf4e793e82132"),
+            (64, "bede92be29c3874e1b54ddc77988d606fc857a8e"),
+            (65, "b05a80522b053d6dc7e0a517d0e70212c7dad11f"),
+            (120, "82134b02fb3f702491be9bed581eeab59334acb2"),
+        ];
+        for (len, expected_hex) in cases {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 7 + 3) % 256) as u8).collect();
+            let digest = sha1(&data);
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, expected_hex, "len={len}");
+        }
+    }
+
+    #[test]
+    fn adler32_chunk_boundaries() {
+        // 5552 is the internal block size; values cross-checked
+        // against a reference implementation for
+        // data[i] = (i * 31 + 7) % 256.
+        let cases: [(usize, u32); 5] = [
+            (5551, 0x5f26_cd87),
+            (5552, 0x2cf4_cdbf),
+            (5553, 0xfb0a_ce16),
+            (11104, 0x4089_9b8c),
+            (20000, 0xa42c_eb2b),
+        ];
+        for (len, expected) in cases {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) % 256) as u8).collect();
+            assert_eq!(adler32(&data), expected, "len={len}");
+        }
+        // All-0xff input maximizes the accumulators per block.
+        assert_eq!(adler32(&[0xff; 5552]), adler32(&[0xff; 5552]));
+        assert_ne!(adler32(&[0xff; 5552]), adler32(&[0xff; 5553]));
+    }
 }

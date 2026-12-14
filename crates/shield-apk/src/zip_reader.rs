@@ -582,4 +582,251 @@ mod tests {
         assert_eq!(dex_index("assets/classes2.dex"), None);
         assert_eq!(dex_index("classes.dex.bak"), None);
     }
+
+    fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn get_u32(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    /// (eocd_offset, cd_offset) for a fixture built without a comment.
+    fn offsets(zip: &[u8]) -> (usize, usize) {
+        let eocd = zip.len() - 22;
+        (eocd, get_u32(zip, eocd + 16) as usize)
+    }
+
+    #[test]
+    fn rejects_multi_disk_and_zip64_eocd() {
+        let base = build_zip(&[("a.txt", 0, b"x", &[])], 0, b"");
+        let (eocd, _) = offsets(&base);
+        // Non-zero disk numbers and per-disk count disagreement.
+        for (at, value) in [(eocd + 4, 1u16), (eocd + 6, 1), (eocd + 8, 0)] {
+            let mut zip = base.clone();
+            put_u16(&mut zip, at, value);
+            assert_eq!(ZipArchive::parse(&zip), Err(ApkError::MultiDisk));
+        }
+        // ZIP64 sentinels in each EOCD field.
+        let mut zip = base.clone();
+        put_u16(&mut zip, eocd + 8, u16::MAX);
+        put_u16(&mut zip, eocd + 10, u16::MAX);
+        assert_eq!(ZipArchive::parse(&zip), Err(ApkError::Zip64Unsupported));
+        for at in [eocd + 12, eocd + 16] {
+            let mut zip = base.clone();
+            put_u32(&mut zip, at, u32::MAX);
+            assert_eq!(ZipArchive::parse(&zip), Err(ApkError::Zip64Unsupported));
+        }
+    }
+
+    #[test]
+    fn rejects_cd_overrun_count_mismatch_and_bad_signature() {
+        let base = build_zip(&[("a.txt", 0, b"x", &[])], 0, b"");
+        let (eocd, cd) = offsets(&base);
+        // Central Directory size running into the EOCD.
+        let mut zip = base.clone();
+        let cd_size = get_u32(&zip, eocd + 12);
+        put_u32(&mut zip, eocd + 12, cd_size + 1);
+        assert_eq!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::CentralDirectoryOutOfBounds)
+        );
+        // Central Directory offset at the EOCD itself.
+        let mut zip = base.clone();
+        put_u32(&mut zip, eocd + 16, eocd as u32);
+        assert_eq!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::CentralDirectoryOutOfBounds)
+        );
+        // EOCD claims two entries, the directory holds one.
+        let mut zip = base.clone();
+        put_u16(&mut zip, eocd + 8, 2);
+        put_u16(&mut zip, eocd + 10, 2);
+        assert_eq!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::EntryCountMismatch { eocd: 2, parsed: 1 })
+        );
+        // Corrupt Central Directory signature.
+        let mut zip = base.clone();
+        zip[cd] ^= 0xff;
+        assert!(matches!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::BadSignature { offset, .. }) if offset == cd
+        ));
+    }
+
+    #[test]
+    fn rejects_encrypted_non_utf8_and_zip64_entries() {
+        let base = build_zip(&[("a.txt", 0, b"x", &[])], 0, b"");
+        let (_, cd) = offsets(&base);
+        // Encryption flag bit.
+        let mut zip = base.clone();
+        put_u16(&mut zip, cd + 8, 0x0001);
+        assert_eq!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::EncryptedEntry {
+                name: "a.txt".to_owned()
+            })
+        );
+        // Non-UTF-8 entry name in the Central Directory.
+        let mut zip = base.clone();
+        zip[cd + 46] = 0xff;
+        assert_eq!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::BadEntryName { offset: cd + 46 })
+        );
+        // ZIP64 sentinels in entry sizes / local header offset.
+        for at in [cd + 20, cd + 24, cd + 42] {
+            let mut zip = base.clone();
+            put_u32(&mut zip, at, u32::MAX);
+            assert_eq!(ZipArchive::parse(&zip), Err(ApkError::Zip64Unsupported));
+        }
+        // Entry starting on another disk.
+        let mut zip = base.clone();
+        put_u16(&mut zip, cd + 34, 1);
+        assert_eq!(ZipArchive::parse(&zip), Err(ApkError::MultiDisk));
+    }
+
+    #[test]
+    fn rejects_local_header_mismatch_and_data_overrun() {
+        let base = build_zip(&[("a.txt", 0, b"x", &[])], 0, b"");
+        let (_, cd) = offsets(&base);
+        // Local name disagrees with the Central Directory.
+        let mut zip = base.clone();
+        zip[30] = b'b';
+        assert_eq!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::LocalHeaderMismatch {
+                name: "a.txt".to_owned()
+            })
+        );
+        // Local method disagrees (deflated locally, stored centrally).
+        let mut zip = base.clone();
+        put_u16(&mut zip, 8, 8);
+        assert!(matches!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::LocalHeaderMismatch { .. })
+        ));
+        // Compressed size reaching into the Central Directory.
+        let mut zip = base.clone();
+        put_u32(&mut zip, cd + 20, 1000);
+        assert_eq!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::EntryDataOutOfBounds {
+                name: "a.txt".to_owned()
+            })
+        );
+        // Local header offset pointing at the Central Directory or
+        // past EOF.
+        let mut zip = base.clone();
+        put_u32(&mut zip, cd + 42, cd as u32);
+        assert!(matches!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::BadSignature { offset, .. }) if offset == cd
+        ));
+        let mut zip = base.clone();
+        let past_eof = (zip.len() + 100) as u32;
+        put_u32(&mut zip, cd + 42, past_eof);
+        assert!(matches!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn signing_block_size_inconsistencies_are_rejected() {
+        let base = build_zip(&[("a.txt", 0, b"x", &[])], 4096, b"");
+        let (_, cd) = offsets(&base);
+        let block_start = cd - 4096;
+        // Leading and trailing size fields must agree with each other
+        // and with the block extent.
+        let mut zip = base.clone();
+        zip[block_start] ^= 0xff;
+        assert!(matches!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        let mut zip = base.clone();
+        zip[cd - 24] ^= 0xff;
+        assert!(matches!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // Declared size smaller than header plus footer.
+        let mut zip = base.clone();
+        zip[block_start..block_start + 8].copy_from_slice(&16u64.to_le_bytes());
+        zip[cd - 24..cd - 16].copy_from_slice(&16u64.to_le_bytes());
+        assert!(matches!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // Size field that would overflow when the leading field is
+        // added back.
+        let mut zip = base.clone();
+        zip[cd - 24..cd - 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // Entry data must end where the signing block begins, not
+        // merely before the Central Directory.
+        let mut zip = base.clone();
+        put_u32(&mut zip, cd + 20, 100);
+        assert_eq!(
+            ZipArchive::parse(&zip),
+            Err(ApkError::EntryDataOutOfBounds {
+                name: "a.txt".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn eocd_search_skips_false_signatures_and_bounds_comment() {
+        // An EOCD signature embedded in the comment whose comment
+        // length does not line up must not shadow the real record.
+        let mut comment = Vec::new();
+        comment.extend_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+        comment.extend_from_slice(&[0u8; 18]);
+        comment.extend_from_slice(b"xyz");
+        let zip = build_zip(&[("a.txt", 0, b"x", &[])], 0, &comment);
+        let archive = ZipArchive::parse(&zip).unwrap();
+        assert_eq!(archive.eocd.comment, comment);
+        assert_eq!(archive.entries.len(), 1);
+        // Trailing garbage after the EOCD invalidates the record.
+        let mut zip = build_zip(&[("a.txt", 0, b"x", &[])], 0, b"");
+        zip.extend_from_slice(b"junk");
+        assert_eq!(ZipArchive::parse(&zip), Err(ApkError::EocdNotFound));
+        // Empty archive: a bare EOCD parses with no entries.
+        let archive = ZipArchive::parse(&build_zip(&[], 0, b"")).unwrap();
+        assert!(archive.entries.is_empty());
+        assert_eq!(archive.signing_block, None);
+        // Maximal comment length still finds the record.
+        let comment = vec![b'c'; u16::MAX as usize];
+        let zip = build_zip(&[("a.txt", 0, b"x", &[])], 0, &comment);
+        let archive = ZipArchive::parse(&zip).unwrap();
+        assert_eq!(archive.eocd.comment.len(), u16::MAX as usize);
+    }
+
+    #[test]
+    fn entry_name_classification_edges() {
+        assert_eq!(dex_index("classes0.dex"), None);
+        assert_eq!(dex_index("classes01.dex"), None);
+        assert_eq!(dex_index("classes4294967296.dex"), None); // u32 overflow
+        assert_eq!(dex_index("classes2.DEX"), None);
+        assert_eq!(dex_index("classes-2.dex"), None);
+        assert_eq!(native_lib_abi("lib/arm64-v8a/libx.so"), Some("arm64-v8a"));
+        assert_eq!(native_lib_abi("lib//libx.so"), None);
+        assert_eq!(native_lib_abi("lib/arm64-v8a/sub/libx.so"), None);
+        assert_eq!(native_lib_abi("lib/arm64-v8a/libx.so.bak"), None);
+        assert_eq!(native_lib_abi("lib/arm64-v8a/"), None);
+        // v1 cleanup matches the extension case-insensitively but
+        // requires the exact META-INF/ prefix.
+        assert!(is_v1_signature_entry("META-INF/cert.sf"));
+        assert!(!is_v1_signature_entry("meta-inf/CERT.SF"));
+        assert!(!is_v1_signature_entry("META-INF/sub/CERT.SF"));
+    }
 }

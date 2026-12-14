@@ -217,7 +217,10 @@ impl Montgomery {
 /// matches the host-side signing threat model here (no shared-machine
 /// timing adversary in scope for this work package).
 pub(crate) fn big_modpow(base: &BigUint, exponent: &BigUint, modulus: &BigUint) -> BigUint {
-    if modulus.len() == 1 && modulus[0] == 1 {
+    // Modulus 0 (malformed key material) and 1 both collapse to
+    // zero; returning keeps the function total instead of panicking
+    // in the reduction below.
+    if modulus.is_empty() || (modulus.len() == 1 && modulus[0] == 1) {
         return Vec::new();
     }
     if modulus.first().is_none_or(|limb| limb & 1 == 0) {
@@ -288,5 +291,80 @@ mod tests {
             assert_eq!(got.first().copied().unwrap_or(0) as u128, expected);
             assert!(got.len() <= 1);
         }
+    }
+
+    #[test]
+    fn modpow_zero_even_and_oversized_base_boundaries() {
+        let b = |v: u32| vec![v];
+        // Zero modulus: the function is documented as total, so it
+        // must return (empty, like modulus 1) instead of panicking
+        // on a malformed key/certificate modulus.
+        assert_eq!(big_modpow(&b(2), &b(3), &Vec::new()), Vec::<u32>::new());
+        assert_eq!(
+            big_modpow(&Vec::new(), &Vec::new(), &Vec::new()),
+            Vec::<u32>::new()
+        );
+        // Zero base and zero exponent.
+        assert_eq!(big_modpow(&Vec::new(), &b(5), &b(7)), Vec::<u32>::new());
+        assert_eq!(big_modpow(&Vec::new(), &Vec::new(), &b(7)), b(1));
+        assert_eq!(big_modpow(&b(5), &Vec::new(), &b(6)), b(1));
+        // Base at or above the modulus is reduced first.
+        assert_eq!(big_modpow(&b(13), &b(2), &b(13)), Vec::<u32>::new());
+        assert_eq!(big_modpow(&b(100), &b(2), &b(7)), b(4));
+        // Even moduli take the non-Montgomery path; sweep against
+        // u128 arithmetic like the odd-modulus test.
+        let mut state = 0x0fed_cba9_8765_4321u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        for _ in 0..200 {
+            let modulus = (next() & !1).max(2); // even, at least 2
+            let base = next();
+            let exponent = next() % 64;
+            let mut expected = 1u128 % modulus as u128;
+            for _ in 0..exponent {
+                expected = expected * base as u128 % modulus as u128;
+            }
+            let got = big_modpow(&vec![base], &vec![exponent], &vec![modulus]);
+            assert_eq!(got.first().copied().unwrap_or(0) as u128, expected);
+            assert!(got.len() <= 1);
+        }
+    }
+
+    #[test]
+    fn big_arithmetic_limb_boundaries() {
+        use std::cmp::Ordering;
+        // Byte conversion: leading zeros, empty, exact limb edges.
+        assert_eq!(big_from_bytes_be(&[]), Vec::<u32>::new());
+        assert_eq!(big_from_bytes_be(&[0, 0, 0]), Vec::<u32>::new());
+        assert_eq!(big_from_bytes_be(&[1, 0, 0, 0, 0]), vec![0, 1]);
+        assert_eq!(big_from_bytes_be(&[0xff; 4]), vec![u32::MAX]);
+        assert_eq!(big_to_bytes_be(&vec![0, 1], 5), vec![1, 0, 0, 0, 0]);
+        assert_eq!(big_to_bytes_be(&Vec::new(), 3), vec![0, 0, 0]);
+        assert_eq!(big_to_bytes_be(&vec![u32::MAX], 2), vec![0xff, 0xff]);
+        // Comparison across limb counts and within a limb.
+        assert_eq!(big_cmp(&vec![0, 1], &vec![u32::MAX]), Ordering::Greater);
+        assert_eq!(big_cmp(&vec![5], &vec![5]), Ordering::Equal);
+        assert_eq!(big_cmp(&Vec::new(), &vec![1]), Ordering::Less);
+        // Addition carry across limbs; multiplication by zero and
+        // across limbs; subtraction borrow.
+        assert_eq!(big_add(&vec![u32::MAX], &vec![1]), vec![0, 1]);
+        assert_eq!(big_add(&vec![u32::MAX, u32::MAX], &vec![1]), vec![0, 0, 1]);
+        assert_eq!(big_mul(&vec![u32::MAX], &Vec::new()), Vec::<u32>::new());
+        assert_eq!(
+            big_mul(&vec![u32::MAX], &vec![u32::MAX]),
+            vec![1, u32::MAX - 1]
+        );
+        let mut value = vec![0, 1];
+        big_sub_assign(&mut value, &vec![1]);
+        assert_eq!(value, vec![u32::MAX]);
+        // Remainder: exact multiple, equal, and smaller dividend.
+        assert_eq!(big_mod(vec![100], &vec![10]), Vec::<u32>::new());
+        assert_eq!(big_mod(vec![10], &vec![10]), Vec::<u32>::new());
+        assert_eq!(big_mod(vec![9], &vec![10]), vec![9]);
+        assert_eq!(big_mod(vec![0, 1], &vec![3]), vec![1]); // 2^32 mod 3
     }
 }

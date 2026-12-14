@@ -102,7 +102,7 @@ pub(crate) fn der_oid_arcs(element: &DerElement<'_>) -> Result<Vec<u32>, ApkErro
     let mut in_arc = false;
     for &byte in &element.content[1..] {
         value = value
-            .checked_shl(7)
+            .checked_mul(128)
             .and_then(|v| v.checked_add((byte & 0x7f) as u32))
             .ok_or_else(|| bad.clone())?;
         in_arc = true;
@@ -252,5 +252,106 @@ mod tests {
         // Two inner elements are rejected.
         let bytes = [0xa0, 0x06, 0x04, 0x01, b'a', 0x04, 0x01, b'b'];
         assert!(der_explicit(&element(&bytes), 0).is_err());
+    }
+
+    #[test]
+    fn read_der_length_boundaries() {
+        // Empty and single-byte inputs cannot hold tag plus length.
+        assert!(read_der(&[]).is_err());
+        assert!(read_der(&[0x30]).is_err());
+        // Indefinite length is not DER.
+        assert!(read_der(&[0x30, 0x80, 0x00, 0x00]).is_err());
+        // Long-form length using more than four bytes.
+        assert!(read_der(&[0x30, 0x85, 0, 0, 0, 0, 1, 0]).is_err());
+        // Long-form length header itself truncated.
+        assert!(read_der(&[0x30, 0x82, 0x01]).is_err());
+        // Declared content longer than the buffer.
+        assert!(read_der(&[0x04, 0x05, b'a', b'b']).is_err());
+        assert!(read_der(&[0x04, 0x82, 0xff, 0xff, b'a']).is_err());
+        // Zero-length content and exact long-form length parse, and
+        // the remainder is returned untouched.
+        let (element, rest) = read_der(&[0x04, 0x00, 0x05, 0x00]).unwrap();
+        assert_eq!(element.content, b"");
+        assert_eq!(rest, &[0x05, 0x00]);
+        let (element, rest) = read_der(&[0x04, 0x82, 0x00, 0x03, b'a', b'b', b'c', 0x00]).unwrap();
+        assert_eq!(element.content, b"abc");
+        assert_eq!(element.raw.len(), 7);
+        assert_eq!(rest, &[0x00]);
+        // Children walking rejects a truncated trailing element.
+        assert!(der_children(&[0x02, 0x01, 0x05, 0x02]).is_err());
+        assert_eq!(der_children(&[]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn der_integer_boundaries() {
+        // Zero and leading-zero forms collapse to the magnitude.
+        assert_eq!(
+            der_integer_bytes(&element(&[0x02, 0x01, 0x00])).unwrap(),
+            b""
+        );
+        assert_eq!(
+            der_integer_bytes(&element(&[0x02, 0x04, 0x00, 0x00, 0x01, 0x00])).unwrap(),
+            [0x01, 0x00]
+        );
+        // Empty content and wrong tag.
+        assert!(der_integer_bytes(&element(&[0x02, 0x00])).is_err());
+        assert!(der_integer_bytes(&element(&[0x04, 0x01, 0x01])).is_err());
+        // u32 maximum with its sign byte, and one byte past it.
+        assert_eq!(
+            der_integer_u32(&element(&[0x02, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff])).unwrap(),
+            u32::MAX
+        );
+        assert!(der_integer_u32(&element(&[0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00])).is_err());
+    }
+
+    #[test]
+    fn der_oid_arc_boundaries() {
+        // First byte packs the first two arcs, including arc0 = 2
+        // with a large arc1.
+        assert_eq!(
+            der_oid_arcs(&element(&[0x06, 0x01, 0x2a])).unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            der_oid_arcs(&element(&[0x06, 0x01, 0xff])).unwrap(),
+            vec![2, 175]
+        );
+        // Empty content.
+        assert!(der_oid_arcs(&element(&[0x06, 0x00])).is_err());
+        // Largest representable arc (u32::MAX) in base-128.
+        assert_eq!(
+            der_oid_arcs(&element(&[0x06, 0x06, 0x2a, 0x8f, 0xff, 0xff, 0xff, 0x7f])).unwrap(),
+            vec![1, 2, u32::MAX]
+        );
+        // An arc exceeding u32 must be rejected, not wrapped into a
+        // different (possibly recognized) OID.
+        assert!(der_oid_arcs(&element(&[
+            0x06, 0x07, 0x2a, 0x90, 0x80, 0x80, 0x80, 0x80, 0x00
+        ]))
+        .is_err());
+        assert!(der_oid_arcs(&element(&[
+            0x06, 0x0a, 0x2a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn der_string_boundaries() {
+        // TeletexString bytes map through Latin-1.
+        assert_eq!(
+            der_string(&element(&[0x14, 0x03, b'c', b'a', 0xe9])).unwrap(),
+            "ca\u{e9}"
+        );
+        // BMPString with a lone surrogate is rejected.
+        assert!(der_string(&element(&[0x1e, 0x02, 0xd8, 0x00])).is_err());
+        // Invalid UTF-8 in a UTF8String.
+        assert!(der_string(&element(&[0x0c, 0x02, 0xff, 0xfe])).is_err());
+        // Unsupported string types are not guessed.
+        assert!(der_string(&element(&[0x1a, 0x01, b'x'])).is_err());
+        assert!(der_string(&element(&[0x1c, 0x04, 0, 0, 0, b'x'])).is_err());
+        // Empty strings of each supported type.
+        for tag in [0x0c, 0x13, 0x16, 0x14, 0x1e] {
+            assert_eq!(der_string(&element(&[tag, 0x00])).unwrap(), "");
+        }
     }
 }

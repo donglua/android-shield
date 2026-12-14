@@ -211,4 +211,61 @@ mod tests {
         assert_eq!(violations[0].name, "lib/arm64-v8a/a.so");
         assert_eq!(violations[0].required_alignment, 16_384);
     }
+
+    #[test]
+    fn alignment_unknown_abi_and_padding_overflow() {
+        use CompressionMethod::*;
+        // Unknown ABIs under lib/ get the stricter 64-bit boundary
+        // when stored; deflated entries never need alignment.
+        assert_eq!(required_alignment("lib/riscv64/a.so", Stored), 16_384);
+        assert_eq!(required_alignment("lib/riscv64/a.so", Deflated), 1);
+        assert_eq!(required_alignment("lib/riscv64/a.so", Other(12)), 1);
+        // Alignment 0 and 1 are no-ops.
+        assert_eq!(padding_needed("a.so", 100, 0, 0).unwrap(), 0);
+        assert_eq!(padding_needed("a.so", 100, 0, 1).unwrap(), 0);
+        // Padding that would push the local extra field past the
+        // u16 length limit is an error, not a truncated write.
+        assert!(matches!(
+            padding_needed("a", 0, u16::MAX as usize, 16_384),
+            Err(ApkError::AlignmentOverflow { .. })
+        ));
+        // Exactly at the limit still fits when no padding is needed:
+        // raw offset 30 + 1 + 65535 = 65566, 65566 % 4 = 2, so use
+        // alignment 2 to need zero padding.
+        assert_eq!(padding_needed("a", 0, u16::MAX as usize, 2).unwrap(), 0);
+    }
+
+    #[test]
+    fn extra_field_malformed_tails() {
+        // Short non-zero tails (1-3 bytes) cannot be TLV records.
+        for tail in [&[0x55u8][..], &[0x55, 0x54][..], &[0x55, 0x54, 0x01][..]] {
+            assert!(matches!(
+                clean_extra("a.so", tail),
+                Err(ApkError::BadExtraField { .. })
+            ));
+        }
+        // Short all-zero tails are alignment padding.
+        assert_eq!(clean_extra("a.so", &[0u8; 3]).unwrap(), &[] as &[u8]);
+        // A valid record followed by a malformed non-zero tail.
+        let mut extra = vec![0x55, 0x54, 0x01, 0x00, 0xAA];
+        extra.extend_from_slice(&[0x01, 0x00, 0x08, 0x00, 0x01]);
+        assert!(matches!(
+            clean_extra("a.so", &extra),
+            Err(ApkError::BadExtraField { .. })
+        ));
+        // strip_zip64_extra removes every ZIP64 record and preserves
+        // a malformed tail verbatim for clean_extra to report.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&[0x01, 0x00, 0x08, 0x00]);
+        extra.extend_from_slice(&[7u8; 8]);
+        extra.extend_from_slice(&[0x55, 0x54, 0x01, 0x00, 0xAA]);
+        extra.extend_from_slice(&[0x01, 0x00, 0x04, 0x00]);
+        extra.extend_from_slice(&[9u8; 4]);
+        assert_eq!(
+            strip_zip64_extra(&extra),
+            vec![0x55, 0x54, 0x01, 0x00, 0xAA]
+        );
+        let malformed_tail = [0x01, 0x00, 0x08, 0x00, 0x01];
+        assert_eq!(strip_zip64_extra(&malformed_tail), malformed_tail.to_vec());
+    }
 }

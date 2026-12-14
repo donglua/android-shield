@@ -50,7 +50,7 @@ pub fn parse_signing_block(block: &[u8]) -> Result<Vec<SigningBlockPair>, ApkErr
         });
     }
     let size = read_u64(block, 0)?;
-    if size + 8 != block.len() as u64 {
+    if size.checked_add(8) != Some(block.len() as u64) {
         return Err(ApkError::BadSigningBlock {
             reason: "size field does not match block length",
         });
@@ -602,5 +602,196 @@ mod tests {
             assert_eq!(block.len() % 4096, 0, "value_len={value_len}");
             parse_signing_block(&block).unwrap();
         }
+    }
+
+    /// Wrap a raw pair-region body in a signing block container with
+    /// consistent leading/trailing size fields and magic.
+    fn block_with_body(body: &[u8]) -> Vec<u8> {
+        let size = (body.len() + 24) as u64;
+        let mut out = Vec::new();
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(crate::zip_reader::SIGNING_BLOCK_MAGIC);
+        out
+    }
+
+    #[test]
+    fn parse_signing_block_rejects_malformed_container() {
+        let good = assemble_signing_block(&[SigningBlockPair {
+            id: V2_BLOCK_ID,
+            value: vec![1u8; 16],
+        }]);
+        // Shorter than header plus footer.
+        assert!(matches!(
+            parse_signing_block(&good[..31]),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        assert!(matches!(
+            parse_signing_block(&[]),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // Leading size disagrees with the block length.
+        let mut bad = good.clone();
+        bad[0] ^= 0xff;
+        assert!(matches!(
+            parse_signing_block(&bad),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // Trailing size disagrees with the leading size.
+        let mut bad = good.clone();
+        let trailing = bad.len() - 24;
+        bad[trailing] ^= 0xff;
+        assert!(matches!(
+            parse_signing_block(&bad),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // Missing magic with otherwise consistent sizes.
+        let mut bad = good.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        assert!(matches!(
+            parse_signing_block(&bad),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // Maximal size field must error, not overflow.
+        let mut bad = good.clone();
+        bad[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            parse_signing_block(&bad),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // The minimal block (no pairs at all) parses empty.
+        assert_eq!(
+            parse_signing_block(&block_with_body(&[])).unwrap(),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn parse_signing_block_rejects_malformed_pairs() {
+        // Pair length smaller than the ID field it must contain.
+        let mut body = Vec::new();
+        body.extend_from_slice(&3u64.to_le_bytes());
+        body.extend_from_slice(&[0u8; 3]);
+        assert!(matches!(
+            parse_signing_block(&block_with_body(&body)),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // Pair length running past the pair region.
+        let mut body = Vec::new();
+        body.extend_from_slice(&100u64.to_le_bytes());
+        body.extend_from_slice(&V2_BLOCK_ID.to_le_bytes());
+        assert!(matches!(
+            parse_signing_block(&block_with_body(&body)),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // Pair length that overflows when its own field is added.
+        let mut body = Vec::new();
+        body.extend_from_slice(&u64::MAX.to_le_bytes());
+        body.extend_from_slice(&V2_BLOCK_ID.to_le_bytes());
+        assert!(matches!(
+            parse_signing_block(&block_with_body(&body)),
+            Err(ApkError::BadSigningBlock { .. })
+        ));
+        // A pair with an empty value is well-formed.
+        let mut body = Vec::new();
+        body.extend_from_slice(&4u64.to_le_bytes());
+        body.extend_from_slice(&V2_BLOCK_ID.to_le_bytes());
+        assert_eq!(
+            parse_signing_block(&block_with_body(&body)).unwrap(),
+            vec![SigningBlockPair {
+                id: V2_BLOCK_ID,
+                value: Vec::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_v2_v3_blocks_reject_malformed_signer_data() {
+        // Empty input and a length prefix overrunning the buffer.
+        assert!(matches!(
+            parse_v2_block(&[]),
+            Err(ApkError::BadSignerData { .. })
+        ));
+        assert!(matches!(
+            parse_v2_block(&[100, 0, 0, 0, 1]),
+            Err(ApkError::BadSignerData { .. })
+        ));
+        assert!(matches!(
+            parse_v3_block(&[]),
+            Err(ApkError::BadSignerData { .. })
+        ));
+        // Length-prefixed but empty signer list.
+        let empty_signers = [4, 0, 0, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            parse_v2_block(&empty_signers),
+            Err(ApkError::BadSignerData { .. })
+        ));
+        assert!(matches!(
+            parse_v3_block(&empty_signers),
+            Err(ApkError::BadSignerData { .. })
+        ));
+        // Trailing bytes after an otherwise valid block.
+        let (digests, certs, signatures) = sample_input();
+        let input = SignerInput {
+            digests: &digests,
+            certificates: &certs,
+            additional_attributes: &[],
+            signatures: &signatures,
+            public_key_spki: b"spki",
+        };
+        let mut block = encode_v2_block(&[input]);
+        block.push(0);
+        assert!(matches!(
+            parse_v2_block(&block),
+            Err(ApkError::BadSignerData { .. })
+        ));
+        // A signer without certificates or without signatures.
+        let (digests, certs, signatures) = sample_input();
+        let no_certs = SignerInput {
+            digests: &digests,
+            certificates: &[],
+            additional_attributes: &[],
+            signatures: &signatures,
+            public_key_spki: b"spki",
+        };
+        assert!(matches!(
+            parse_v2_block(&encode_v2_block(&[no_certs])),
+            Err(ApkError::BadSignerData { .. })
+        ));
+        let no_signatures = SignerInput {
+            digests: &digests,
+            certificates: &certs,
+            additional_attributes: &[],
+            signatures: &[],
+            public_key_spki: b"spki",
+        };
+        assert!(matches!(
+            parse_v2_block(&encode_v2_block(&[no_signatures])),
+            Err(ApkError::BadSignerData { .. })
+        ));
+    }
+
+    #[test]
+    fn digest_algorithm_mapping_and_empty_assembly() {
+        for id in [SIG_RSA_PSS_SHA256, SIG_RSA_PKCS1_SHA256, SIG_ECDSA_SHA256] {
+            assert_eq!(digest_algorithm_for(id), Some(DigestAlgorithm::Sha256));
+        }
+        for id in [SIG_RSA_PSS_SHA512, SIG_RSA_PKCS1_SHA512, SIG_ECDSA_SHA512] {
+            assert_eq!(digest_algorithm_for(id), Some(DigestAlgorithm::Sha512));
+        }
+        for id in [0, 0x0105, 0x0203, u32::MAX] {
+            assert_eq!(digest_algorithm_for(id), None);
+        }
+        // Assembling no pairs yields one Verity padding pair filling
+        // the 4096-byte block.
+        let block = assemble_signing_block(&[]);
+        assert_eq!(block.len(), 4096);
+        let pairs = parse_signing_block(&block).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].id, VERITY_PADDING_ID);
+        assert_eq!(pairs[0].value.len(), 4096 - 32 - 12);
+        assert!(pairs[0].value.iter().all(|&b| b == 0));
     }
 }

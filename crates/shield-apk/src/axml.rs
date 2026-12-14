@@ -440,4 +440,91 @@ mod tests {
             None
         );
     }
+
+    fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn malformed_chunk_and_string_pool_variants() {
+        let base = fixture_manifest("com.example.app", true, true);
+        // String pool chunk starts at 8; its header fields follow.
+        // Wrong root chunk type / header size / total size.
+        let mut bytes = base.clone();
+        put_u16(&mut bytes, 0, 0x0002);
+        assert_eq!(manifest_package_name(&bytes), None);
+        let mut bytes = base.clone();
+        put_u16(&mut bytes, 2, 4);
+        assert_eq!(manifest_package_name(&bytes), None);
+        let mut bytes = base.clone();
+        put_u32(&mut bytes, 4, 4);
+        assert_eq!(manifest_package_name(&bytes), None);
+        // Zero chunk size must terminate the walk, not loop.
+        let mut bytes = base.clone();
+        put_u32(&mut bytes, 12, 0);
+        assert_eq!(manifest_package_name(&bytes), None);
+        // Absurd string count (allocation is capped; the offset
+        // table read then fails).
+        let mut bytes = base.clone();
+        put_u32(&mut bytes, 16, u32::MAX);
+        assert_eq!(manifest_package_name(&bytes), None);
+        // stringsStart past the pool chunk.
+        let mut bytes = base.clone();
+        put_u32(&mut bytes, 28, u32::MAX);
+        assert_eq!(manifest_package_name(&bytes), None);
+        // First string offset pointing past the chunk.
+        let mut bytes = base.clone();
+        put_u32(&mut bytes, 36, u32::MAX);
+        assert_eq!(manifest_package_name(&bytes), None);
+        // UTF-8 pool entry whose byte length overruns the chunk:
+        // pool data starts at 8 + stringsStart (28 + 3 * 4 = 40).
+        let mut bytes = base.clone();
+        bytes[8 + 40 + 1] = 200; // byte_len of "manifest"
+        assert_eq!(manifest_package_name(&bytes), None);
+    }
+
+    #[test]
+    fn malformed_element_and_attribute_variants() {
+        let base = fixture_manifest("com.example.app", true, false);
+        let pool_size = u32_at(&base, 12).unwrap() as usize;
+        let element = 8 + pool_size;
+        let attribute = element + 36;
+        // Element name index out of bounds.
+        let mut bytes = base.clone();
+        put_u32(&mut bytes, element + 20, 99);
+        assert_eq!(manifest_package_name(&bytes), None);
+        // Attribute record size below the 20-byte minimum.
+        let mut bytes = base.clone();
+        put_u16(&mut bytes, element + 26, 19);
+        assert_eq!(manifest_package_name(&bytes), None);
+        // Attribute name index out of bounds.
+        let mut bytes = base.clone();
+        put_u32(&mut bytes, attribute + 4, 99);
+        assert_eq!(manifest_package_name(&bytes), None);
+        // Typed string value index out of bounds (no raw value).
+        let mut bytes = base.clone();
+        put_u32(&mut bytes, attribute + 16, 99);
+        assert_eq!(manifest_package_name(&bytes), None);
+        // An absurd attribute count still yields the facts gathered
+        // from the attributes that fit inside the chunk.
+        let mut bytes = base.clone();
+        put_u16(&mut bytes, element + 28, u16::MAX);
+        assert_eq!(
+            manifest_package_name(&bytes).as_deref(),
+            Some("com.example.app")
+        );
+        // Package values are trimmed; whitespace-only is missing.
+        assert_eq!(
+            manifest_package_name(&fixture_manifest(" com.example.app ", true, true)).as_deref(),
+            Some("com.example.app")
+        );
+        assert_eq!(
+            manifest_package_name(&fixture_manifest("   ", true, true)),
+            None
+        );
+    }
 }
