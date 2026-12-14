@@ -35,6 +35,7 @@ add_library(shield_runtime STATIC
     src/crypto/sha256.cpp
     src/container/shld_container.cpp
     src/root_key.cpp
+    src/resolution_cache.cpp
     src/runtime_state.cpp
     src/vmp_interpreter.cpp
 )
@@ -90,6 +91,12 @@ else()
             tests/resolution_bench.cpp
         )
         target_link_libraries(shield_resolution_bench PRIVATE shield_runtime)
+
+        add_executable(shield_resolution_cache_test
+            tests/resolution_cache_test.cpp
+        )
+        target_link_libraries(shield_resolution_cache_test PRIVATE shield_runtime)
+        add_test(NAME shield_resolution_cache_test COMMAND shield_resolution_cache_test)
 
         add_executable(shield_root_key_test
             tests/root_key_test.cpp

@@ -1,9 +1,11 @@
+#include <shield/resolution_cache.hpp>
 #include <shield/runtime_state.hpp>
 #include <shield/vmp_interpreter.hpp>
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -299,9 +301,6 @@ public:
 
     ~Runner() {
         if (env_ != nullptr) {
-            for (auto& kv : class_cache_) {
-                env_->DeleteLocalRef(kv.second);
-            }
             for (jobject held : frame_.monitors) {
                 env_->MonitorExit(held);
                 env_->DeleteLocalRef(held);
@@ -402,9 +401,12 @@ private:
             }
             bool match = (t.catch_type_idx == 0xffffffffu);
             if (!match && env_ != nullptr && throwable != nullptr) {
-                jclass catch_cls = resolve_class(t.catch_type_idx);
-                if (catch_cls != nullptr) {
-                    match = env_->IsInstanceOf(throwable, catch_cls) == JNI_TRUE;
+                const runtime::ResolutionHandle& catch_cls =
+                    resolve_class(t.catch_type_idx);
+                if (catch_cls) {
+                    match =
+                        env_->IsInstanceOf(throwable, catch_cls.cls()) ==
+                        JNI_TRUE;
                 }
                 if (env_->ExceptionCheck() == JNI_TRUE) {
                     env_->ExceptionClear();
@@ -436,13 +438,13 @@ private:
         if (env_ == nullptr) {
             return route_exception(nullptr, fault_status);
         }
-        jclass cls = env_->FindClass(class_name);
-        if (cls == nullptr) {
+        const runtime::ResolutionHandle cls =
+            runtime::resolve_class_cached(env_, class_name);
+        if (!cls) {
             env_->ExceptionClear();
             return fail_flow(Status::kJniException);
         }
-        env_->ThrowNew(cls, message);
-        env_->DeleteLocalRef(cls);
+        env_->ThrowNew(cls.cls(), message);
         return capture_jni_exception(fault_status);
     }
 
@@ -462,103 +464,77 @@ private:
         return false;
     }
 
-    jclass find_class_by_name(const char* findclass_name) noexcept {
-        if (findclass_name == nullptr || env_ == nullptr) {
-            return nullptr;
-        }
-        jclass cls = env_->FindClass(findclass_name);
-        if (cls == nullptr) {
-            jobject loader = runtime::app_class_loader();
-            if (loader == nullptr) {
-                return nullptr;  // keep FindClass exception pending for caller
-            }
-            // FindClass only sees the system loader on native
-            // threads; fall back to the cached application loader.
-            env_->ExceptionClear();
-            cls = load_via_app_loader(findclass_name, loader);
-            if (cls == nullptr) {
-                return nullptr;  // exception left pending for caller
-            }
-        }
-        return cls;
-    }
-
-    jclass resolve_class(std::uint32_t type_idx) noexcept {
-        auto it = class_cache_.find(type_idx);
-        if (it != class_cache_.end()) {
-            return it->second;
-        }
+    const char* type_findclass_name(std::uint32_t type_idx) noexcept {
         const container::PoolTypeEntry* type = program_.pools.type_at(type_idx);
-        if (type == nullptr || env_ == nullptr) {
-            return nullptr;
-        }
-        const char* name = program_.pools.string_at(type->findclass_str_idx);
-        jclass cls = find_class_by_name(name);
-        if (cls == nullptr) {
-            return nullptr;
-        }
-        class_cache_[type_idx] = cls;
-        return cls;
+        return type != nullptr
+                   ? program_.pools.string_at(type->findclass_str_idx)
+                   : nullptr;
     }
 
-    // True when `cls` is an interface (Interface.super.m() target).
-    // Reflection failures degrade to false; the caller then takes
-    // the superclass path and falls back to the owner on failure.
-    bool class_is_interface(jclass cls) noexcept {
-        if (env_ == nullptr || cls == nullptr) {
-            return false;
+    // Two-level resolution: a direct-mapped per-execution cache
+    // keyed by pool index and call shape sits in front of the
+    // process-wide resolution cache. Loop iterations repeat the
+    // same pool indices, so the hot path is an integer compare
+    // with no string hashing, locking, or handle copy; the
+    // global cache provides cross-call reuse and loader
+    // isolation. A slot collision simply replaces the entry and
+    // re-resolves through the global cache. Failures are not
+    // stored at either level. The returned reference is valid
+    // until the next local resolution that replaces its slot;
+    // callers use it only for the immediate JNI call.
+    enum LocalKind : std::uint32_t {
+        kLocalClass = 0,
+        kLocalMethodInstance = 1,
+        kLocalMethodStatic = 2,
+        kLocalMethodSuper = 3,
+        kLocalFieldInstance = 4,
+        kLocalFieldStatic = 5,
+        kLocalCtorObject = 6,
+        kLocalArrayClass = 7,
+        kLocalPrimitiveTypeField = 8,
+    };
+    static std::uint64_t local_key(std::uint32_t idx,
+                                   std::uint32_t kind) noexcept {
+        return (static_cast<std::uint64_t>(idx) << 4) | kind;
+    }
+    template <typename Resolver>
+    const runtime::ResolutionHandle& local_resolve(
+        std::uint64_t key, Resolver&& resolver) noexcept {
+        // splitmix64 finalizer: pool indices are small integers
+        // whose multiplicative-hash top bits cluster badly.
+        std::uint64_t slot_hash = key + 0x9e3779b97f4a7c15ull;
+        slot_hash = (slot_hash ^ (slot_hash >> 30)) * 0xbf58476d1ce4e5b9ull;
+        slot_hash = (slot_hash ^ (slot_hash >> 27)) * 0x94d049bb133111ebull;
+        if (local_cache_ == nullptr) {
+            // Lazily allocated: methods that never resolve a
+            // member pay no slot initialization at entry.
+            local_cache_.reset(new LocalSlot[16]);
         }
-        jclass class_cls = env_->GetObjectClass(cls);
-        if (class_cls == nullptr) {
-            env_->ExceptionClear();
-            return false;
+        LocalSlot& slot = local_cache_[(slot_hash ^ (slot_hash >> 31)) & 15];
+        if (slot.key == key) {
+            return slot.handle;
         }
-        jmethodID mid = env_->GetMethodID(class_cls, "isInterface", "()Z");
-        env_->DeleteLocalRef(class_cls);
-        if (mid == nullptr) {
-            env_->ExceptionClear();
-            return false;
+        runtime::ResolutionHandle resolved = resolver();
+        if (!resolved) {
+            static const runtime::ResolutionHandle empty;
+            return empty;
         }
-        const jboolean v = env_->CallBooleanMethodA(cls, mid, nullptr);
-        if (env_->ExceptionCheck() == JNI_TRUE) {
-            env_->ExceptionClear();
-            return false;
-        }
-        return v == JNI_TRUE;
+        slot.key = key;
+        slot.handle = std::move(resolved);
+        return slot.handle;
     }
 
-    jclass load_via_app_loader(const char* findclass_name, jobject loader) noexcept {
-        if (loader == nullptr || findclass_name == nullptr) {
-            return nullptr;
-        }
-        jclass class_cls = env_->FindClass("java/lang/Class");
-        if (class_cls == nullptr) {
-            return nullptr;
-        }
-        jmethodID for_name = env_->GetStaticMethodID(
-            class_cls, "forName",
-            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
-        if (for_name == nullptr) {
-            env_->DeleteLocalRef(class_cls);
-            return nullptr;
-        }
-        std::string dotted(findclass_name);
-        for (char& ch : dotted) {
-            if (ch == '/') ch = '.';
-        }
-        jstring name_str = env_->NewStringUTF(dotted.c_str());
-        if (name_str == nullptr) {
-            env_->DeleteLocalRef(class_cls);
-            return nullptr;
-        }
-        jvalue args[3]{};
-        args[0].l = name_str;
-        args[1].z = JNI_FALSE;
-        args[2].l = loader;
-        jobject cls = env_->CallStaticObjectMethodA(class_cls, for_name, args);
-        env_->DeleteLocalRef(name_str);
-        env_->DeleteLocalRef(class_cls);
-        return static_cast<jclass>(cls);
+    // On failure the handle is empty and the JNI exception is
+    // left pending, matching the uncached FindClass contract.
+    const runtime::ResolutionHandle& resolve_class(
+        std::uint32_t type_idx) noexcept {
+        return local_resolve(local_key(type_idx, kLocalClass), [&] {
+            const char* name = type_findclass_name(type_idx);
+            if (name == nullptr || env_ == nullptr) {
+                return runtime::ResolutionHandle();
+            }
+            return runtime::resolve_class_cached(env_, name);
+        });
     }
 
     const char* type_descriptor(std::uint32_t type_idx) noexcept {
@@ -654,7 +630,11 @@ private:
     std::size_t pc_ = 0;
     std::size_t start_pc_ = 0;
     std::uint8_t current_op_ = 0;
-    std::unordered_map<std::uint32_t, jclass> class_cache_;
+    struct LocalSlot {
+        std::uint64_t key = ~std::uint64_t{0};
+        runtime::ResolutionHandle handle;
+    };
+    std::unique_ptr<LocalSlot[]> local_cache_;
 };
 
 Flow Runner::step(std::uint8_t op) noexcept {
@@ -981,14 +961,18 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
                 }
             }
             if (wrapper != nullptr) {
-                jclass wrapper_cls = env_->FindClass(wrapper);
-                jfieldID type_field = wrapper_cls != nullptr
-                    ? env_->GetStaticFieldID(wrapper_cls, "TYPE", "Ljava/lang/Class;")
+                const runtime::ResolutionHandle& type_field = local_resolve(
+                    local_key(static_cast<std::uint8_t>(desc[0]),
+                              kLocalPrimitiveTypeField),
+                    [&] {
+                        return runtime::resolve_field_cached(
+                            env_, true, wrapper, "TYPE",
+                            "Ljava/lang/Class;");
+                    });
+                jobject type_obj = type_field
+                    ? env_->GetStaticObjectField(type_field.cls(),
+                                                 type_field.fid())
                     : nullptr;
-                jobject type_obj = type_field != nullptr
-                    ? env_->GetStaticObjectField(wrapper_cls, type_field)
-                    : nullptr;
-                if (wrapper_cls != nullptr) env_->DeleteLocalRef(wrapper_cls);
                 if (type_obj == nullptr) {
                     if (jni_failed(flow)) return flow;
                     return fail_flow(Status::kInvalidOpcode);
@@ -997,12 +981,12 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
                 pc_ += 6;
                 return Flow::kContinue;
             }
-            jclass cls = resolve_class(type_idx);
-            if (cls == nullptr) {
+            const runtime::ResolutionHandle& cls = resolve_class(type_idx);
+            if (!cls) {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
             }
-            store_ref(c[1], env_->NewLocalRef(cls));
+            store_ref(c[1], env_->NewLocalRef(cls.cls()));
             pc_ += 6;
             return Flow::kContinue;
         }
@@ -1021,12 +1005,12 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
                 pc_ += 6;
                 return Flow::kContinue;
             }
-            jclass cls = resolve_class(type_idx);
-            if (cls == nullptr) {
+            const runtime::ResolutionHandle& cls = resolve_class(type_idx);
+            if (!cls) {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
             }
-            jobject obj = env_->AllocObject(cls);
+            jobject obj = env_->AllocObject(cls.cls());
             if (jni_failed(flow)) return flow;
             store_ref(c[1], obj);
             pc_ += 6;
@@ -1053,19 +1037,22 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
                                      ? Status::kRegisterOutOfBounds
                                      : Status::kInvalidOpcode);
             }
-            jclass cls = resolve_class(type_idx);
-            if (cls == nullptr) {
-                if (jni_failed(flow)) return flow;
-                return fail_flow(Status::kInvalidOpcode);
-            }
             const char* name = program_.pools.string_at(method->name_str_idx);
             const char* desc = program_.pools.string_at(method->desc_str_idx);
-            jmethodID ctor = env_->GetMethodID(cls, name, desc);
-            if (ctor == nullptr) {
+            const runtime::ResolutionHandle& ctor = local_resolve(
+                (static_cast<std::uint64_t>(type_idx) << 36) |
+                    local_key(method_idx, kLocalCtorObject),
+                [&] {
+                    return runtime::resolve_method_cached(
+                        env_, false, type_findclass_name(type_idx), name,
+                        desc);
+                });
+            if (!ctor) {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
             }
-            jobject obj = env_->NewObjectA(cls, ctor, args.empty() ? nullptr : args.data());
+            jobject obj = env_->NewObjectA(ctor.cls(), ctor.mid(),
+                                           args.empty() ? nullptr : args.data());
             if (jni_failed(flow)) return flow;
             store_ref(dst, obj);
             pc_ += 11 + argc;
@@ -1076,12 +1063,13 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
             if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
             jobject ref = frame_.regs[c[1]].ref_handle;
             if (ref != nullptr) {
-                jclass cls = resolve_class(read_u32_le(c + 2));
-                if (cls == nullptr) {
+                const runtime::ResolutionHandle& cls =
+                    resolve_class(read_u32_le(c + 2));
+                if (!cls) {
                     if (jni_failed(flow)) return flow;
                     return fail_flow(Status::kInvalidOpcode);
                 }
-                if (env_->IsInstanceOf(ref, cls) != JNI_TRUE) {
+                if (env_->IsInstanceOf(ref, cls.cls()) != JNI_TRUE) {
                     return raise("java/lang/ClassCastException", Status::kJniException);
                 }
             }
@@ -1094,12 +1082,13 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
             jobject ref = frame_.regs[c[2]].ref_handle;
             std::int32_t result = 0;
             if (ref != nullptr) {
-                jclass cls = resolve_class(read_u32_le(c + 3));
-                if (cls == nullptr) {
+                const runtime::ResolutionHandle& cls =
+                    resolve_class(read_u32_le(c + 3));
+                if (!cls) {
                     if (jni_failed(flow)) return flow;
                     return fail_flow(Status::kInvalidOpcode);
                 }
-                result = env_->IsInstanceOf(ref, cls) == JNI_TRUE ? 1 : 0;
+                result = env_->IsInstanceOf(ref, cls.cls()) == JNI_TRUE ? 1 : 0;
             }
             store_scalar(c[1], static_cast<std::uint64_t>(result), shld::value_kind::BOOL);
             pc_ += 7;
@@ -1139,10 +1128,10 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
         } else {
             component = desc + 1;
         }
-        jclass elem_cls = find_class_by_name(component.c_str());
-        if (elem_cls == nullptr) return false;
-        out = env_->NewObjectArray(length, elem_cls, nullptr);
-        env_->DeleteLocalRef(elem_cls);
+        const runtime::ResolutionHandle elem_cls =
+            runtime::resolve_class_cached(env_, component.c_str());
+        if (!elem_cls) return false;
+        out = env_->NewObjectArray(length, elem_cls.cls(), nullptr);
         return true;
     };
 
@@ -1213,14 +1202,17 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             if (kind == shld::value_kind::INT ||
                 kind == shld::value_kind::LONG) {
                 const bool wide = kind == shld::value_kind::LONG;
-                jclass array_cls = env_->FindClass(wide ? "[D" : "[F");
-                if (array_cls == nullptr) {
+                const runtime::ResolutionHandle& array_cls = local_resolve(
+                    local_key(wide ? 1 : 0, kLocalArrayClass), [&] {
+                        return runtime::resolve_class_cached(
+                            env_, wide ? "[D" : "[F");
+                    });
+                if (!array_cls) {
                     env_->ExceptionClear();
                     return fail_flow(Status::kJniException);
                 }
                 const bool floating =
-                    env_->IsInstanceOf(array, array_cls) == JNI_TRUE;
-                env_->DeleteLocalRef(array_cls);
+                    env_->IsInstanceOf(array, array_cls.cls()) == JNI_TRUE;
                 if (floating) {
                     elem_kind = wide ? shld::value_kind::DOUBLE
                                      : shld::value_kind::FLOAT;
@@ -1439,19 +1431,22 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
     if (!is_static && obj == nullptr) {
         return raise("java/lang/NullPointerException", Status::kJniException);
     }
-    jclass cls = resolve_class(field->owner_type_idx);
-    if (cls == nullptr) {
-        if (jni_failed(flow)) return flow;
-        return fail_flow(Status::kInvalidOpcode);
-    }
     const char* name = program_.pools.string_at(field->name_str_idx);
     const char* desc = program_.pools.string_at(field->desc_str_idx);
-    jfieldID fid = is_static ? env_->GetStaticFieldID(cls, name, desc)
-                             : env_->GetFieldID(cls, name, desc);
-    if (fid == nullptr) {
+    const runtime::ResolutionHandle& resolved = local_resolve(
+        local_key(field_idx, is_static ? kLocalFieldStatic
+                                       : kLocalFieldInstance),
+        [&] {
+            return runtime::resolve_field_cached(
+                env_, is_static, type_findclass_name(field->owner_type_idx),
+                name, desc);
+        });
+    if (!resolved) {
         if (jni_failed(flow)) return flow;
         return fail_flow(Status::kInvalidOpcode);
     }
+    const jclass cls = resolved.cls();
+    const jfieldID fid = resolved.fid();
     // Register slots hold float/double as bit patterns; a put
     // must reinterpret the bits (f32_of/f64_of), never convert
     // the integer numerically -- static_cast<jfloat>(bits) turns
@@ -1562,17 +1557,18 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
     // String slot creates the instance and backfills alias slots.
     if (op == INVOKE_DIRECT && receiver == nullptr && receiver_alias != 0 &&
         frame_.uninit_strings.count(receiver_alias) != 0) {
-        jclass cls = resolve_class(method->owner_type_idx);
-        if (cls == nullptr) {
+        const runtime::ResolutionHandle& ctor = local_resolve(
+            local_key(method_idx, kLocalMethodInstance), [&] {
+                return runtime::resolve_method_cached(
+                    env_, false, type_findclass_name(method->owner_type_idx),
+                    name, desc);
+            });
+        if (!ctor) {
             if (jni_failed(flow)) return flow;
             return fail_flow(Status::kInvalidOpcode);
         }
-        jmethodID ctor = env_->GetMethodID(cls, name, desc);
-        if (ctor == nullptr) {
-            if (jni_failed(flow)) return flow;
-            return fail_flow(Status::kInvalidOpcode);
-        }
-        jobject obj = env_->NewObjectA(cls, ctor, args.empty() ? nullptr : args.data());
+        jobject obj = env_->NewObjectA(ctor.cls(), ctor.mid(),
+                                       args.empty() ? nullptr : args.data());
         if (jni_failed(flow)) return flow;
         frame_.uninit_strings.erase(receiver_alias);
         for (auto& reg : frame_.regs) {
@@ -1587,50 +1583,41 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
         return Flow::kContinue;
     }
 
-    // Resolve on the method reference's owner class, except for
-    // invoke-super: DEX super dispatch starts at the superclass
-    // of the declaring class of the executing method, not at the
-    // reference owner. The owner may name an abstract ancestor
-    // above the concrete implementation (reference rebinding),
-    // and GetMethodID on it returns the abstract declaration, so
-    // CallNonvirtual on the owner throws AbstractMethodError even
-    // though a concrete override sits between the declaring class
-    // and that ancestor. Anchoring at the declaring class's
-    // superclass finds the nearest implementation, matching ART.
-    // Interface default calls (Interface.super.m()) keep the
-    // owner, which is the interface itself.
-    jclass cls = resolve_class(method->owner_type_idx);
-    if (cls == nullptr) {
+    // Resolution goes through the process-wide cache, keyed by
+    // owner/name/descriptor and call shape. invoke-super is the
+    // exception: DEX super dispatch starts at the superclass of
+    // the declaring class of the executing method, not at the
+    // reference owner, so its cache key also carries the
+    // declaring class (see resolve_super_method_cached). When
+    // declaring-class metadata is missing, owner resolution is
+    // exactly the previous fallback.
+    const char* owner_name = type_findclass_name(method->owner_type_idx);
+    const std::uint32_t local_kind =
+        op == INVOKE_SUPER
+            ? kLocalMethodSuper
+            : (is_static ? kLocalMethodStatic : kLocalMethodInstance);
+    const runtime::ResolutionHandle& resolved =
+        local_resolve(local_key(method_idx, local_kind), [&] {
+            if (op == INVOKE_SUPER) {
+                const char* declaring_name =
+                    type_findclass_name(meta_.declaring_class_idx);
+                if (declaring_name != nullptr) {
+                    return runtime::resolve_super_method_cached(
+                        env_, declaring_name, owner_name, name, desc);
+                }
+                return runtime::resolve_method_cached(env_, false, owner_name,
+                                                      name, desc);
+            }
+            return runtime::resolve_method_cached(env_, is_static, owner_name,
+                                                  name, desc);
+        });
+    if (!resolved) {
         if (jni_failed(flow)) return flow;
         return fail_flow(Status::kInvalidOpcode);
     }
-    jclass dispatch_cls = cls;
-    jclass super_cls = nullptr;
-    if (op == INVOKE_SUPER && !class_is_interface(cls)) {
-        jclass declaring = resolve_class(meta_.declaring_class_idx);
-        if (declaring != nullptr) {
-            super_cls = env_->GetSuperclass(declaring);
-        } else if (env_->ExceptionCheck() == JNI_TRUE) {
-            env_->ExceptionClear();  // fall back to the owner below
-        }
-        if (super_cls != nullptr) {
-            dispatch_cls = super_cls;
-        }
-    }
-    jmethodID mid = is_static ? env_->GetStaticMethodID(cls, name, desc)
-                              : env_->GetMethodID(dispatch_cls, name, desc);
-    if (mid == nullptr && dispatch_cls != cls) {
-        // Superclass anchoring found nothing (stale declaring
-        // class metadata); retry on the reference owner.
-        env_->ExceptionClear();
-        dispatch_cls = cls;
-        mid = env_->GetMethodID(cls, name, desc);
-    }
-    if (mid == nullptr) {
-        if (super_cls != nullptr) env_->DeleteLocalRef(super_cls);
-        if (jni_failed(flow)) return flow;
-        return fail_flow(Status::kInvalidOpcode);
-    }
+    const jclass cls = resolved.cls();
+    const jclass dispatch_cls = cls;
+    const jmethodID mid = resolved.mid();
     const jvalue* argv_j = args.empty() ? nullptr : args.data();
     const std::uint8_t ret = method->ret_kind;
     std::uint64_t raw = 0;
@@ -1683,7 +1670,6 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
             return fail_flow(Status::kInvalidOpcode);
     }
 #undef CALL_CASE
-    if (super_cls != nullptr) env_->DeleteLocalRef(super_cls);
     if (jni_failed(flow)) {
         if (ref != nullptr) env_->DeleteLocalRef(ref);
         return flow;
@@ -1818,6 +1804,17 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
             const char* method;
             const char* sig;
         };
+        struct UnboxCache {
+            std::uint64_t loader_gen = ~std::uint64_t{0};
+            runtime::ResolutionHandle by_kind[10];
+        };
+        thread_local UnboxCache unbox_cache;
+        const std::uint64_t loader_gen =
+            runtime::app_class_loader_generation();
+        if (unbox_cache.loader_gen != loader_gen) {
+            unbox_cache = UnboxCache();
+            unbox_cache.loader_gen = loader_gen;
+        }
         static const Unbox kUnbox[] = {
             {nullptr, nullptr, nullptr},                       // OBJ
             {"java/lang/Boolean", "booleanValue", "()Z"},      // BOOL
@@ -1856,11 +1853,19 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
                 return fail(Status::kInvalidArgument, "null boxed primitive argument");
             }
             const Unbox& unbox = kUnbox[kind];
-            jclass wrapper = env->FindClass(unbox.wrapper);
-            jmethodID mid = wrapper != nullptr
-                                ? env->GetMethodID(wrapper, unbox.method, unbox.sig)
-                                : nullptr;
-            if (wrapper != nullptr) env->DeleteLocalRef(wrapper);
+            // Unbox method IDs are cached per thread by value
+            // kind, validated against the loader generation:
+            // after the first call per kind the entry path pays
+            // neither FindClass + GetMethodID nor a global-cache
+            // lookup per argument. The handles keep the wrapper
+            // classes alive; a loader change re-resolves.
+            runtime::ResolutionHandle& unbox_slot =
+                unbox_cache.by_kind[kind];
+            if (!unbox_slot) {
+                unbox_slot = runtime::resolve_method_cached(
+                    env, false, unbox.wrapper, unbox.method, unbox.sig);
+            }
+            const jmethodID mid = unbox_slot.mid();
             if (mid == nullptr || env->ExceptionCheck() == JNI_TRUE) {
                 env->DeleteLocalRef(boxed);
                 result.status = Status::kJniException;

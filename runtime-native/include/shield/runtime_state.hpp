@@ -16,6 +16,12 @@ namespace shield::runtime {
 void set_app_class_loader(JNIEnv* env, jobject loader) noexcept;
 jobject app_class_loader() noexcept;
 
+// Monotonic generation of the application ClassLoader, bumped on
+// every set_app_class_loader call. The resolution cache keys
+// entries by this generation so classes resolved under a previous
+// loader are never served after the loader changes.
+std::uint64_t app_class_loader_generation() noexcept;
+
 // Decrypt and load a SHLD payload (assets/shield.dat contents).
 // The session key is derived from the embedded fast-mode root key
 // and the salt in the container header.

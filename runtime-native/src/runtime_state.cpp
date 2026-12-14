@@ -1,3 +1,4 @@
+#include <shield/resolution_cache.hpp>
 #include <shield/runtime_state.hpp>
 
 #include <atomic>
@@ -18,10 +19,10 @@ std::mutex& state_mutex() {
     return mutex;
 }
 
-std::atomic<jobject>& loader_slot() {
-    static std::atomic<jobject> loader{nullptr};
-    return loader;
-}
+// Namespace-scope atomics: constant-initialized, so readers on
+// the resolution hot path pay a plain load with no static guard.
+std::atomic<jobject> loader_slot{nullptr};
+std::atomic<std::uint64_t> loader_generation_slot{0};
 
 std::vector<std::unique_ptr<container::VmpProgram>>& owned_programs() {
     static std::vector<std::unique_ptr<container::VmpProgram>> programs;
@@ -53,7 +54,8 @@ void set_app_class_loader(JNIEnv* env, jobject loader) noexcept {
     jobject old_ref = nullptr;
     {
         std::lock_guard<std::mutex> lock(state_mutex());
-        old_ref = loader_slot().exchange(new_ref, std::memory_order_acq_rel);
+        old_ref = loader_slot.exchange(new_ref, std::memory_order_acq_rel);
+        loader_generation_slot.fetch_add(1, std::memory_order_acq_rel);
     }
     if (old_ref != nullptr) {
         env->DeleteGlobalRef(old_ref);
@@ -61,7 +63,11 @@ void set_app_class_loader(JNIEnv* env, jobject loader) noexcept {
 }
 
 jobject app_class_loader() noexcept {
-    return loader_slot().load(std::memory_order_acquire);
+    return loader_slot.load(std::memory_order_acquire);
+}
+
+std::uint64_t app_class_loader_generation() noexcept {
+    return loader_generation_slot.load(std::memory_order_acquire);
 }
 
 Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
@@ -159,18 +165,14 @@ jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
     // literals already interned by ART and later intern() calls.
     jobject canonical = fresh;
     bool intern_allocated_ref = false;
-    jclass string_cls = env->FindClass("java/lang/String");
-    if (string_cls != nullptr) {
-        jmethodID intern = env->GetMethodID(
-            string_cls, "intern", "()Ljava/lang/String;");
-        if (intern != nullptr) {
-            jobject result = env->CallObjectMethodA(fresh, intern, nullptr);
-            if (result != nullptr) {
-                canonical = result;
-                intern_allocated_ref = true;
-            }
+    const ResolutionHandle intern = resolve_method_cached(
+        env, false, "java/lang/String", "intern", "()Ljava/lang/String;");
+    if (intern) {
+        jobject result = env->CallObjectMethodA(fresh, intern.mid(), nullptr);
+        if (result != nullptr) {
+            canonical = result;
+            intern_allocated_ref = true;
         }
-        env->DeleteLocalRef(string_cls);
     }
     if (env->ExceptionCheck() == JNI_TRUE) {
         env->DeleteLocalRef(fresh);

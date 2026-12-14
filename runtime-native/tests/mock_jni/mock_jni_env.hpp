@@ -1,10 +1,13 @@
 #pragma once
 
 #include <jni.h>
+#include <shield/resolution_cache.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -33,9 +36,13 @@ struct MockPrimArray : _jobjectArray {
 };
 
 struct MockJniState {
-    std::size_t live_local_refs = 0;
-    std::size_t total_local_refs_created = 0;
-    std::size_t total_local_refs_deleted = 0;
+    // Counters are atomic and the containers below are guarded
+    // by `mutex` so resolution-cache concurrency tests can drive
+    // the mock from several threads, as a real VM allows.
+    std::atomic<std::size_t> live_local_refs{0};
+    std::atomic<std::size_t> total_local_refs_created{0};
+    std::atomic<std::size_t> total_local_refs_deleted{0};
+    std::mutex mutex;
     bool has_exception = false;
     std::string exception_class;
     std::string exception_message;
@@ -47,12 +54,12 @@ struct MockJniState {
     // reference).
     std::unordered_map<std::string, MockClassObject*> class_by_name;
     // Resolution call counters for cache tests and benchmarks.
-    std::size_t find_class_calls = 0;
-    std::size_t get_method_id_calls = 0;
-    std::size_t get_static_method_id_calls = 0;
-    std::size_t get_field_id_calls = 0;
-    std::size_t get_static_field_id_calls = 0;
-    std::size_t get_superclass_calls = 0;
+    std::atomic<std::size_t> find_class_calls{0};
+    std::atomic<std::size_t> get_method_id_calls{0};
+    std::atomic<std::size_t> get_static_method_id_calls{0};
+    std::atomic<std::size_t> get_field_id_calls{0};
+    std::atomic<std::size_t> get_static_field_id_calls{0};
+    std::atomic<std::size_t> get_superclass_calls{0};
     std::vector<std::string> registered_method_names;
     std::string last_get_method_owner;
     std::unordered_map<const void*, char> array_kinds;
@@ -92,6 +99,7 @@ namespace detail {
 inline jclass find_class(JNIEnv* /*env*/, const char* name) {
     auto* st = mock_state_slot();
     ++st->find_class_calls;
+    std::lock_guard<std::mutex> lock(st->mutex);
     const std::string key = name != nullptr ? name : "";
     const auto it = st->class_by_name.find(key);
     jclass ptr = nullptr;
@@ -112,13 +120,15 @@ inline jclass get_superclass(JNIEnv* /*env*/, jclass clazz) {
     auto* st = mock_state_slot();
     ++st->get_superclass_calls;
     auto* mock_cls = static_cast<MockClassObject*>(clazz);
+    std::string super_name = "java/lang/Object";
     if (mock_cls != nullptr) {
+        std::lock_guard<std::mutex> lock(st->mutex);
         auto it = st->superclass_by_name.find(mock_cls->name);
         if (it != st->superclass_by_name.end()) {
-            return find_class(nullptr, it->second.c_str());
+            super_name = it->second;
         }
     }
-    return find_class(nullptr, "java/lang/Object");
+    return find_class(nullptr, super_name.c_str());
 }
 
 inline jint throw_new(JNIEnv* /*env*/, jclass clazz, const char* message) {
@@ -158,23 +168,37 @@ global_ref_registry() {
     return registry;
 }
 
+inline std::mutex& global_ref_registry_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 inline jobject new_global_ref(JNIEnv* /*env*/, jobject obj) {
     if (obj == nullptr) {
         return nullptr;
     }
     auto* st = mock_state_slot();
     if (st != nullptr) {
-        for (const auto& owned : st->owned_objects) {
-            if (owned.get() == obj) {
-                global_ref_registry()[obj].push_back(owned);
-                break;
+        std::shared_ptr<_jobject> owned_copy;
+        {
+            std::lock_guard<std::mutex> lock(st->mutex);
+            for (const auto& owned : st->owned_objects) {
+                if (owned.get() == obj) {
+                    owned_copy = owned;
+                    break;
+                }
             }
+        }
+        if (owned_copy != nullptr) {
+            std::lock_guard<std::mutex> lock(global_ref_registry_mutex());
+            global_ref_registry()[obj].push_back(std::move(owned_copy));
         }
     }
     return obj;
 }
 
 inline void delete_global_ref(JNIEnv* /*env*/, jobject global_ref) {
+    std::lock_guard<std::mutex> lock(global_ref_registry_mutex());
     auto& registry = global_ref_registry();
     const auto it = registry.find(global_ref);
     if (it != registry.end() && !it->second.empty()) {
@@ -200,8 +224,9 @@ inline void delete_local_ref(JNIEnv* /*env*/, jobject local_ref) {
         return;
     }
     auto* st = mock_state_slot();
-    if (st->live_local_refs > 0) {
-        --st->live_local_refs;
+    std::size_t live = st->live_local_refs.load();
+    while (live > 0 &&
+           !st->live_local_refs.compare_exchange_weak(live, live - 1)) {
     }
     ++st->total_local_refs_deleted;
 }
@@ -214,6 +239,7 @@ inline jmethodID get_method_id(JNIEnv* /*env*/, jclass clazz, const char* name, 
     ++mock_state_slot()->get_method_id_calls;
     auto* mock_cls = static_cast<MockClassObject*>(clazz);
     if (mock_cls != nullptr) {
+        std::lock_guard<std::mutex> lock(mock_state_slot()->mutex);
         mock_state_slot()->last_get_method_owner = mock_cls->name;
     }
     if (name != nullptr && std::strcmp(name, "isInterface") == 0 &&
@@ -269,7 +295,10 @@ inline jobject make_owned_object() {
     auto* st = mock_state_slot();
     auto obj = std::make_shared<_jobject>();
     jobject ptr = obj.get();
-    st->owned_objects.push_back(std::move(obj));
+    {
+        std::lock_guard<std::mutex> lock(st->mutex);
+        st->owned_objects.push_back(std::move(obj));
+    }
     ++st->live_local_refs;
     ++st->total_local_refs_created;
     return ptr;
@@ -281,11 +310,14 @@ inline jobjectArray make_mock_array(jsize length, std::size_t elem_bytes, char e
     arr->elements.assign(length > 0 ? static_cast<std::size_t>(length) : 0, nullptr);
     arr->bytes.assign(arr->elements.size() * elem_bytes, 0);
     arr->elem_kind = elem_kind;
-    if (elem_kind != 0) {
-        st->array_kinds[arr.get()] = elem_kind;
-    }
     jobjectArray ptr = arr.get();
-    st->owned_objects.push_back(std::move(arr));
+    {
+        std::lock_guard<std::mutex> lock(st->mutex);
+        if (elem_kind != 0) {
+            st->array_kinds[arr.get()] = elem_kind;
+        }
+        st->owned_objects.push_back(std::move(arr));
+    }
     ++st->live_local_refs;
     ++st->total_local_refs_created;
     return ptr;
@@ -632,6 +664,11 @@ public:
         };
         active_env_ref() = &env;
         vm.functions = &vm_table;
+        // The resolution cache is process-wide; clear it so each
+        // harness starts cold against its own mock world (mock
+        // class objects do not outlive their harness except via
+        // global references).
+        shield::runtime::clear_resolution_cache(&env);
     }
 
     ~MockJniHarness() noexcept {
