@@ -40,3 +40,10 @@ vmp:
     exclude:
       # - com.example.app.player.*
   skipUnsupported: true
+
+# DEX 加密抽取（默认关）：开启后 classes2.dex 起次级 DEX 在虚拟化改写后
+# 整包压缩加密进载荷并从 APK 移除，桥接 DEX 顺延为 classes2.dex，启动时
+# 由最高 initOrder 的 ShieldProvider 解密装载；主 DEX 保留。开启时必须
+# 同时提供 --bridge-dex 与 --native-lib-dir。见 docs/architecture.md §3.6。
+dexEncrypt:
+  enabled: false

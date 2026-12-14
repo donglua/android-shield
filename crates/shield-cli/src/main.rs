@@ -60,6 +60,10 @@ protect options:
   --mode <mode>            Protection mode (overrides config)
   --optimize <level>       Conservative pre-virtualization optimization:
                            conservative (default) | off
+  --dex-encrypt            Encrypt secondary DEX files (classes2.dex
+                           and up) into the payload and remove them
+                           from the APK (default off; requires
+                           --bridge-dex and --native-lib-dir)
   --r8-mapping <txt>       R8 mapping.txt for original-name rule matching
   --keystore <path>        JKS or PKCS#12 keystore (detected by content)
   --ks-pass <source>       Keystore password: env:VAR | file:PATH | pass:VALUE
@@ -189,7 +193,7 @@ const KNOWN_OPTIONS: &[&str] = &[
 
 /// Parse `--name value` and boolean `--flag` options.
 fn parse_options(args: &[String]) -> Result<Options, String> {
-    const BOOLEAN: &[&str] = &["strict-16kb", "no-interactive", "init-config"];
+    const BOOLEAN: &[&str] = &["strict-16kb", "no-interactive", "init-config", "dex-encrypt"];
     let mut options: Options = HashMap::new();
     let mut i = 0;
     while i < args.len() {
@@ -531,6 +535,9 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     config
         .apply_cli_overrides(opt(options, "mode"), cli_scope, &cli_include, &cli_exclude)
         .map_err(|e| e.to_string())?;
+    if options.contains_key("dex-encrypt") {
+        config.dex_encrypt_enabled = true;
+    }
     if let Some(level) = opt(options, "optimize") {
         config.optimize =
             shield_optimize::OptimizeLevel::parse(level).map_err(|e| e.to_string())?;
@@ -695,6 +702,8 @@ mod tests {
         // The flag parses as a boolean protect option.
         let options = parse_options(&["--init-config".to_string()]).unwrap();
         assert!(options.contains_key("init-config"));
+        let options = parse_options(&["--dex-encrypt".to_string()]).unwrap();
+        assert!(options.contains_key("dex-encrypt"));
     }
 
     #[test]

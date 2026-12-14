@@ -98,6 +98,13 @@ vmp:
     exclude:
       # - com.example.app.player.*
   skipUnsupported: true
+
+# DEX 加密抽取（默认关）：开启后 classes2.dex 起次级 DEX 在虚拟化改写后
+# 整包压缩加密进载荷并从 APK 移除，桥接 DEX 顺延为 classes2.dex，启动时
+# 由最高 initOrder 的 ShieldProvider 解密装载；主 DEX 保留。开启时必须
+# 同时提供 --bridge-dex 与 --native-lib-dir。见 docs/architecture.md §3.6。
+dexEncrypt:
+  enabled: false
 "#;
 
 /// Configuration text generated for one concrete APK by
@@ -208,6 +215,10 @@ pub struct Config {
     pub skip_unsupported: bool,
     /// Pre-virtualization conservative optimization level.
     pub optimize: OptimizeLevel,
+    /// Extract secondary DEX files (`classes2.dex` and up) into
+    /// encrypted SHLD sections and remove them from the APK.
+    /// Default off; the primary DEX always stays in place.
+    pub dex_encrypt_enabled: bool,
 }
 
 impl Default for Config {
@@ -221,6 +232,7 @@ impl Default for Config {
             rules_source: RulesSource::Default,
             skip_unsupported: true,
             optimize: OptimizeLevel::Conservative,
+            dex_encrypt_enabled: false,
         }
     }
 }
@@ -542,6 +554,22 @@ impl Config {
                     config.abi_filter = AbiFilter::parse(value)
                         .map_err(|_| err(*line, "abiFilter must be auto or arm64-only"))?;
                 }
+                "dexEncrypt" => {
+                    for (dex_key, dex_node, dex_line) in as_map(node, *line, "dexEncrypt")? {
+                        match dex_key.as_str() {
+                            "enabled" => {
+                                config.dex_encrypt_enabled =
+                                    as_bool(dex_node, *dex_line, "dexEncrypt.enabled")?;
+                            }
+                            other => {
+                                return Err(err(
+                                    *dex_line,
+                                    format!("unknown dexEncrypt key `{other}`"),
+                                ));
+                            }
+                        }
+                    }
+                }
                 "vmp" => {
                     for (vmp_key, vmp_node, vmp_line) in as_map(node, *line, "vmp")? {
                         match vmp_key.as_str() {
@@ -646,6 +674,7 @@ vmp:
         assert!(config.vmp_enabled);
         assert!(config.skip_unsupported);
         assert_eq!(config.scope, Some(Scope::Core));
+        assert!(!config.dex_encrypt_enabled);
         assert_eq!(config.rules_source, RulesSource::Config);
         assert!(config.rules.annotations.is_empty());
         assert!(config.rules.include.is_empty());
@@ -919,5 +948,23 @@ vmp:
             assert_eq!(config.scope, None, "{text:?}");
             assert_eq!(config.rules_source, RulesSource::Config);
         }
+    }
+
+    #[test]
+    fn dex_encrypt_config_parsing() {
+        // Default off, in both the built-in default and a config
+        // that never mentions the block.
+        assert!(!Config::default().dex_encrypt_enabled);
+        assert!(!Config::parse("version: 1\n").unwrap().dex_encrypt_enabled);
+        let config = Config::parse("version: 1\ndexEncrypt:\n  enabled: true\n").unwrap();
+        assert!(config.dex_encrypt_enabled);
+        let config = Config::parse("dexEncrypt:\n  enabled: false\n").unwrap();
+        assert!(!config.dex_encrypt_enabled);
+        // Unknown keys and non-boolean values are errors, never
+        // silently ignored (a typo must not disable extraction).
+        assert!(Config::parse("dexEncrypt:\n  enable: true\n").is_err());
+        assert!(Config::parse("dexEncrypt:\n  enabled: yes\n").is_err());
+        assert!(Config::parse("dexEncrypt: true\n").is_err());
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  enabled: false\n").is_err());
     }
 }

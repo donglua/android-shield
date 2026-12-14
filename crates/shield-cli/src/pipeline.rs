@@ -18,7 +18,8 @@
 use std::fmt;
 
 use shield_apk::align::audit_alignment;
-use shield_apk::axml::manifest_info;
+use shield_apk::axml::{inject_content_provider, manifest_info};
+use shield_apk::deflate::{crc32, deflate};
 use shield_apk::digest::{sha256, to_hex};
 use shield_apk::elf_audit::{audit_elf64, ElfViolation};
 use shield_apk::keystore::SigningKey;
@@ -28,7 +29,7 @@ use shield_apk::verify::verify_apk;
 use shield_apk::workspace::SHIELD_DAT_PATH;
 use shield_apk::zip_reader::dex_index;
 use shield_apk::{ApkError, ApkWorkspace, CompressionMethod, ZipArchive};
-use shield_core::shld::container::ShldHeader;
+use shield_core::shld::container::{encode_container, SectionInput, ShldHeader};
 use shield_core::shld::isa;
 use shield_core::shld::perm::OpcodePermutation;
 use shield_dex::extractor::{
@@ -44,7 +45,7 @@ use shield_dex::rules::{
     estimate_stub_additions_for, select_methods_with_options, AutoExcludeIndex, IndexCapacity,
     R8Mapping, SelectedMethod, SkipReason,
 };
-use shield_dex::shld_emit::emit_container;
+use shield_dex::shld_emit::emit_sections;
 use shield_dex::stub::{generate_stub, StubSpec};
 use shield_dex::writer::write_dex;
 use shield_optimize::OptimizeLevel;
@@ -129,6 +130,16 @@ pub struct DexCoverage {
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion (subset of `not_selected_methods`).
     pub auto_excluded_methods: usize,
+    /// Whether this DEX was extracted into an encrypted SHLD
+    /// section and removed from the APK (`dexEncrypt`).
+    pub extracted_dex: bool,
+    /// Non-virtualized methods carried inside the encrypted DEX
+    /// section. Zero for DEX files that stay in the APK.
+    pub extracted_methods: usize,
+    /// Non-virtualized methods that remain readable in a plain
+    /// DEX entry. `protected + extracted + plaintext` partitions
+    /// `total_methods`.
+    pub plaintext_methods: usize,
 }
 
 /// Skip-reason tally with locating examples (signatures stay in
@@ -157,6 +168,11 @@ pub struct CoverageReport {
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion (subset of `not_selected_methods`).
     pub auto_excluded_methods: usize,
+    /// Non-virtualized methods inside extracted encrypted DEX
+    /// sections (see [`DexCoverage::extracted_methods`]).
+    pub extracted_methods: usize,
+    /// Non-virtualized methods remaining in plain DEX entries.
+    pub plaintext_methods: usize,
     /// Skip reasons sorted by count descending, then name.
     pub skip_reasons: Vec<SkipReasonCount>,
     pub per_dex: Vec<DexCoverage>,
@@ -170,6 +186,15 @@ impl CoverageReport {
     /// Protected share of rule-selected methods, in percent.
     pub fn protected_percent_of_selected(&self) -> f64 {
         percent(self.protected_methods, self.selected_methods)
+    }
+    /// Extracted (encrypted DEX, not virtualized) share of all
+    /// defined methods, in percent.
+    pub fn extracted_percent_of_total(&self) -> f64 {
+        percent(self.extracted_methods, self.total_methods)
+    }
+    /// Plaintext DEX share of all defined methods, in percent.
+    pub fn plaintext_percent_of_total(&self) -> f64 {
+        percent(self.plaintext_methods, self.total_methods)
     }
 }
 
@@ -197,6 +222,10 @@ pub struct SizeBreakdown {
     pub payload_bytes: u64,
     /// Injected `libshield.so` entries in the output.
     pub injected_native_bytes: u64,
+    /// Encrypted DEX section bytes inside `payload_bytes`
+    /// (section plaintext: 16-byte header + DEFLATE stream per
+    /// extracted DEX; 0 when `dexEncrypt` extracted nothing).
+    pub extracted_payload_bytes: u64,
     pub input_other_bytes: u64,
     pub output_other_bytes: u64,
     pub input_overhead_bytes: u64,
@@ -245,6 +274,28 @@ pub struct OptimizeReport {
     pub kept_reasons: Vec<(String, usize)>,
 }
 
+/// One secondary DEX extracted into an encrypted SHLD section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedDex {
+    /// Original entry name (`classes2.dex`, ...).
+    pub dex_entry: String,
+    /// Defined methods in the extracted DEX (post-optimization).
+    pub method_count: usize,
+    /// Uncompressed DEX size in bytes.
+    pub raw_bytes: u64,
+    /// DEFLATE stream size inside the encrypted section.
+    pub compressed_bytes: u64,
+}
+
+/// DEX extraction (`dexEncrypt`) accounting for a `protect` run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DexEncryptReport {
+    pub enabled: bool,
+    pub extracted: Vec<ExtractedDex>,
+    /// Authority of the injected provider, when extraction ran.
+    pub provider_authority: Option<String>,
+}
+
 /// Outcome of a `protect` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtectReport {
@@ -279,6 +330,8 @@ pub struct ProtectReport {
     pub coverage: CoverageReport,
     /// Conservative optimization accounting (see [`OptimizeReport`]).
     pub optimize: OptimizeReport,
+    /// DEX extraction accounting (see [`DexEncryptReport`]).
+    pub dex_encrypt: DexEncryptReport,
 }
 
 /// Inputs to [`protect`].
@@ -609,6 +662,71 @@ pub fn protect(
             ));
         }
     }
+    let dex_names = workspace.dex_entry_names();
+    let secondary_dex_names: Vec<String> = dex_names
+        .iter()
+        .filter(|name| dex_index(name).is_some_and(|index| index >= 2))
+        .cloned()
+        .collect();
+    if config.dex_encrypt_enabled {
+        if secondary_dex_names.is_empty() {
+            input_warnings.push(
+                "dexEncrypt is enabled but the APK has no secondary DEX \
+                 (classes2.dex or higher); nothing was extracted"
+                    .to_string(),
+            );
+        } else {
+            // Extraction removes code from the APK, so the pieces
+            // that bring it back at startup are hard requirements,
+            // not the usual warn-and-continue runtime injection.
+            if !dex_names.iter().any(|name| dex_index(name) == Some(1)) {
+                return Err(message(
+                    "dexEncrypt requires a primary classes.dex; the APK \
+                     only carries secondary DEX entries"
+                        .to_string(),
+                ));
+            }
+            if manifest
+                .package
+                .as_deref()
+                .is_none_or(|package| package.trim().is_empty())
+            {
+                return Err(message(
+                    "dexEncrypt requires a readable manifest package \
+                     (provider authority is derived from it)"
+                        .to_string(),
+                ));
+            }
+            let bridge_dex = options.bridge_dex.as_deref().ok_or_else(|| {
+                message(
+                    "dexEncrypt requires --bridge-dex (the bridge DEX \
+                     carries the provider that decrypts the extracted DEX)"
+                        .to_string(),
+                )
+            })?;
+            let bridge = DexFile::parse(bridge_dex).map_err(|e| {
+                message(format!("--bridge-dex is not a parseable DEX: {e}"))
+            })?;
+            let has_provider = bridge.class_defs.iter().any(|class_def| {
+                bridge.type_descriptor(class_def.class_idx)
+                    == Some(isa::bridge::PROVIDER_CLASS_DESCRIPTOR)
+            });
+            if !has_provider {
+                return Err(message(format!(
+                    "--bridge-dex does not declare {}; rebuild it with \
+                     scripts/build-bridge-dex.sh",
+                    isa::bridge::PROVIDER_CLASS_NAME
+                )));
+            }
+            if options.native_libraries.is_empty() {
+                return Err(message(
+                    "dexEncrypt requires --native-lib-dir (libshield.so \
+                     decrypts the extracted DEX at startup)"
+                        .to_string(),
+                ));
+            }
+        }
+    }
     let effective = config.resolve_effective_rules(manifest.package.as_deref());
     let scope_label = match effective.scope {
         Some(scope) => scope.as_str(),
@@ -643,6 +761,10 @@ pub fn protect(
             level: config.optimize.as_str().to_string(),
             ..OptimizeReport::default()
         },
+        dex_encrypt: DexEncryptReport {
+            enabled: config.dex_encrypt_enabled,
+            ..DexEncryptReport::default()
+        },
     };
     if config.vmp_enabled
         && effective.missing_manifest_package
@@ -655,7 +777,6 @@ pub fn protect(
     }
 
     // Pass 1+2 per DEX: select, check eligibility, lower.
-    let dex_names = workspace.dex_entry_names();
     let mut dex_files: Vec<DexFile> = Vec::new();
     for name in &dex_names {
         let entry = workspace
@@ -1044,40 +1165,10 @@ pub fn protect(
         }
     }
 
-    // Emit the SHLD container over all DEX files, then stub-replace
-    // each DEX that contributed methods.
+    // Stub-replace each DEX that contributed methods. Container
+    // emission happens after this (and after optimization
+    // rewrites) so extracted DEX sections carry the final bytes.
     if !report.protected.is_empty() {
-        let symbols = MergedSymbols::new(dex_files.iter().collect());
-        let mut extracted_all: Vec<ExtractedMethod> = Vec::new();
-        for (dex_index, dex_pending) in pending.iter().enumerate() {
-            for item in dex_pending {
-                let mut extracted = item.extracted.clone();
-                shift_indices(&mut extracted, &symbols, dex_index);
-                extracted_all.push(extracted);
-            }
-        }
-
-        let seed = options.seed.unwrap_or_else(random_u64);
-        let mut stream = seed;
-        let perm = OpcodePermutation::from_seed(splitmix(&mut stream));
-        let mut base_nonce = [0u8; 12];
-        base_nonce[..8].copy_from_slice(&splitmix(&mut stream).to_le_bytes());
-        base_nonce[8..].copy_from_slice(&splitmix(&mut stream).to_le_bytes()[..4]);
-        let salt = splitmix(&mut stream).to_le_bytes()[..4]
-            .try_into()
-            .expect("4-byte salt");
-        let key = derive_payload_key(&salt);
-        let header = ShldHeader::new(base_nonce, salt, 0, 0);
-        let container = emit_container(&extracted_all, &symbols, &perm, header, &key)
-            .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
-        workspace.inject_payload(container);
-        report.payload_injected = true;
-        report.warnings.push(
-            "fast mode: payload key derives from the generic runtime root key \
-             and container salt; it does not resist offline extraction"
-                .to_string(),
-        );
-
         for (dex_index, dex_pending) in pending.iter().enumerate() {
             if dex_pending.is_empty() {
                 continue;
@@ -1169,6 +1260,131 @@ pub fn protect(
         if !rewritten_by_stubs {
             workspace.replace_entry(&dex_names[dex_index], bytes.clone())?;
         }
+    }
+
+    // DEX extraction (`dexEncrypt`): secondary DEX files, in
+    // their final stub-rewritten form, are compressed into
+    // encrypted SHLD sections and removed from the archive; the
+    // bridge DEX appended below then lands in the freed
+    // `classes2.dex` slot and the injected provider decrypts the
+    // sections back into the class loader at startup. The
+    // primary DEX always stays in place.
+    let extracted_names: Vec<String> = if config.dex_encrypt_enabled {
+        secondary_dex_names.clone()
+    } else {
+        Vec::new()
+    };
+    let extracted_dex_bytes: Vec<(String, u32, Vec<u8>)> = extracted_names
+        .iter()
+        .map(|name| {
+            let bytes = workspace
+                .entry(name)
+                .expect("secondary DEX listed by workspace")
+                .data
+                .clone();
+            (name.clone(), dex_index(name).unwrap_or(0), bytes)
+        })
+        .collect();
+
+    // Emit one SHLD container: VMP sections when methods were
+    // virtualized, one DEX_ENCRYPTED section per extracted DEX.
+    if !report.protected.is_empty() || !extracted_dex_bytes.is_empty() {
+        let seed = options.seed.unwrap_or_else(random_u64);
+        let mut stream = seed;
+        let perm = OpcodePermutation::from_seed(splitmix(&mut stream));
+        let mut base_nonce = [0u8; 12];
+        base_nonce[..8].copy_from_slice(&splitmix(&mut stream).to_le_bytes());
+        base_nonce[8..].copy_from_slice(&splitmix(&mut stream).to_le_bytes()[..4]);
+        let salt = splitmix(&mut stream).to_le_bytes()[..4]
+            .try_into()
+            .expect("4-byte salt");
+        let key = derive_payload_key(&salt);
+        let header = ShldHeader::new(base_nonce, salt, 0, 0);
+        let mut sections: Vec<SectionInput> = Vec::new();
+        if !report.protected.is_empty() {
+            let symbols = MergedSymbols::new(dex_files.iter().collect());
+            let mut extracted_all: Vec<ExtractedMethod> = Vec::new();
+            for (dex_index, dex_pending) in pending.iter().enumerate() {
+                for item in dex_pending {
+                    let mut extracted = item.extracted.clone();
+                    shift_indices(&mut extracted, &symbols, dex_index);
+                    extracted_all.push(extracted);
+                }
+            }
+            let emitted = emit_sections(&extracted_all, &symbols, &perm)
+                .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
+            sections.push(SectionInput {
+                section_type: isa::section::VMP_ISA,
+                flags: 0,
+                plaintext: emitted.isa,
+            });
+            sections.push(SectionInput {
+                section_type: isa::section::VMP_POOLS,
+                flags: 0,
+                plaintext: emitted.pools,
+            });
+            sections.push(SectionInput {
+                section_type: isa::section::VMP_METHODS,
+                flags: 0,
+                plaintext: emitted.methods,
+            });
+        }
+        for (name, index, bytes) in &extracted_dex_bytes {
+            let compressed = deflate(bytes);
+            // Section plaintext: dex_index | raw_size |
+            // compressed_size | crc32, then the DEFLATE stream
+            // (protocol/shld_spec.toml, DEX_ENCRYPTED).
+            let mut plaintext = Vec::with_capacity(16 + compressed.len());
+            plaintext.extend_from_slice(&index.to_le_bytes());
+            plaintext.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            plaintext.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            plaintext.extend_from_slice(&crc32(bytes).to_le_bytes());
+            plaintext.extend_from_slice(&compressed);
+            report.dex_encrypt.extracted.push(ExtractedDex {
+                dex_entry: name.clone(),
+                method_count: dex_totals
+                    .get(dex_names.iter().position(|n| n == name).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(0),
+                raw_bytes: bytes.len() as u64,
+                compressed_bytes: compressed.len() as u64,
+            });
+            sections.push(SectionInput {
+                section_type: isa::section::DEX_ENCRYPTED,
+                flags: 1,
+                plaintext,
+            });
+        }
+        let container = encode_container(header, &sections, &key)
+            .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
+        workspace.inject_payload(container);
+        report.payload_injected = true;
+        report.warnings.push(
+            "fast mode: payload key derives from the generic runtime root key \
+             and container salt; it does not resist offline extraction"
+                .to_string(),
+        );
+    }
+
+    if !extracted_names.is_empty() {
+        for name in &extracted_names {
+            workspace.remove_entry(name)?;
+        }
+        let package = manifest.package.as_deref().unwrap_or_default();
+        let authority = format!("{package}.shield.provider");
+        let manifest_bytes = workspace
+            .entry("AndroidManifest.xml")
+            .expect("manifest checked at load")
+            .data
+            .clone();
+        let rewritten = inject_content_provider(
+            &manifest_bytes,
+            isa::bridge::PROVIDER_CLASS_NAME,
+            &authority,
+        )
+        .map_err(|e| message(format!("dexEncrypt provider injection failed: {e}")))?;
+        workspace.replace_entry("AndroidManifest.xml", rewritten)?;
+        report.dex_encrypt.provider_authority = Some(authority);
     }
 
     // Runtime injection points. Absent pieces are reported, never
@@ -1295,6 +1511,12 @@ pub fn protect(
         std::mem::take(&mut report.sizes.preexisting_non_16kb_libraries),
         report.sizes.shield_16kb_ok,
     )?;
+    report.sizes.extracted_payload_bytes = report
+        .dex_encrypt
+        .extracted
+        .iter()
+        .map(|dex| 16 + dex.compressed_bytes)
+        .sum();
     report.coverage = build_coverage(
         &dex_names,
         &dex_totals,
@@ -1364,10 +1586,27 @@ fn build_coverage(
             not_selected_methods: 0,
             compose_excluded_methods: dex_compose_excluded.get(i).copied().unwrap_or(0),
             auto_excluded_methods: dex_auto_excluded.get(i).copied().unwrap_or(0),
+            extracted_dex: report
+                .dex_encrypt
+                .extracted
+                .iter()
+                .any(|extracted| &extracted.dex_entry == name),
+            extracted_methods: 0,
+            plaintext_methods: 0,
         })
         .collect();
     for dex in &mut per_dex {
         dex.not_selected_methods = dex.total_methods.saturating_sub(dex.selected_methods);
+        // Partition: virtualized + extracted + plaintext = total.
+        // Skipped and unselected methods of an extracted DEX are
+        // encrypted with it; the same methods of a retained DEX
+        // stay plaintext.
+        let non_virtualized = dex.total_methods.saturating_sub(dex.protected_methods);
+        if dex.extracted_dex {
+            dex.extracted_methods = non_virtualized;
+        } else {
+            dex.plaintext_methods = non_virtualized;
+        }
     }
     let mut reasons: Vec<SkipReasonCount> = Vec::new();
     for method in &report.skipped {
@@ -1400,6 +1639,8 @@ fn build_coverage(
         not_selected_methods: per_dex.iter().map(|d| d.not_selected_methods).sum(),
         compose_excluded_methods: per_dex.iter().map(|d| d.compose_excluded_methods).sum(),
         auto_excluded_methods: per_dex.iter().map(|d| d.auto_excluded_methods).sum(),
+        extracted_methods: per_dex.iter().map(|d| d.extracted_methods).sum(),
+        plaintext_methods: per_dex.iter().map(|d| d.plaintext_methods).sum(),
         skip_reasons: reasons,
         per_dex,
     }
@@ -1437,12 +1678,16 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         .map(|r| format!("{} {}", r.reason, r.count))
         .collect();
     format!(
-        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), skipped {}, not selected {} (compose excluded {}, auto excluded {}){}\n",
+        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), extracted {} ({:.1}%), plaintext {} ({:.1}%), skipped {}, not selected {} (compose excluded {}, auto excluded {}){}\n",
         cov.protected_methods,
         cov.total_methods,
         cov.protected_percent_of_total(),
         cov.protected_percent_of_selected(),
         cov.selected_methods,
+        cov.extracted_methods,
+        cov.extracted_percent_of_total(),
+        cov.plaintext_methods,
+        cov.plaintext_percent_of_total(),
         cov.skipped_methods,
         cov.not_selected_methods,
         cov.compose_excluded_methods,
@@ -1517,6 +1762,7 @@ fn size_breakdown(
         output_dex_bytes: output_dex,
         payload_bytes: payload,
         injected_native_bytes: native,
+        extracted_payload_bytes: 0,
         input_other_bytes: input_other,
         output_other_bytes: output_other,
         input_overhead_bytes: input_overhead,
@@ -1638,7 +1884,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"protected_percent_of_total\": {:.2}}}",
+                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
                 json_escape(&d.dex_entry),
                 d.total_methods,
                 d.selected_methods,
@@ -1647,12 +1893,17 @@ fn coverage_json(cov: &CoverageReport) -> String {
                 d.not_selected_methods,
                 d.compose_excluded_methods,
                 d.auto_excluded_methods,
+                d.extracted_dex,
+                d.extracted_methods,
+                d.plaintext_methods,
                 percent(d.protected_methods, d.total_methods),
+                percent(d.extracted_methods, d.total_methods),
+                percent(d.plaintext_methods, d.total_methods),
             )
         })
         .collect();
     format!(
-        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
+        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
         cov.total_methods,
         cov.selected_methods,
         cov.protected_methods,
@@ -1660,8 +1911,12 @@ fn coverage_json(cov: &CoverageReport) -> String {
         cov.not_selected_methods,
         cov.compose_excluded_methods,
         cov.auto_excluded_methods,
+        cov.extracted_methods,
+        cov.plaintext_methods,
         cov.protected_percent_of_total(),
         cov.protected_percent_of_selected(),
+        cov.extracted_percent_of_total(),
+        cov.plaintext_percent_of_total(),
         reasons.join(", "),
         per_dex.join(", "),
     )
@@ -1702,6 +1957,33 @@ fn optimize_json(opt: &OptimizeReport) -> String {
     )
 }
 
+/// Render the `dex_encrypt` object of `report.json`.
+fn dex_encrypt_json(report: &ProtectReport) -> String {
+    let dex = &report.dex_encrypt;
+    let extracted: Vec<String> = dex
+        .extracted
+        .iter()
+        .map(|entry| {
+            format!(
+                "{{\"dex\": \"{}\", \"methods\": {}, \"raw_bytes\": {}, \"compressed_bytes\": {}}}",
+                json_escape(&entry.dex_entry),
+                entry.method_count,
+                entry.raw_bytes,
+                entry.compressed_bytes,
+            )
+        })
+        .collect();
+    format!(
+        "  \"dex_encrypt\": {{\"enabled\": {}, \"extracted\": [{}], \"provider_authority\": {}}},\n",
+        dex.enabled,
+        extracted.join(", "),
+        dex.provider_authority
+            .as_ref()
+            .map(|authority| format!("\"{}\"", json_escape(authority)))
+            .unwrap_or_else(|| "null".to_string()),
+    )
+}
+
 pub fn report_json(report: &ProtectReport) -> String {
     let mut out = String::from("{\n  \"protected\": [");
     for (i, method) in report.protected.iter().enumerate() {
@@ -1736,8 +2018,9 @@ pub fn report_json(report: &ProtectReport) -> String {
     out.push_str("\n  ],\n");
     out.push_str(&coverage_json(&report.coverage));
     out.push_str(&optimize_json(&report.optimize));
+    out.push_str(&dex_encrypt_json(report));
     out.push_str(&format!(
-        "  \"rules_source\": \"{}\",\n  \"scope\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
+        "  \"rules_source\": \"{}\",\n  \"scope\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"extracted_payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
         json_escape(&report.rules_source),
         json_escape(&report.scope),
         report
@@ -1771,6 +2054,7 @@ pub fn report_json(report: &ProtectReport) -> String {
         report.sizes.input_dex_bytes,
         report.sizes.output_dex_bytes,
         report.sizes.payload_bytes,
+        report.sizes.extracted_payload_bytes,
         report.sizes.injected_native_bytes,
         report.sizes.input_other_bytes,
         report.sizes.output_other_bytes,
@@ -1913,11 +2197,15 @@ fn inspect_shld_header(raw: &[u8]) -> String {
     out.push_str(&format!(
         "shld: version {version}, {section_count} section(s)\n"
     ));
+    let mut encrypted_dex_sections = 0usize;
     for i in 0..section_count {
         let offset = 32 + i * 32;
         if offset + 32 > raw.len() {
             out.push_str("shld: section directory truncated\n");
             break;
+        }
+        if u16_at(offset) == isa::section::DEX_ENCRYPTED {
+            encrypted_dex_sections += 1;
         }
         out.push_str(&format!(
             "shld: section type {:#06x} crypto {} offset {} raw_size {} enc_size {}\n",
@@ -1926,6 +2214,11 @@ fn inspect_shld_header(raw: &[u8]) -> String {
             u32_at(offset + 4),
             u32_at(offset + 8),
             u32_at(offset + 12),
+        ));
+    }
+    if encrypted_dex_sections > 0 {
+        out.push_str(&format!(
+            "shld: encrypted dex section(s): {encrypted_dex_sections}\n"
         ));
     }
     out
@@ -2014,8 +2307,13 @@ mod tests {
     /// because the model constructor is crate-private to shield-dex;
     /// the pipeline parses it exactly like a real input.
     fn fixture_dex() -> Vec<u8> {
-        // Sorted strings: I, II, III, Lcom/example/Calc;, add, twice.
-        let strings = ["I", "II", "III", "Lcom/example/Calc;", "add", "twice"];
+        fixture_dex_with_descriptor("Lcom/example/Calc;")
+    }
+
+    fn fixture_dex_with_descriptor(descriptor: &str) -> Vec<u8> {
+        // Sorted strings: I, II, III, <descriptor>, add, twice.
+        // (Descriptors used by tests sort between "III" and "add".)
+        let strings = ["I", "II", "III", descriptor, "add", "twice"];
         let header_size = 0x70usize;
         let string_ids_off = header_size;
         let type_ids_off = string_ids_off + strings.len() * 4;
@@ -3046,4 +3344,410 @@ mod tests {
             vec!["I", "Ljava/lang/String;", "[B", "[[I"]
         );
     }
+
+    /// Binary manifest for `com.example` with an `<application>`
+    /// element and an Android namespace declaration, so provider
+    /// injection has somewhere to anchor.
+    fn fixture_manifest_with_application() -> Vec<u8> {
+        let strings = [
+            "manifest",
+            "package",
+            "com.example",
+            "application",
+            "android",
+            "http://schemas.android.com/apk/res/android",
+            "name",
+        ];
+        let mut pool_data = Vec::new();
+        let mut offsets = Vec::new();
+        for s in strings {
+            offsets.push(pool_data.len() as u32);
+            pool_data.push(s.len() as u8); // char length
+            pool_data.push(s.len() as u8); // byte length
+            pool_data.extend_from_slice(s.as_bytes());
+            pool_data.push(0);
+        }
+        while pool_data.len() % 4 != 0 {
+            pool_data.push(0);
+        }
+        let strings_start = 28 + strings.len() * 4;
+        let mut body = Vec::new();
+        let push16 = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_le_bytes());
+        let push32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        push16(&mut body, 0x0001);
+        push16(&mut body, 28);
+        push32(&mut body, (strings_start + pool_data.len()) as u32);
+        push32(&mut body, strings.len() as u32);
+        push32(&mut body, 0);
+        push32(&mut body, 1 << 8); // UTF-8 pool
+        push32(&mut body, strings_start as u32);
+        push32(&mut body, 0);
+        for offset in &offsets {
+            push32(&mut body, *offset);
+        }
+        body.extend_from_slice(&pool_data);
+        // Start namespace (android -> uri).
+        let ns_chunk = |chunk_type: u16| {
+            let mut out = Vec::new();
+            push16(&mut out, chunk_type);
+            push16(&mut out, 16);
+            push32(&mut out, 24);
+            push32(&mut out, 0);
+            push32(&mut out, 0xffff_ffff);
+            push32(&mut out, 4);
+            push32(&mut out, 5);
+            out
+        };
+        let start_element = |name: u32, attrs: &[(u32, u32)]| {
+            let mut out = Vec::new();
+            push16(&mut out, 0x0102);
+            push16(&mut out, 16);
+            push32(&mut out, (36 + attrs.len() * 20) as u32);
+            push32(&mut out, 0);
+            push32(&mut out, 0xffff_ffff);
+            push32(&mut out, 0xffff_ffff);
+            push32(&mut out, name);
+            push16(&mut out, 20);
+            push16(&mut out, 20);
+            push16(&mut out, attrs.len() as u16);
+            push16(&mut out, 0);
+            push16(&mut out, 0);
+            push16(&mut out, 0);
+            for (attr_name, value) in attrs {
+                push32(&mut out, 0xffff_ffff);
+                push32(&mut out, *attr_name);
+                push32(&mut out, *value);
+                push16(&mut out, 8);
+                out.push(0);
+                out.push(0x03); // TYPE_STRING
+                push32(&mut out, *value);
+            }
+            out
+        };
+        let end_element = |name: u32| {
+            let mut out = Vec::new();
+            push16(&mut out, 0x0103);
+            push16(&mut out, 16);
+            push32(&mut out, 24);
+            push32(&mut out, 0);
+            push32(&mut out, 0xffff_ffff);
+            push32(&mut out, 0xffff_ffff);
+            push32(&mut out, name);
+            out
+        };
+        body.extend_from_slice(&ns_chunk(0x0100));
+        body.extend_from_slice(&start_element(0, &[(1, 2)]));
+        body.extend_from_slice(&start_element(3, &[]));
+        body.extend_from_slice(&end_element(3));
+        body.extend_from_slice(&end_element(0));
+        body.extend_from_slice(&ns_chunk(0x0101));
+
+        let mut out = Vec::new();
+        push16(&mut out, 0x0003);
+        push16(&mut out, 8);
+        push32(&mut out, (8 + body.len()) as u32);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// Minimal DEX declaring only `com.shield.rt.ShieldProvider`
+    /// (no methods), standing in for the precompiled bridge DEX.
+    fn fixture_bridge_dex() -> Vec<u8> {
+        let descriptor = "Lcom/shield/rt/ShieldProvider;";
+        let header_size = 0x70usize;
+        let string_ids_off = header_size;
+        let type_ids_off = string_ids_off + 4;
+        let class_defs_off = type_ids_off + 4;
+        let data_off = class_defs_off + 32;
+        let mut data = Vec::new();
+        uleb(&mut data, descriptor.len() as u32);
+        data.extend_from_slice(descriptor.as_bytes());
+        data.push(0);
+        let file_size = data_off + data.len();
+        let mut out = vec![0u8; header_size];
+        out[..8].copy_from_slice(b"dex\n035\0");
+        let put_u32 = |out: &mut Vec<u8>, offset: usize, value: u32| {
+            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put_u32(&mut out, 32, file_size as u32);
+        put_u32(&mut out, 36, header_size as u32);
+        put_u32(&mut out, 40, 0x1234_5678);
+        put_u32(&mut out, 56, 1);
+        put_u32(&mut out, 60, string_ids_off as u32);
+        put_u32(&mut out, 64, 1);
+        put_u32(&mut out, 68, type_ids_off as u32);
+        put_u32(&mut out, 96, 1);
+        put_u32(&mut out, 100, class_defs_off as u32);
+        put_u32(&mut out, 104, data.len() as u32);
+        put_u32(&mut out, 108, data_off as u32);
+        out.extend_from_slice(&(data_off as u32).to_le_bytes()); // string id
+        out.extend_from_slice(&0u32.to_le_bytes()); // type id -> string 0
+        // class_def: ShieldProvider, public, no superclass/data.
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&data);
+        assert_eq!(out.len(), file_size);
+        let signature = shield_dex::header::sha1(&out[32..]);
+        out[12..32].copy_from_slice(&signature);
+        let checksum = shield_dex::header::adler32(&out[12..]);
+        out[8..12].copy_from_slice(&checksum.to_le_bytes());
+        out
+    }
+
+    /// Minimal 16 KB-aligned ELF64 carrying the native ABI marker,
+    /// standing in for a precompiled `libshield.so`.
+    fn fixture_native_lib() -> Vec<u8> {
+        let mut out = vec![0u8; 64 + 56];
+        out[0..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2; // ELFCLASS64
+        out[5] = 1; // little-endian
+        out[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
+        out[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
+        out[56..58].copy_from_slice(&1u16.to_le_bytes()); // phnum
+        out[58..60].copy_from_slice(&64u16.to_le_bytes()); // shentsize
+        let at = 64;
+        out[at..at + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        out[at + 4..at + 8].copy_from_slice(&5u32.to_le_bytes()); // R+X
+        out[at + 32..at + 40].copy_from_slice(&4096u64.to_le_bytes()); // filesz
+        out[at + 40..at + 48].copy_from_slice(&4096u64.to_le_bytes()); // memsz
+        out[at + 48..at + 56].copy_from_slice(&16384u64.to_le_bytes()); // align
+        out.extend_from_slice(NATIVE_ABI_MARKER);
+        out
+    }
+
+    fn fixture_multi_dex_apk() -> Vec<u8> {
+        write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                fixture_manifest_with_application(),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new("classes2.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new(
+                "classes3.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_descriptor("Lcom/example/Other;"),
+            ),
+            WriteEntry::new(
+                "resources.arsc",
+                CompressionMethod::Stored,
+                [2, 0, 12, 0].repeat(16),
+            ),
+        ])
+        .unwrap()
+    }
+
+    fn dex_encrypt_config() -> Config {
+        Config::parse(
+            "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dex_encrypt_extracts_secondary_dex_and_injects_provider() {
+        let config = dex_encrypt_config();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let bridge = fixture_bridge_dex();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: Some(bridge.clone()),
+            native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+            seed: Some(0x5eed),
+        };
+        let (signed, report) = protect(&fixture_multi_dex_apk(), &options).unwrap();
+
+        // Entry layout: primary DEX stays, extracted entries are
+        // gone, the bridge DEX takes the freed classes2 slot.
+        let workspace = ApkWorkspace::load(&signed).unwrap();
+        assert!(workspace.entry("classes.dex").is_some());
+        assert_eq!(workspace.entry("classes2.dex").unwrap().data, bridge);
+        assert!(workspace.entry("classes3.dex").is_none());
+        assert!(workspace.entry("assets/shield.dat").is_some());
+        assert_eq!(report.bridge_dex_entry.as_deref(), Some("classes2.dex"));
+
+        // Manifest: provider declared with derived authority.
+        let manifest = &workspace.entry("AndroidManifest.xml").unwrap().data;
+        assert_eq!(
+            shield_apk::axml::manifest_package_name(manifest).as_deref(),
+            Some("com.example")
+        );
+        let manifest_text = String::from_utf8_lossy(manifest);
+        assert!(manifest_text.contains("com.shield.rt.ShieldProvider"));
+        assert!(manifest_text.contains("com.example.shield.provider"));
+        assert_eq!(
+            report.dex_encrypt.provider_authority.as_deref(),
+            Some("com.example.shield.provider")
+        );
+        assert_eq!(report.dex_encrypt.extracted.len(), 2);
+        assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes2.dex");
+        assert_eq!(report.dex_encrypt.extracted[1].dex_entry, "classes3.dex");
+
+        // Coverage partition: 6 total = 4 virtualized (Calc in
+        // classes/classes2) + 2 extracted (Other in classes3)
+        // + 0 plaintext.
+        let cov = &report.coverage;
+        assert_eq!(cov.total_methods, 6);
+        assert_eq!(cov.protected_methods, 4);
+        assert_eq!(cov.extracted_methods, 2);
+        assert_eq!(cov.plaintext_methods, 0);
+        assert_eq!(cov.per_dex.len(), 3);
+        assert!(!cov.per_dex[0].extracted_dex);
+        assert!(cov.per_dex[1].extracted_dex);
+        assert_eq!(cov.per_dex[1].extracted_methods, 0);
+        assert!(cov.per_dex[2].extracted_dex);
+        assert_eq!(cov.per_dex[2].extracted_methods, 2);
+        assert!(coverage_summary(&report).contains("extracted 2 (33.3%)"));
+        let json = report_json(&report);
+        assert!(json.contains("\"dex_encrypt\": {\"enabled\": true"));
+        assert!(json.contains("\"extracted_methods\": 2"));
+        assert!(report.sizes.extracted_payload_bytes > 0);
+        assert!(report.sizes.extracted_payload_bytes <= report.sizes.payload_bytes);
+        assert!(inspect(&signed)
+            .unwrap()
+            .contains("encrypted dex section(s): 2"));
+
+        // Payload: two DEX_ENCRYPTED sections in index order,
+        // each inflating to a parseable DEX with matching CRC.
+        let payload = &workspace.entry("assets/shield.dat").unwrap().data;
+        let salt: [u8; 4] = payload[24..28].try_into().unwrap();
+        let decoded = shield_core::shld::container::decode_and_decrypt_container(
+            payload,
+            &derive_payload_key(&salt),
+        )
+        .unwrap();
+        let dex_sections: Vec<_> = decoded
+            .sections
+            .iter()
+            .filter(|s| s.section_type == isa::section::DEX_ENCRYPTED)
+            .collect();
+        assert_eq!(dex_sections.len(), 2);
+        for (section, expect_index) in dex_sections.iter().zip([2u32, 3]) {
+            assert_eq!(section.flags, 1);
+            let plain = &section.plaintext;
+            let read_u32 = |at: usize| u32::from_le_bytes(plain[at..at + 4].try_into().unwrap());
+            assert_eq!(read_u32(0), expect_index);
+            let raw_size = read_u32(4) as usize;
+            let compressed_size = read_u32(8) as usize;
+            assert_eq!(compressed_size, plain.len() - 16);
+            let inflated =
+                shield_apk::deflate::inflate(&plain[16..], raw_size).unwrap();
+            assert_eq!(inflated.len(), raw_size);
+            assert_eq!(crc32(&inflated), read_u32(12));
+            DexFile::parse(&inflated).unwrap();
+        }
+        // VMP sections coexist with the DEX sections.
+        assert!(decoded.find_section(isa::section::VMP_METHODS).is_some());
+    }
+
+    #[test]
+    fn dex_encrypt_without_virtualization_still_extracts() {
+        let config = Config::parse(
+            "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\nvmp:\n  enabled: false\n",
+        )
+        .unwrap();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: Some(fixture_bridge_dex()),
+            native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+            seed: Some(7),
+        };
+        let (signed, report) = protect(&fixture_multi_dex_apk(), &options).unwrap();
+        assert!(report.protected.is_empty());
+        assert!(report.payload_injected);
+        assert_eq!(report.dex_encrypt.extracted.len(), 2);
+        // 6 total = 0 virtualized + 4 extracted + 2 plaintext.
+        assert_eq!(report.coverage.extracted_methods, 4);
+        assert_eq!(report.coverage.plaintext_methods, 2);
+        let workspace = ApkWorkspace::load(&signed).unwrap();
+        assert!(workspace.entry("classes3.dex").is_none());
+        let payload = &workspace.entry("assets/shield.dat").unwrap().data;
+        let salt: [u8; 4] = payload[24..28].try_into().unwrap();
+        let decoded = shield_core::shld::container::decode_and_decrypt_container(
+            payload,
+            &derive_payload_key(&salt),
+        )
+        .unwrap();
+        assert_eq!(decoded.sections.len(), 2);
+        assert!(decoded
+            .sections
+            .iter()
+            .all(|s| s.section_type == isa::section::DEX_ENCRYPTED));
+    }
+
+    #[test]
+    fn dex_encrypt_requires_bridge_provider_and_native() {
+        let config = dex_encrypt_config();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let base = |bridge_dex: Option<Vec<u8>>, native: Vec<(String, Vec<u8>)>| ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex,
+            native_libraries: native,
+            seed: Some(1),
+        };
+        let apk = fixture_multi_dex_apk();
+        let error = protect(&apk, &base(None, vec![])).unwrap_err();
+        assert!(error.to_string().contains("--bridge-dex"), "{error}");
+        // Bridge DEX without the provider class: stale prebuilt.
+        let error = protect(
+            &apk,
+            &base(
+                Some(fixture_dex()),
+                vec![("arm64-v8a".to_string(), fixture_native_lib())],
+            ),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("ShieldProvider"), "{error}");
+        let error = protect(&apk, &base(Some(fixture_bridge_dex()), vec![])).unwrap_err();
+        assert!(error.to_string().contains("--native-lib-dir"), "{error}");
+    }
+
+    #[test]
+    fn dex_encrypt_single_dex_warns_and_extracts_nothing() {
+        let config = dex_encrypt_config();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                fixture_manifest_with_application(),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+        ])
+        .unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: Vec::new(),
+            seed: Some(3),
+        };
+        let (_signed, report) = protect(&apk, &options).unwrap();
+        assert!(report.dex_encrypt.enabled);
+        assert!(report.dex_encrypt.extracted.is_empty());
+        assert!(report.dex_encrypt.provider_authority.is_none());
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("nothing was extracted")));
+        assert_eq!(report.coverage.extracted_methods, 0);
+        assert_eq!(report.coverage.plaintext_methods, 0);
+        assert_eq!(report.coverage.protected_methods, 2);
+    }
+
 }
