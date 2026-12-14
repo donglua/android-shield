@@ -264,6 +264,7 @@ pub struct DexFile {
 }
 
 impl DexFile {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         header: DexHeader,
         map_list: Vec<MapItem>,

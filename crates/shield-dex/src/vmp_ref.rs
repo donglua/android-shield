@@ -895,7 +895,7 @@ impl RefWorld {
                 ("Ljava/lang/Object;", "equals", "(Ljava/lang/Object;)Z") => {
                     Ok(u64::from(receiver == arg(0)))
                 }
-                ("Ljava/lang/Object;", "hashCode", "()I") => Ok(receiver as u64),
+                ("Ljava/lang/Object;", "hashCode", "()I") => Ok(receiver),
                 ("Ljava/lang/String;", "<init>", "()V") => {
                     if let Some(HeapObj::Str(s)) = self.obj_mut(receiver) {
                         s.clear();
@@ -1474,7 +1474,7 @@ impl RefWorld {
                     set_reg!(dst, handle);
                 }
                 0x10 => return Ok((0, op)),
-                0x11 | 0x12 | 0x13 => {
+                0x11..=0x13 => {
                     let src = rd_u8(&mut pc)?;
                     return Ok((get(&regs, src)?, op));
                 }
@@ -1733,7 +1733,7 @@ impl RefWorld {
                     if handle == 0 {
                         fault!("Ljava/lang/NullPointerException;", start);
                     }
-                    let count = if width == 0 { 0 } else { byte_len / width };
+                    let count = byte_len.checked_div(width).unwrap_or(0);
                     let array_len = match self.obj(handle) {
                         Some(HeapObj::Array { elems, .. }) => elems.len(),
                         _ => fault!("Ljava/lang/ClassCastException;", start),

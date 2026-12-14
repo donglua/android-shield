@@ -1028,7 +1028,9 @@ pub fn protect(
                         if is_shield && !page_violations.is_empty() {
                             report.sizes.shield_16kb_ok = false;
                             return Err(message(format!(
-                                "{}: injected libshield.so is not 16 KB compliant: {:?};                                  rebuild it with scripts/build-native.sh                                  (-Wl,-z,max-page-size=16384) and re-run protect",
+                                "{}: injected libshield.so is not 16 KB compliant: {:?}; \
+                                 rebuild it with scripts/build-native.sh \
+                                 (-Wl,-z,max-page-size=16384) and re-run protect",
                                 entry.name, page_violations
                             )));
                         }

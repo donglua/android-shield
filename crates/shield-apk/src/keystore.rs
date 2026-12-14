@@ -485,7 +485,7 @@ pub fn load_pkcs12(
         .iter()
         .position(|cert| {
             certificate_spki(cert)
-                .and_then(|spki| rsa_public_key(spki))
+                .and_then(rsa_public_key)
                 .is_ok_and(|(modulus, _)| modulus == private_key.modulus)
         })
         .ok_or(ApkError::BadKeystore {

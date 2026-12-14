@@ -239,7 +239,7 @@ impl Pools {
             param_blob.extend_from_slice(params);
         }
         let param_kinds_len = param_blob.len();
-        while param_blob.len() % 4 != 0 {
+        while !param_blob.len().is_multiple_of(4) {
             param_blob.push(0);
         }
         let str_blob_off = param_kinds_off + param_blob.len();

@@ -577,6 +577,9 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     if let Some(password) = &mut store_password {
         password.fill(0);
     }
+    if let Some(password) = &mut filled.key_password {
+        password.fill(0);
+    }
     let signing_key = signing_key.ok_or(last_error)?;
     let bridge_dex = match opt(options, "bridge-dex").or(filled.bridge_dex.as_deref()) {
         Some(path) => Some(read_file(path)?),

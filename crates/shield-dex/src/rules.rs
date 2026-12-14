@@ -1271,6 +1271,7 @@ pub fn check_invoke_super_interface(dex: &DexFile, code: &CodeItem) -> Result<()
 ///   descriptor, member name, shorty), whose decoded identity key
 ///   would collide or be rewritten. String constants are exempt:
 ///   they round-trip by raw bytes.
+///
 /// (v41 multi-container files are already rejected by the parser.)
 pub fn check_dex_features(dex: &DexFile) -> Result<(), SkipReason> {
     if dex

@@ -84,14 +84,10 @@ pub struct OpcodeInfo {
 impl OpcodeInfo {
     /// Phase-1 support whitelist (§4.3 `UNSUPPORTED_OPCODE`):
     /// `invoke-custom*`, `invoke-polymorphic*`, `const-method-handle`,
-    /// `const-method-type`, and `monitor-enter` / `monitor-exit`
-    /// (block-level locking is not enabled in phase 1) are unsupported.
+    /// and `const-method-type` are unsupported.
     /// Every other assigned opcode is supported.
     pub fn is_supported(self) -> bool {
-        !matches!(
-            self.opcode,
-            0xfa | 0xfb | 0xfc | 0xfd | 0xfe | 0xff
-        )
+        !matches!(self.opcode, 0xfa..=0xff)
     }
 }
 
