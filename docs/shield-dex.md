@@ -85,8 +85,10 @@ crates/shield-dex/src/
 - **R8 映射反查**：若传入 `--r8-mapping`，将 ProGuard/R8 映射解析为「原始类名 / 方法签名 → 混淆后 DEX 描述符」索引表；`include` / `exclude` 规则优先按原始名匹配并自动翻译为混淆后条目，同时兼容直接写混淆后名称。
 - **注解匹配**：若配置 `rules.annotations`，解析 `annotations_directory_item` 中的方法级与类级 `RuntimeVisibleAnnotations`（类级注解默认覆盖该类下全部非合成成员方法）。
 - **集合求值**：`(annotations ∪ include) \ exclude`。
-- **默认规则（无 `--config`、无 `--include`）**：include 为 manifest 应用包 `<包名>.*`，只覆盖核心业务包——三方库在自有包名下天然不入选（shade/relocate 进应用包的库需显式 `--exclude`）；exclude 含运行时包、Jetpack Compose、UI 层（包名段 `ui`/`compose`/`activity`/`activities`/`fragment`/`fragments`/`view`/`views`/`widget`/`widgets`/`screen`/`screens` 与 `*Activity` / `*Fragment` 类名）及生成代码（`databinding`、`R`、`BR`、`BuildConfig`）。UI 层是热路径且合成代码密集，解释偏差时最难定位，默认保持明文。显式 `--include` 以用户为准（默认 exclude 不叠加，运行时包与 Compose 强制排除除外）；`--exclude` 单独使用在默认清单上继续收窄。protect 控制台打印生效 include/exclude 清单与 coverage。
-- **Compose 内置排除**：默认规则 `exclude` 含 `androidx.compose.*`（CLI `--exclude` 覆盖后自动补回，与运行时桥接包相同）；业务 `@Composable` 不在该包内，按方法描述符中的 `Landroidx/compose/runtime/Composer;` 参数、`@Composable` 注解（BINARY 保留，DEX 中为 build 可见性）与 `ComposableSingletons` 合成类名识别，命中 include/注解规则也保持明文 DEX，与规则来源（默认/配置/CLI）无关。普通 Kotlin lambda 类（如 `HomeKt$Home$1`）类名无 Compose 标记，其 composable 本体由 `Composer` 参数识别；无 `Composer` 参数的纯 UI 辅助方法不自动识别，需用 `--exclude` 按业务 UI 包手动排除。命中规则但被此排除的方法数记入 `coverage.compose_excluded_methods`（含按 DEX 分项，控制台 coverage 行同步打印）。
+- **保护档位（`vmp.scope`）**：支持 `core`（默认：`<manifest包名>.*` ∪ `include` ∪ `annotations`，并启用跨 DEX UI 继承树与生成代码自动排除）、`app`（同基线但关闭自动排除）与 `all`（`include` 与 `annotations` 均为空时选 `*`，有规则时只选规则本身）。无配置文件且传入 `--include`（未传 `--scope`）时自动切为 `all`；`--exclude` 始终为追加语义。
+- **系统强制排除（不可关闭）**：运行时桥接包 `com.shield.rt.*` 与 Jetpack Compose（`androidx.compose.*`、含 `Landroidx/compose/runtime/Composer;` 参数或 `@Composable` 注解的方法、`ComposableSingletons` 合成类）内置强制排除，无需写入 YAML；命中且未被用户 `exclude` 的 Compose 方法记入 `coverage.compose_excluded_methods`。
+- **`core` 自动排除（`AutoExcludeIndex`）**：跨全 APK MultiDex 构建类继承闭包（结合 `--r8-mapping`），自动排除 `Activity`/`Fragment`/`View`/`Dialog`/`PopupWindow`/`Adapter`/`RecyclerView$*`/`PagerAdapter`/`ViewBinding`/`ViewDataBinding`/`Application` 及其 `$*` 内部类，并排除全包 `*.R`/`*.R$*`/`*.BR`/`*.BuildConfig`/`*.databinding.*` 与 Dagger/Hilt/`*$serializer` 胶水生成类（显式注解选中 `via_annotation` 可穿透此层）；被此排除的方法记入 `coverage.auto_excluded_methods`。
+- protect 控制台打印 `rules_source`、`scope`、生效 include/exclude 清单与 coverage；用户规则命中 0 个方法或 `core`/`app` manifest 包名未命中任何类时，在控制台与 `report.json` 输出告警。
 
 ### 4.2 伪指令 Payload 长度规则（`opcode.rs`）
 
@@ -360,7 +362,7 @@ return-object v0
 1 -> com.example.risk.Engine#eval(II)Z | dex=classes2.dex | vmp_bytes=92 | tries=0
 ```
 
-`report.json` 记录各 DEX 槽位增量、受保护方法数与每个被跳过方法的精确 `skip_reason` 与定位详情，供 CI 审计与告警。其中 `coverage` 字段给出虚拟化覆盖率：总定义方法数、规则选中数、已虚拟化数及占总数/选中数的百分比、跳过数、未选中数（规则排除或不在 include 范围内，保持明文 DEX）、Compose 排除数（`compose_excluded_methods`，命中规则但被内置 Compose 排除，未选中数的子集），以及按 DEX 分项与跳过原因计数（降序，含最多 5 个定位示例签名）。`protect` 控制台只打印一行 coverage 摘要（计数与 Top 跳过原因），被跳过方法签名只写 `report.json`。
+`report.json` 记录各 DEX 槽位增量、受保护方法数与每个被跳过方法的精确 `skip_reason` 与定位详情，供 CI 审计与告警。其中 `coverage` 字段给出虚拟化覆盖率：总定义方法数、规则选中数、已虚拟化数及占总数/选中数的百分比、跳过数、未选中数（规则排除或不在范围内，保持明文 DEX）、Compose 排除数（`compose_excluded_methods`）与 `core` 自动排除数（`auto_excluded_methods`，二者均为未选中数的子集），以及按 DEX 分项与跳过原因计数（降序，含最多 5 个定位示例签名）。`protect` 控制台只打印一行 coverage 摘要（计数与 Top 跳过原因），被跳过方法签名只写 `report.json`。
 
 ### 8.2 五级自动化验证门禁
 

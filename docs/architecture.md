@@ -125,65 +125,43 @@ Nonce 与密钥派生约定：
 
 ## 5. CLI 接口与配置约定
 
-配置文件可选。带逐项注释的完整示例为仓库根目录
-`shield-config.example.yaml`，`protect --init-config` 在当前目录
-生成可编辑副本 `shield-config.yaml`（已存在时拒绝覆盖，生成名已
-加入 `.gitignore`）。`--output` 默认同目录 `<输入>-protected.apk`，
-`report.json` 与 `vmp-mapping.txt` 默认落在 output 同目录。
+配置文件可选。带注释的精简示例为仓库根目录 `shield-config.example.yaml`，
+`protect --init-config [--input app.apk]` 在当前目录生成可编辑副本
+`shield-config.yaml`（已存在时拒绝覆盖，生成名已加入 `.gitignore`）。
+`--output` 默认同目录 `<输入>-protected.apk`，`report.json` 与
+`vmp-mapping.txt` 默认落在 output 同目录。
 
-### 5.1 规则来源：默认 / 配置文件 / 命令行
+### 5.1 保护范围（`scope`）与命令行组合规则
 
-include/exclude 的起点由规则来源决定，三者不做隐式叠加：
+规则来源由 `rules_source`（`default` / `config` / `cli`）记录，保护档位由
+`vmp.scope`（`core` / `app` / `all`）决定：
 
-| 场景 | include | exclude | `rules_source` |
-| :--- | :--- | :--- | :--- |
-| 无 `--config`、无 `--include`（可带 `--exclude`） | manifest 包名 `<包名>.*` | 默认清单（见下）；`--exclude` 在其上追加收窄 | `default`，带 `--exclude` 时 `cli` |
-| 传 `--config` | 文件原文 | 文件原文 | `config` |
-| 传 `--include` 和/或 `--exclude` | 传了则整体替换，未传保留原值 | 传了则整体替换，未传保留原值 | `cli` |
+| `scope` | 入选范围 | 自动排除（UI 继承树 + 生成代码） | 系统强制排除（`com.shield.rt.*` + Compose） |
+| :--- | :--- | :---: | :---: |
+| **`core`**（无配置时 CLI 默认） | `<manifest包名>.*` ∪ `include` ∪ `annotations` | ✅ 开启 | ✅ 不可关闭 |
+| **`app`** | `<manifest包名>.*` ∪ `include` ∪ `annotations` | ❌ 关闭 | ✅ 不可关闭 |
+| **`all`** | `include` 与 `annotations` 均为空时选 `*`（整 APK）；否则只选 `include ∪ annotations` | ❌ 关闭 | ✅ 不可关闭 |
 
-- **默认清单**：include 为应用包 `<包名>.*`（三方库在自有包名下
-  天然不入选；被 shade/relocate 进应用包的库与业务代码不可区分，
-  需显式 `--exclude`）；exclude 为运行时包 `com.shield.rt.*`、
-  Jetpack Compose `androidx.compose.*`、UI 层（包名段 `ui` /
-  `compose` / `activity` / `activities` / `fragment` / `fragments` /
-  `view` / `views` / `widget` / `widgets` / `screen` / `screens`
-  的直接与嵌套层级，及包内任意位置的 `*Activity` / `*Fragment`
-  类名含内部类）与生成代码（`databinding` 包、`R`、`BR`、
-  `BuildConfig`）。manifest 包名读不到时默认规则为空、不选任何
-  方法，`report.json` 给出警告。
-- **配置文件完全替换默认规则**，不叠加默认 UI/生成代码排除；
-  示例文件的 exclude 已按默认清单写全，删行即放行对应代码。
-  空配置文件同样是配置来源：include 为空，不选任何方法。
-- **命令行逐字段替换**：`--include` / `--exclude`（可重复）各自
-  整体替换对应列表，未传的字段保留配置文件（或默认）的值；
-  `annotations` 无命令行对应项，始终保留配置文件的值。
-  无配置文件时传 `--include`，默认规则不再生成（UI 排除不叠加）；
-  任一命令行覆盖后，运行时包与 Compose 两条排除自动补回。
-  `--mode` 同理覆盖配置文件字段。
-- protect 控制台先打印实际生效的 include/exclude 清单再打印
-  coverage；`report.json` 的 `rules_source`、`include_rules`、
-  `exclude_rules` 同步记录。改完规则以这两处为准核对。
+命令行与配置文件的组合规则：
 
-### 5.2 选中公式、优先级与规则语法
+- **无 `--config`**：默认 `scope: core`（按 manifest 包名生效，包名读不到且无规则时置空并在 `report.json` 告警）。若单独传 `--include` 且未显式传 `--scope`，自动切为 `scope: all`（只选所传规则）；要在 `core` 上追加其他业务包，显式写 `--scope core --include ...`。
+- **有 `--config`**：YAML 写明 `scope` 按文件生效；**省略 `scope`** 时仅按文件内 `rules` 生效（有规则相当于 `all`，全空则不选任何方法，避免空配置误触整包虚拟化）。
+- **CLI `--include` / `--exclude`**：`--include` 替换 `rules.include`；**`--exclude` 永远追加**到已有 `rules.exclude`，不会清空配置文件的排除项。
+- protect 控制台会打印生效 `rules_source`、`scope`、include/exclude 清单与 coverage；`report.json` 同步记录并在规则命中 0 个方法或 manifest 包名未命中任何类时输出告警。
 
-```
-选中 = (annotations 命中 ∪ include 命中) \ exclude 命中
-```
+### 5.2 优先级与规则语法
 
-exclude 永远优先：命中任一 exclude 即不选，哪怕 include 写得更
-具体；规则之间无先后顺序，也没有「更具体者胜」。annotations 与
-include 取并集，任一命中即可入选，同样受 exclude 约束。
+生效优先级从高到低：
 
-两类代码与规则无关、始终不虚拟化：
-
-- **Jetpack Compose**：`androidx.compose.*` 与业务 `@Composable`
-  （按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons`
-  合成类识别）命中规则也保持明文，计入
-  `coverage.compose_excluded_methods`。UI 层其余代码没有强制
-  排除，靠默认/示例 exclude 清单，删行即被选中。
-- **无字节码体或不可转发的方法**：构造器 `<init>`、`<clinit>`、
-  `native`、`abstract`。被规则选中也会跳过并记入跳过原因，
-  不计入虚拟化数（见 `docs/shield-dex.md` §4.3）。
+1. **系统强制排除**（内置，不可关闭，无需写进 YAML）：
+   - 运行时桥接包 `com.shield.rt.*`
+   - Jetpack Compose：`androidx.compose.*` 与业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons` 合成类识别），命中规则但被此排除的方法计入 `coverage.compose_excluded_methods`。
+2. **用户显式 `exclude`**：永远优先于 `include` 与 `annotations`；规则之间无先后顺序。
+3. **`scope: core` 自动排除**（命中规则但被此排除的方法计入 `coverage.auto_excluded_methods`；被 `annotations` 如 `@VmpProtect` 显式打标的方法可穿透此层）：
+   - **跨 MultiDex UI 继承树**：扫描全部 `classes*.dex` 的 `superclass` / `interfaces` 传递闭包（结合 `--r8-mapping`），自动识别继承/实现自 `Activity`、`Fragment`、`View`、`Dialog`、`PopupWindow`、`Adapter`、`RecyclerView$Adapter` / `ViewHolder` / `ItemDecoration` / `LayoutManager`、`PagerAdapter`、`ViewBinding`、`ViewDataBinding`、`Application` 的类及其 `$*` 内部类/匿名类。不依赖包名启发式，抗 R8 混淆且兼容多模块。
+   - **全模块生成代码与框架胶水**：识别任意包层级的 `*.R`、`*.R$*`、`*.BR`、`*.BuildConfig`、`*.databinding.*`，以及 Dagger/Hilt（`Dagger*`、`Hilt_*`、`*_Factory`、`*_MembersInjector`、`*_HiltModules*`）与 Kotlinx Serialization（`*$serializer`）。
+4. **入选集合**：`scope` 默认基线（`core`/`app` 为 `<manifest包名>.*`，`all` 空规则时为 `*`）∪ `rules.include` ∪ `rules.annotations`。
+5. **资格校验降级**：构造器 `<init>`、`<clinit>`、`native`、`abstract` 等方法保持明文并记入跳过原因（见 `docs/shield-dex.md` §4.3）。
 
 每条规则形如 `类名通配[#方法名通配[(参数描述符)返回值描述符]]`：
 
@@ -198,34 +176,15 @@ include 取并集，任一命中即可入选，同样受 exclude 约束。
 | `com.example.app.Signer#sign([BLjava/lang/String;)[B` | 精确签名，参数与返回值均为 Dalvik 描述符 |
 | `com.example.app.*Repository#save*` | 类名与方法名都可用通配 |
 
-通配符 `*` 匹配任意长度字符（包括 `.` 与 `$`，故
-`com.example.app.*` 覆盖子包与内部类；末尾 `.` 是字面量，
-`com.example.app*` 还会误伤 `com.example.application` 等同前缀
-包，不要这样写），`?` 匹配恰好一个字符，其余字符按字面匹配且
-大小写敏感。类名写点分形式，斜杠形式与描述符形式
-（`Lcom/example/app/Signer;`）也可识别并归一化；内部类用 `$`
-连接。参数部分省略、写 `(*)` 或只写方法名都表示任意参数；写了
-具体描述符必须与 DEX 参数列表逐字相等（不是 Java 类型名），
-返回值描述符可省略、写了必须相等。混淆包以 DEX 中实际名称
-为准；传 `--r8-mapping` 后可用原始名书写，混淆名同时有效。
+通配符 `*` 匹配任意长度字符（包括 `.` 与 `$`，故 `com.example.app.*` 覆盖子包与内部类；末尾 `.` 是字面量，`com.example.app*` 还会误伤 `com.example.application` 等同前缀包，不要这样写），`?` 匹配恰好一个字符，其余字符按字面匹配且大小写敏感。类名写点分形式，斜杠形式与描述符形式（`Lcom/example/app/Signer;`）也可识别并归一化；内部类用 `$` 连接。参数部分省略、写 `(*)` 或只写方法名都表示任意参数；写了具体描述符必须与 DEX 参数列表逐字相等（不是 Java 类型名），返回值描述符可省略、写了必须相等。混淆包以 DEX 中实际名称为准；传 `--r8-mapping` 后可用原始名书写，混淆名同时有效。
 
-`annotations` 写注解类型全限定名，支持通配；只认运行时可见
-注解（`RuntimeVisibleAnnotations`，R8 需保留注解类与
-`-keepattributes RuntimeVisibleAnnotations`）：方法级注解选中
-该方法，类级注解选中该类全部非 synthetic 方法。
+`annotations` 写注解类型全限定名，支持通配；只认运行时可见注解（`RuntimeVisibleAnnotations`，R8 需保留注解类与 `-keepattributes RuntimeVisibleAnnotations`）：方法级注解选中该方法，类级注解选中该类全部非 synthetic 方法。
 
-常见写法：只选核心包时 include 只列
-`com.example.app.security.*`、`com.example.app.risk.*` 等业务包；
-排除某个包时在 exclude 追加 `com.example.app.legacy.*` 即可，
-无需改 include；只选某个类的方法时 include 只写一条
-`com.example.app.security.Signer#sign(*)`。
+常见写法：开箱默认 `scope: core`；本包全量（含 UI）用 `--scope app`；整 APK 全量用 `--scope all`；只保护核心几个包时将 `scope` 设为 `all` 并在 `include` 中列出目标包（或直接在 `annotations` 标 `@VmpProtect`）；需要多模块也享受自动 UI 排除时用 `scope: core` 并在 `include` 追加子模块包。
 
 ### 5.3 配置字段
 
-配置文件是 YAML 子集：只支持缩进映射、`- item` 字符串列表、
-普通或引号标量与 `#` 注释；不支持 tab、锚点、流式集合
-（`[ ]` / `{ }`）与多行字符串。未知键、重复键、拼错的键直接
-报错，不静默忽略。省略字段取默认值。
+配置文件是 YAML 子集：只支持缩进映射、`- item` 字符串列表、普通或引号标量与 `#` 注释；不支持 tab、锚点、流式集合（`[ ]` / `{ }`）与多行字符串。未知键、重复键、拼错的键直接报错，不静默忽略。省略字段取默认值。
 
 | 字段 | 取值与默认值 | 语义 |
 | :--- | :--- | :--- |
@@ -233,13 +192,14 @@ include 取并集，任一命中即可入选，同样受 exclude 约束。
 | `mode` | 只支持 `fast`，默认 `fast` | 保护模式；其他值（如 `hardened`）报错，不降级执行 |
 | `abiFilter` | `auto`（默认）/ `arm64-only` | 只影响 `libshield.so` 注入哪些 ABI，不删除原有原生库：APK 已含原生库时向其已有每个 ABI 注入，本字段不生效；无原生库时 `auto` 注入 `arm64-v8a` + `armeabi-v7a`，`arm64-only` 只注入 `arm64-v8a`（产物不能在纯 32 位设备运行） |
 | `vmp.enabled` | `true`（默认）/ `false` | `false` 时不选中、不虚拟化任何方法并给出警告；重打包、签名照常，显式传入的 bridge dex / native 库仍注入 |
-| `vmp.rules.annotations` | 列表，默认空 | 按注解选方法，见 §5.2 |
-| `vmp.rules.include` | 列表，默认空 | 入选范围，见 §5.2 |
-| `vmp.rules.exclude` | 列表，默认空 | 排除范围，优先于 include 与 annotations |
+| `vmp.scope` | `core` / `app` / `all`（无配置文件时默认 `core`；配置文件省略时仅按 `rules` 生效） | 控制入选基线与 `core` 自动 UI/生成代码排除开关 |
+| `vmp.rules.annotations` | 列表，默认空 | 按注解选方法，见 §5.2（`core` 下可穿透自动 UI 排除） |
+| `vmp.rules.include` | 列表，默认空 | 入选/追加范围，见 §5.2 |
+| `vmp.rules.exclude` | 列表，默认空 | 排除范围，优先于一切选中与 `scope` |
 | `vmp.skipUnsupported` | `true`（默认）/ `false` | `true` 时无法虚拟化的选中方法跳过、保留原字节码、原因写入 `report.json`；`false` 时字节码降级阶段失败整单报错（适合 CI 要求选中即保护），但资格校验跳过（构造器/clinit、native/abstract、寄存器超限、不支持指令等）与整 DEX 跳过（索引溢出、不支持的 DEX 特性）两种取值下都只跳过记录 |
 
 ```bash
-# 最简加固（无配置文件）
+# 最简加固（无配置文件，默认 scope=core）
 shield-cli protect \
   --input app.apk \
   --bridge-dex dist/bridge/vmp-bridge.dex \
@@ -247,6 +207,9 @@ shield-cli protect \
   --keystore release.p12 \
   --ks-pass env:SHIELD_KS_PASS \
   --ks-key-alias release
+
+# 切换 scope（如整包全量或本包含 UI 全量）或临时追加排除
+shield-cli protect --input app.apk --scope all --exclude 'androidx.*' ...
 
 # 完整参数（未混淆包可省略 --r8-mapping；口令推荐使用 env:/file: 避免泄露于 CI 日志与 ps 进程表）
 shield-cli protect \
@@ -274,7 +237,7 @@ shield-cli inspect --input app-protected.apk
 shield-cli verify --input app-protected.apk
 ```
 
-配置文件最小示例（完整注释版见 `shield-config.example.yaml`）：
+配置文件示例（完整注释版见 `shield-config.example.yaml`）：
 
 ```yaml
 version: 1
@@ -283,6 +246,7 @@ abiFilter: auto
 
 vmp:
   enabled: true
+  scope: all
   rules:
     annotations:
       - com.example.app.VmpProtect

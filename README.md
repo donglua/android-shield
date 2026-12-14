@@ -91,11 +91,14 @@ android-shield/
 
 ## 最简加固命令
 
-配置文件可选。无 `--config` 时规则默认取 APK manifest 的应用包名，
-收窄到核心业务包（include `<包名>.*`，exclude 运行时包、Jetpack
-Compose、UI 层与生成代码；三方库在自有包名下天然不入选），`--output`
-默认同目录 `<输入>-protected.apk`，`report.json` 与 `vmp-mapping.txt`
-默认落在 output 同目录：
+配置文件可选。无 `--config` 时默认 `scope` 为 `core`：按 APK manifest
+包名选中应用包，内置强制排除运行时包（`com.shield.rt.*`）与 Jetpack
+Compose，并在 `core` 下自动通过**跨 MultiDex 类继承树**排除 UI 组件
+（`Activity`、`Fragment`、`View`、`Dialog`、`Adapter`、`ViewHolder`、
+`ViewBinding`、`Application` 及其内部类）及生成代码（`*.R`、`*.BR`、
+`*.BuildConfig`、`*.databinding.*`、Dagger/Hilt/`*$serializer`）。
+`--output` 默认同目录 `<输入>-protected.apk`，`report.json` 与
+`vmp-mapping.txt` 默认落在 output 同目录：
 
 ```bash
 cargo run --release -p shield-cli -- protect \
@@ -107,36 +110,43 @@ cargo run --release -p shield-cli -- protect \
   --ks-key-alias release
 ```
 
-`--include <glob>` / `--exclude <glob>`（可重复）与 `--mode` 可覆盖
-配置文件对应字段；`report.json` 的 `rules_source` 记录生效规则来源
-（`default` / `config` / `cli`）。完整配置见 `docs/architecture.md` §5。
+可通过 `--scope <core|app|all>`、`--include <glob>`、`--exclude <glob>`
+（可重复）与 `--mode` 调整范围：
+- `--scope app`：本包全量（含 UI），仅保留运行时与 Compose 强制排除；
+- `--scope all`：无 `include`/`annotations` 时选整 APK（`*`），有规则时
+  只按所写规则生效；
+- 传 `--include` 且未传 `--scope` 时自动切为 `all`（只保护指定规则）；
+  若要在 `core` 上追加其他业务包，显式传 `--scope core --include ...`；
+- `--exclude` 始终为追加语义，不会清空配置文件里已有的排除规则。
+`report.json` 的 `rules_source` 与 `scope` 记录生效来源与档位，完整
+配置见 `docs/architecture.md` §5。
 
-protect 控制台先打印生效的 include/exclude 清单，再打印一行
-coverage 摘要：总定义方法数、规则选中数、已虚拟化数及占比、
-跳过数、Compose 排除数与 Top 跳过原因。`report.json` 的
-`coverage` 字段含按 DEX 分项与每类跳过原因的示例签名；字段口径与
-判读顺序见 `docs/compatibility.md` §9。批量样本评估：
+protect 控制台先打印生效的 include/exclude 清单与 `scope`，再打印一行
+coverage 摘要：总定义方法数、规则选中数、已虚拟化数及占比、跳过数、
+Compose 排除数、`core` 自动排除数与 Top 跳过原因；零命中规则与 manifest
+包名漂移会输出告警。`report.json` 的 `coverage` 字段含按 DEX 分项与每类
+跳过原因的示例签名；字段口径与判读顺序见 `docs/compatibility.md` §9。批量样本评估：
 `scripts/sample-matrix.sh <样本目录> --keystore ... --ks-pass env:...`
 逐个 protect + verify 并汇总覆盖率表与 `summary.json`。
 
 ## 配置文件
 
-需要自定义保护范围时，生成带逐项注释的示例配置后改包名即可：
+需要自定义保护范围时，生成精简配置模板按需调整即可：
 
 ```bash
-# 在当前目录生成 shield-config.yaml（已存在时拒绝覆盖）
-cargo run --release -p shield-cli -- protect --init-config
+# 在当前目录生成 shield-config.yaml（已存在时拒绝覆盖）；
+# 加 --input app.apk 会自动写入 manifest 包名与 DEX 子包统计注释
+cargo run --release -p shield-cli -- protect --init-config [--input app.apk]
 
-# 编辑 shield-config.yaml：把 com.example.app 换成目标应用包名，
-# 按需调整 include / exclude（建议先只选核心业务包）
+# 编辑 shield-config.yaml：按需选择 scope（core | app | all）与 rules
 cargo run --release -p shield-cli -- protect \
   --config shield-config.yaml --input app.apk ...
 ```
 
 示例源文件为仓库根目录 `shield-config.example.yaml`（入仓）；
 生成的 `shield-config.yaml` 已加入 `.gitignore`，不会污染工作区。
-传入配置文件后规则按文件原文生效，不再叠加默认 UI 排除，
-示例中已写明常用排除项。
+系统强制排除与 `core` 自动排除均已内置，配置文件只需写 `scope`
+及业务关心的少量 `annotations`/`include`/`exclude`。
 
 终端交互运行时，缺失的必填项会逐项提示输入（输入 APK、keystore、
 隐藏输入的库口令与私钥口令——私钥口令提前询问，留空表示与库口令

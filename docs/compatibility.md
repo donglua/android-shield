@@ -37,7 +37,7 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 | 类别 | 兼容状态 | 边界说明与处理建议 |
 | :--- | :--- | :--- |
 | **Kotlin 特性（协程、inline、data class）** | 完全支持 | 作用于最终 DEX 层，兼容协程状态机及各类合成方法 |
-| **Jetpack Compose UI** | 默认排除，不虚拟化 | 默认规则排除 `androidx.compose.*`；业务 `@Composable` 按 `Composer` 参数、`@Composable` 注解（BINARY 保留）与 `ComposableSingletons` 合成类内置识别排除，与规则来源无关。restartable 函数与 slot table 状态读写留在明文 DEX；普通 Kotlin lambda 类名无 Compose 标记，其 composable 本体由 `Composer` 参数识别。`report.json` 的 `coverage.compose_excluded_methods` 记录命中规则但被此排除的方法数。业务 UI 包仍可用 `--exclude` 进一步收窄 |
+| **Jetpack Compose UI** | 系统强制排除，不虚拟化 | `androidx.compose.*` 与业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解与 `ComposableSingletons` 合成类识别）内置强制排除，与 `scope` 及规则来源无关。restartable 函数与 slot table 状态读写留在明文 DEX；`report.json` 的 `coverage.compose_excluded_methods` 记录命中规则但被此排除的方法数。`scope: core` 下其余 UI 组件（`Activity`/`Fragment`/`View`/`Dialog`/`Adapter`/`ViewHolder`/`ViewBinding`/`Application` 及其内部类）与生成代码（含 Dagger/Hilt/`*$serializer`）另由跨 DEX 继承树自动排除并计入 `auto_excluded_methods`（显式 `@VmpProtect` 注解可穿透）；需保护 UI 可切 `--scope app` |
 | **R8 / ProGuard 混淆产物** | 完全支持 | 传入 `--r8-mapping` 可将 `include/exclude` 中的原始类/方法名解析为混淆后符号；若使用 `rules.annotations`，R8 需保留注解类与 `-keepattributes RuntimeVisibleAnnotations`；同时注意为目标受保护方法保留防内联规则，避免被 R8 直接内联进调用方导致方法消失 |
 | **反射与注解框架（Retrofit、Room、Dagger、Gson）** | 完全支持 | 原类名、方法签名、修饰符与运行时注解均保留在 DEX 中，外部反射与注解读取无感知 |
 | **多进程与后台线程** | 完全支持 | 初始化阶段已缓存应用 `ClassLoader`，子线程与 Native 附着线程均可正常解析业务类 |
@@ -151,13 +151,14 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `skipped_methods` | 选中但被资格校验/lowering 跳过的方法数，仍为明文 DEX |
 | `skip_reasons[]` | 按原因聚合的跳过计数与示例签名；`CONSTRUCTOR_OR_CLINIT` 与 `NATIVE_OR_ABSTRACT` 是结构性跳过，`UNSUPPORTED_OPCODE`（含 invoke-custom 等）是覆盖率损失的主要来源 |
 | `not_selected_methods` | 未被规则选中的方法数（规则外或被 exclude） |
-| `compose_excluded_methods` | 命中规则但被内置 Compose 排除的方法数（`not_selected_methods` 的子集） |
+| `compose_excluded_methods` | 命中规则（且未被用户 `exclude`）但被内置 Compose 排除的方法数（`not_selected_methods` 的子集） |
+| `auto_excluded_methods` | `scope: core` 下被跨 DEX UI 继承树或生成代码自动排除的方法数（`not_selected_methods` 的子集） |
 | `per_dex[]` | 按 DEX 条目拆分的同一组计数，定位某个 DEX 覆盖异常时看这个 |
 
 判断顺序：先看 `protected_percent_of_total` 是否达到预期保护面；偏低时看
-`selected_methods` 是否过小（规则太窄）还是 `skipped_methods` 过大（规则
+`selected_methods` 是否过小（规则太窄或 `auto_excluded_methods` 较多，可按需切 `--scope app`/`all`）还是 `skipped_methods` 过大（规则
 选到了不可虚拟化代码），再按 `skip_reasons` 的 Top 原因决定收窄规则、
-接受明文还是等待对应指令支持。`compose_excluded_methods` 单独列出是为了
+接受明文还是等待对应指令支持。`compose_excluded_methods` 与 `auto_excluded_methods` 单独列出是为了
 区分「规则没选」与「内置排除」。
 
 批量样本评估用 `scripts/sample-matrix.sh <样本目录> --keystore ...`：对
