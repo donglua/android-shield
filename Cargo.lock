@@ -13,6 +13,7 @@ dependencies = [
  "shield-apk",
  "shield-core",
  "shield-dex",
+ "shield-optimize",
 ]
 
 [[package]]
@@ -24,4 +25,11 @@ name = "shield-dex"
 version = "0.1.0"
 dependencies = [
  "shield-core",
+]
+
+[[package]]
+name = "shield-optimize"
+version = "0.1.0"
+dependencies = [
+ "shield-dex",
 ]

@@ -372,7 +372,11 @@ struct Tables {
     table: RemapTable,
 }
 
-fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, RemapError> {
+fn build_tables(
+    dex: &DexFile,
+    additions: &SymbolAdditions,
+    drop_strings: &BTreeSet<u32>,
+) -> Result<Tables, RemapError> {
     // Collect descriptor-level identities for every table.
     // Only strings introduced by additions and symbol specs are collected
     // by value here; existing DEX strings are carried over by their raw
@@ -500,7 +504,10 @@ fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, Re
     // verbatim (including any unpaired surrogates, whose decoded value
     // is lossy), and value-introduced strings enter by their encoding.
     let mut entries: HashMap<Vec<u8>, StringId> = HashMap::new();
-    for string in &dex.strings {
+    for (index, string) in dex.strings.iter().enumerate() {
+        if drop_strings.contains(&(index as u32)) {
+            continue;
+        }
         entries
             .entry(string.mutf8.clone())
             .or_insert_with(|| StringId {
@@ -538,10 +545,17 @@ fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, Re
             )
         })
         .collect();
+    // Dropped strings map to u32::MAX; any surviving reference to
+    // one fails in map_index instead of silently corrupting.
     let string_remap: Vec<u32> = dex
         .strings
         .iter()
-        .map(|s| index_by_mutf8[s.mutf8.as_slice()])
+        .map(|s| {
+            index_by_mutf8
+                .get(s.mutf8.as_slice())
+                .copied()
+                .unwrap_or(u32::MAX)
+        })
         .collect();
 
     // Types sort by descriptor string index.
@@ -731,9 +745,10 @@ fn build_tables(dex: &DexFile, additions: &SymbolAdditions) -> Result<Tables, Re
 }
 
 fn map_index(map: &[u32], table: &'static str, index: u32) -> Result<u32, RemapError> {
-    map.get(index as usize)
-        .copied()
-        .ok_or(RemapError::IndexOutOfBounds { table, index })
+    match map.get(index as usize).copied() {
+        Some(mapped) if mapped != u32::MAX => Ok(mapped),
+        _ => Err(RemapError::IndexOutOfBounds { table, index }),
+    }
 }
 
 fn remap_encoded_value(
@@ -959,6 +974,20 @@ fn remap_class_data(
 /// `const-string` constraint before any structure is rewritten; on
 /// failure the input model is untouched (it is borrowed immutably).
 pub fn remap_dex(dex: &DexFile, additions: &SymbolAdditions) -> Result<RemapOutcome, RemapError> {
+    remap_dex_dropping_strings(dex, additions, &BTreeSet::new())
+}
+
+/// Like [`remap_dex`], but string-table entries in `drop_strings`
+/// are omitted from the rebuilt table. Callers must prove those
+/// strings are unreferenced (see `shield-optimize`); a surviving
+/// reference fails with [`RemapError::IndexOutOfBounds`] instead
+/// of producing a corrupt DEX. A dropped string whose value is
+/// also implied by a symbol dependency is retained.
+pub fn remap_dex_dropping_strings(
+    dex: &DexFile,
+    additions: &SymbolAdditions,
+    drop_strings: &BTreeSet<u32>,
+) -> Result<RemapOutcome, RemapError> {
     if dex.header.link_size != 0
         || dex
             .map_list
@@ -967,7 +996,7 @@ pub fn remap_dex(dex: &DexFile, additions: &SymbolAdditions) -> Result<RemapOutc
     {
         return Err(RemapError::UnsupportedDexFeature);
     }
-    let tables = build_tables(dex, additions)?;
+    let tables = build_tables(dex, additions, drop_strings)?;
     rules::check_const_string_remap(dex, &tables.table.strings).map_err(|_| {
         RemapError::DexIndexOverflow {
             table: "string_ids (const-string 21c)",
@@ -1398,6 +1427,30 @@ mod tests {
                 std::cmp::Ordering::Less
             );
         }
+    }
+
+    #[test]
+    fn dropping_referenced_string_fails_and_unreferenced_drops() {
+        let mut dex = fixture();
+        // Append an unreferenced string (sort order is rebuilt).
+        dex.strings.push(string_id("orphan"));
+        let orphan_idx = (dex.strings.len() - 1) as u32;
+        let outcome = remap_dex_dropping_strings(
+            &dex,
+            &SymbolAdditions::default(),
+            &BTreeSet::from([orphan_idx]),
+        )
+        .unwrap();
+        assert_eq!(outcome.dex.strings.len(), dex.strings.len() - 1);
+        assert!(outcome.dex.strings.iter().all(|s| s.value != "orphan"));
+        // "hello" is referenced by code; dropping it must fail.
+        let hello_idx = dex.strings.iter().position(|s| s.value == "hello").unwrap() as u32;
+        assert!(remap_dex_dropping_strings(
+            &dex,
+            &SymbolAdditions::default(),
+            &BTreeSet::from([hello_idx]),
+        )
+        .is_err());
     }
 
     #[test]

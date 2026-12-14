@@ -1,0 +1,11 @@
+[package]
+name = "shield-optimize"
+description = "Conservative pre-virtualization DEX optimization for android-shield"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+shield-dex = { path = "../shield-dex" }

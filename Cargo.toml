@@ -4,6 +4,7 @@ members = [
     "crates/shield-dex",
     "crates/shield-apk",
     "crates/shield-cli",
+    "crates/shield-optimize",
 ]
 resolver = "2"
 
