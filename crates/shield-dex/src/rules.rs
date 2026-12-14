@@ -602,13 +602,76 @@ fn strip_line_range(lhs: &str) -> &str {
 /// annotations participate in rule matching (§4.1).
 pub const VISIBILITY_RUNTIME: u8 = 1;
 
-fn set_has_matching_annotation(dex: &DexFile, set: &AnnotationSet, rules: &RuleSet) -> bool {
-    set.entries.iter().any(|item| {
-        item.visibility == VISIBILITY_RUNTIME
-            && dex
-                .type_descriptor(item.annotation.type_idx)
-                .is_some_and(|desc| rules.annotation_matches(desc))
-    })
+fn set_matching_annotation_rules(
+    dex: &DexFile,
+    set: &AnnotationSet,
+    rules: &RuleSet,
+) -> Vec<usize> {
+    let mut matched = Vec::new();
+    for (idx, pattern) in rules.annotations.iter().enumerate() {
+        let hit = set.entries.iter().any(|item| {
+            item.visibility == VISIBILITY_RUNTIME
+                && dex
+                    .type_descriptor(item.annotation.type_idx)
+                    .is_some_and(|desc| glob_match(pattern, &normalize_class_name(desc)))
+        });
+        if hit {
+            matched.push(idx);
+        }
+    }
+    matched
+}
+
+/// Method indices claimed by annotation rules in one DEX (§4.1),
+/// along with per-rule hit counts: a matching class-level
+/// `RuntimeVisibleAnnotations` entry covers every non-synthetic
+/// method of the class; a matching method-level entry covers that
+/// method. Build/system visibility is ignored.
+pub fn annotation_method_hits_with_counts(
+    dex: &DexFile,
+    rules: &RuleSet,
+) -> (std::collections::BTreeSet<u32>, Vec<usize>) {
+    let mut hits = std::collections::BTreeSet::new();
+    let mut rule_hits = vec![0usize; rules.annotations.len()];
+    if rules.annotations.is_empty() {
+        return (hits, rule_hits);
+    }
+    for (i, directory) in dex.annotations.iter().enumerate() {
+        let Some(directory) = directory else {
+            continue;
+        };
+        let class_matched = directory
+            .class_annotations
+            .as_ref()
+            .map(|set| set_matching_annotation_rules(dex, set, rules))
+            .unwrap_or_default();
+        if !class_matched.is_empty() {
+            if let Some(Some(data)) = dex.class_data.get(i) {
+                let mut non_synthetic_count = 0usize;
+                for method in data.direct_methods.iter().chain(&data.virtual_methods) {
+                    if method.access_flags & ACC_SYNTHETIC == 0 {
+                        hits.insert(method.method_idx);
+                        non_synthetic_count += 1;
+                    }
+                }
+                if non_synthetic_count > 0 {
+                    for idx in &class_matched {
+                        rule_hits[*idx] += non_synthetic_count;
+                    }
+                }
+            }
+        }
+        for (method_idx, set) in &directory.method_annotations {
+            let matched = set_matching_annotation_rules(dex, set, rules);
+            if !matched.is_empty() {
+                hits.insert(*method_idx);
+                for idx in matched {
+                    rule_hits[idx] += 1;
+                }
+            }
+        }
+    }
+    (hits, rule_hits)
 }
 
 /// Method indices claimed by annotation rules in one DEX (§4.1):
@@ -616,32 +679,161 @@ fn set_has_matching_annotation(dex: &DexFile, set: &AnnotationSet, rules: &RuleS
 /// every non-synthetic method of the class; a matching method-level
 /// entry covers that method. Build/system visibility is ignored.
 pub fn annotation_method_hits(dex: &DexFile, rules: &RuleSet) -> std::collections::BTreeSet<u32> {
-    let mut hits = std::collections::BTreeSet::new();
-    if rules.annotations.is_empty() {
-        return hits;
+    annotation_method_hits_with_counts(dex, rules).0
+}
+
+/// Built-in runtime bridge package prefix; never virtualized because
+/// generated method stubs forward into `com.shield.rt.VmpRuntime`.
+pub const RUNTIME_PACKAGE_PREFIX: &str = "com.shield.rt.";
+
+/// Returns `true` for the runtime bridge package (`com.shield.rt.*`).
+pub fn is_runtime_class_name(class_name: &str) -> bool {
+    let name = normalize_class_name(class_name);
+    name == "com.shield.rt" || name.starts_with(RUNTIME_PACKAGE_PREFIX)
+}
+
+/// Framework and Jetpack UI root classes/interfaces used by
+/// [`AutoExcludeIndex`] to identify UI components via DEX
+/// inheritance across MultiDex files.
+pub const UI_ROOT_TYPES: &[&str] = &[
+    "android.app.Activity",
+    "android.app.Fragment",
+    "androidx.fragment.app.Fragment",
+    "android.support.v4.app.Fragment",
+    "android.view.View",
+    "android.app.Dialog",
+    "android.widget.PopupWindow",
+    "android.widget.Adapter",
+    "androidx.recyclerview.widget.RecyclerView$Adapter",
+    "androidx.recyclerview.widget.RecyclerView$ViewHolder",
+    "androidx.recyclerview.widget.RecyclerView$ItemDecoration",
+    "androidx.recyclerview.widget.RecyclerView$LayoutManager",
+    "androidx.viewpager.widget.PagerAdapter",
+    "androidx.viewbinding.ViewBinding",
+    "androidx.databinding.ViewDataBinding",
+    "android.app.Application",
+];
+
+/// Generated resource, binding, DI glue (Dagger/Hilt), and
+/// serialization boilerplate that `scope: core` automatically keeps
+/// plain across all subpackages.
+pub fn is_generated_class_name(class_name: &str) -> bool {
+    let name = normalize_class_name(class_name);
+    if name.starts_with("databinding.") || name.contains(".databinding.") {
+        return true;
     }
-    for (i, directory) in dex.annotations.iter().enumerate() {
-        let Some(directory) = directory else {
-            continue;
-        };
-        if let Some(class_set) = &directory.class_annotations {
-            if set_has_matching_annotation(dex, class_set, rules) {
-                if let Some(Some(data)) = dex.class_data.get(i) {
-                    for method in data.direct_methods.iter().chain(&data.virtual_methods) {
-                        if method.access_flags & ACC_SYNTHETIC == 0 {
-                            hits.insert(method.method_idx);
-                        }
+    let simple = name.rsplit('.').next().unwrap_or(&name);
+    if simple == "R" || simple.starts_with("R$") || simple == "BR" || simple == "BuildConfig" {
+        return true;
+    }
+    if simple.ends_with("$serializer") {
+        return true;
+    }
+    simple.split('$').any(|part| {
+        part.starts_with("Dagger")
+            || part.starts_with("Hilt_")
+            || part.ends_with("_Factory")
+            || part.ends_with("_MembersInjector")
+            || part.contains("_HiltModules")
+    })
+}
+
+/// Cross-MultiDex UI inheritance closure for `scope: core`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoExcludeIndex {
+    ui_classes: std::collections::HashSet<String>,
+}
+
+impl AutoExcludeIndex {
+    /// Build the UI class closure across all DEX files of an APK.
+    pub fn build(dexes: &[&DexFile], r8: Option<&R8Mapping>) -> Self {
+        use std::collections::{HashMap, HashSet};
+
+        let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+        for dex in dexes {
+            for class_def in &dex.class_defs {
+                let Some(desc) = dex.type_descriptor(class_def.class_idx) else {
+                    continue;
+                };
+                let cls = normalize_class_name(desc);
+                let entry = parents.entry(cls).or_default();
+                if class_def.superclass_idx != crate::header::NO_INDEX {
+                    if let Some(sup) = dex.type_descriptor(class_def.superclass_idx) {
+                        entry.push(normalize_class_name(sup));
+                    }
+                }
+                for &iface_idx in &class_def.interfaces {
+                    if let Some(iface) = dex.type_descriptor(u32::from(iface_idx)) {
+                        entry.push(normalize_class_name(iface));
                     }
                 }
             }
         }
-        for (method_idx, set) in &directory.method_annotations {
-            if set_has_matching_annotation(dex, set, rules) {
-                hits.insert(*method_idx);
+
+        fn reaches_ui(
+            cls: &str,
+            parents: &HashMap<String, Vec<String>>,
+            r8: Option<&R8Mapping>,
+            memo: &mut HashMap<String, bool>,
+            visiting: &mut HashSet<String>,
+        ) -> bool {
+            if let Some(&hit) = memo.get(cls) {
+                return hit;
+            }
+            if UI_ROOT_TYPES.contains(&cls)
+                || r8
+                    .and_then(|m| m.original_class(cls))
+                    .is_some_and(|orig| UI_ROOT_TYPES.contains(&orig))
+            {
+                memo.insert(cls.to_string(), true);
+                return true;
+            }
+            if !visiting.insert(cls.to_string()) {
+                return false;
+            }
+            let hit = parents
+                .get(cls)
+                .is_some_and(|list| list.iter().any(|p| reaches_ui(p, parents, r8, memo, visiting)));
+            visiting.remove(cls);
+            memo.insert(cls.to_string(), hit);
+            hit
+        }
+
+        let mut memo: HashMap<String, bool> = HashMap::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+        let all_classes: Vec<String> = parents.keys().cloned().collect();
+        let mut ui_classes = HashSet::new();
+        for cls in all_classes {
+            if reaches_ui(&cls, &parents, r8, &mut memo, &mut visiting) {
+                ui_classes.insert(cls);
             }
         }
+        Self { ui_classes }
     }
-    hits
+
+    /// True if `dex_class_name` or any enclosing `$`-outer class
+    /// inherits from a UI root type.
+    pub fn is_ui_class(&self, dex_class_name: &str) -> bool {
+        let name = normalize_class_name(dex_class_name);
+        let mut cur = name.as_str();
+        loop {
+            if self.ui_classes.contains(cur) {
+                return true;
+            }
+            let Some((outer, _)) = cur.rsplit_once('$') else {
+                return false;
+            };
+            cur = outer;
+        }
+    }
+
+    /// True if `scope: core` automatically excludes this class (UI
+    /// inheritance closure or generated code).
+    pub fn is_excluded(&self, dex_class_name: &str, original_class_name: Option<&str>) -> bool {
+        self.is_ui_class(dex_class_name)
+            || is_generated_class_name(dex_class_name)
+            || original_class_name.is_some_and(is_generated_class_name)
+    }
 }
 
 /// Jetpack Compose runtime package prefix. Compose UI code is a
@@ -708,13 +900,23 @@ pub fn is_compose_method(class_name: &str, params: &str, composable_annotated: b
         || composable_annotated
 }
 
-/// Result of Pass 1 rule matching with exclusion accounting.
+/// Result of Pass 1 rule matching with exclusion accounting and
+/// per-rule hit counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SelectionOutcome {
     pub selected: Vec<SelectedMethod>,
-    /// Methods that matched include/annotation rules but were
-    /// kept plain by the built-in Compose exclusion.
+    /// Methods that matched rules (and were not excluded by user
+    /// rules) but were kept plain by the built-in Compose exclusion.
     pub compose_excluded: usize,
+    /// Methods kept plain by `scope: core` UI-inheritance and
+    /// generated-code auto-exclusion.
+    pub auto_excluded: usize,
+    /// Hit count per `rules.include` entry (candidate methods matched).
+    pub include_hits: Vec<usize>,
+    /// Hit count per `rules.exclude` entry (candidate methods matched).
+    pub exclude_hits: Vec<usize>,
+    /// Hit count per `rules.annotations` entry.
+    pub annotation_rule_hits: Vec<usize>,
 }
 
 /// One method selected by Pass 1 rule matching, before eligibility
@@ -786,17 +988,39 @@ pub fn select_methods(
     select_methods_with_stats(dex, rules, r8).selected
 }
 
-/// [`select_methods`] plus the count of rule-matched methods the
-/// built-in Compose exclusion kept plain, for coverage reporting.
+/// [`select_methods`] plus built-in Compose exclusion accounting
+/// and per-rule hit counts.
 pub fn select_methods_with_stats(
     dex: &DexFile,
     rules: &RuleSet,
     r8: Option<&R8Mapping>,
 ) -> SelectionOutcome {
-    let annotation_hits = annotation_method_hits(dex, rules);
+    select_methods_with_options(dex, rules, r8, None)
+}
+
+/// Full Pass 1 selection with optional `scope: core` automatic UI
+/// and generated-code exclusions.
+///
+/// Precedence:
+/// 1. Built-in runtime exclusion (`com.shield.rt.*`) — always plain.
+/// 2. User `exclude` rules — always excluded.
+/// 3. Built-in Compose exclusion — always plain (`compose_excluded`).
+/// 4. Optional `auto_exclude` (`scope: core`) — skipped unless the
+///    method was explicitly marked by an annotation rule (`via_annotation`).
+/// 5. `(annotations ∪ include)` selection.
+pub fn select_methods_with_options(
+    dex: &DexFile,
+    rules: &RuleSet,
+    r8: Option<&R8Mapping>,
+    auto_exclude: Option<&AutoExcludeIndex>,
+) -> SelectionOutcome {
+    let (annotation_hits, annotation_rule_hits) = annotation_method_hits_with_counts(dex, rules);
     let composable_hits = composable_annotation_hits(dex);
     let mut selected = Vec::new();
     let mut compose_excluded = 0usize;
+    let mut auto_excluded = 0usize;
+    let mut include_hits = vec![0usize; rules.include.len()];
+    let mut exclude_hits = vec![0usize; rules.exclude.len()];
     for (class_def_index, class_def) in dex.class_defs.iter().enumerate() {
         let Some(Some(data)) = dex.class_data.get(class_def_index) else {
             continue;
@@ -808,12 +1032,17 @@ pub fn select_methods_with_stats(
         let original_class = r8
             .and_then(|m| m.original_class(&class_name))
             .map(str::to_string);
+        let runtime_class = is_runtime_class_name(&class_name)
+            || original_class.as_deref().is_some_and(is_runtime_class_name);
         for (is_direct, method) in data
             .direct_methods
             .iter()
             .map(|m| (true, m))
             .chain(data.virtual_methods.iter().map(|m| (false, m)))
         {
+            if runtime_class {
+                continue;
+            }
             let Some(method_id) = dex.methods.get(method.method_idx as usize) else {
                 continue;
             };
@@ -879,42 +1108,70 @@ pub fn select_methods_with_stats(
                 }
             }
 
-            let via_annotation = annotation_hits.contains(&method.method_idx);
-            let included = via_annotation
-                || candidates
+            let mut any_include = false;
+            for (idx, pattern) in rules.include.iter().enumerate() {
+                if candidates
                     .iter()
-                    .any(|(c, m, p, r)| rules.include_matches(c, m, p, r));
-            let excluded = candidates
-                .iter()
-                .any(|(c, m, p, r)| rules.exclude_matches(c, m, p, r));
-            if included
-                && is_compose_method(
-                    &class_name,
-                    &params,
-                    composable_hits.contains(&method.method_idx),
-                )
-            {
+                    .any(|(c, m, p, r)| pattern.matches(c, m, p, r))
+                {
+                    include_hits[idx] += 1;
+                    any_include = true;
+                }
+            }
+            let mut excluded = false;
+            for (idx, pattern) in rules.exclude.iter().enumerate() {
+                if candidates
+                    .iter()
+                    .any(|(c, m, p, r)| pattern.matches(c, m, p, r))
+                {
+                    exclude_hits[idx] += 1;
+                    excluded = true;
+                }
+            }
+
+            let via_annotation = annotation_hits.contains(&method.method_idx);
+            let included = via_annotation || any_include;
+            if !included || excluded {
+                continue;
+            }
+            let compose = is_compose_method(
+                &class_name,
+                &params,
+                composable_hits.contains(&method.method_idx),
+            ) || original_class
+                .as_deref()
+                .is_some_and(is_compose_class_name);
+            if compose {
                 compose_excluded += 1;
                 continue;
             }
-            if included && !excluded {
-                selected.push(SelectedMethod {
-                    class_def_index,
-                    method_idx: method.method_idx,
-                    access_flags: method.access_flags,
-                    is_direct,
-                    class_name: class_name.clone(),
-                    method_name: method_name.to_string(),
-                    params,
-                    return_type: return_type.to_string(),
-                    via_annotation,
-                });
+            if !via_annotation
+                && auto_exclude
+                    .is_some_and(|idx| idx.is_excluded(&class_name, original_class.as_deref()))
+            {
+                auto_excluded += 1;
+                continue;
             }
+            selected.push(SelectedMethod {
+                class_def_index,
+                method_idx: method.method_idx,
+                access_flags: method.access_flags,
+                is_direct,
+                class_name: class_name.clone(),
+                method_name: method_name.to_string(),
+                params,
+                return_type: return_type.to_string(),
+                via_annotation,
+            });
         }
     }
     SelectionOutcome {
         selected,
         compose_excluded,
+        auto_excluded,
+        include_hits,
+        exclude_hits,
+        annotation_rule_hits,
     }
 }
 
@@ -2002,5 +2259,167 @@ com.example.Unrenamed -> com.example.Unrenamed:
             check_dex_features(&dex),
             Err(SkipReason::UnsupportedDexFeature)
         );
+    }
+
+    #[test]
+    fn runtime_package_is_always_excluded() {
+        let mut dex = fixture_dex();
+        dex.strings[0].value = "Lcom/shield/rt/VmpRuntime;".to_string();
+        let rules = RuleSet::parse(&[], &["*"], &[]).unwrap();
+        let outcome = select_methods_with_options(&dex, &rules, None, None);
+        assert_eq!(outcome.selected.len(), 1);
+        assert_eq!(outcome.selected[0].class_name, "com.example.Plain");
+        assert_eq!(outcome.compose_excluded, 0);
+        assert_eq!(outcome.auto_excluded, 0);
+    }
+
+    #[test]
+    fn generated_class_detection_matches_boilerplate_and_spares_business() {
+        for name in [
+            "com.acme.R",
+            "com.acme.R$id",
+            "com.acme.sub.BR",
+            "com.acme.sub.BuildConfig",
+            "com.acme.databinding.ActivityMainBinding",
+            "com.acme.DaggerAppComponent",
+            "com.acme.DaggerAppComponent$Builder",
+            "com.acme.Hilt_MainActivity",
+            "com.acme.Hilt_MainActivity$1",
+            "com.acme.Repo_Factory",
+            "com.acme.Repo_Factory$InstanceHolder",
+            "com.acme.MainActivity_MembersInjector",
+            "com.acme.NetModule_HiltModules$BindsModule",
+            "com.acme.Order$serializer",
+        ] {
+            assert!(is_generated_class_name(name), "expected generated: {name}");
+        }
+        for name in [
+            "com.acme.Factory",
+            "com.acme.OrderRepository",
+            "com.acme.ScreenViewModel",
+            "com.acme.RHelper",
+            "com.acme.MyDaggerHelper",
+        ] {
+            assert!(!is_generated_class_name(name), "unexpected hit: {name}");
+        }
+    }
+
+    #[test]
+    fn auto_exclude_index_resolves_cross_dex_ui_inheritance_cycles_and_annotation_override() {
+        // dex1: BaseActivity extends android.app.Activity, CycleA <-> CycleB
+        let mut dex1 = fixture_dex();
+        dex1.strings[0].value = "Lcom/acme/BaseActivity;".to_string();
+        dex1.strings[1].value = "Landroid/app/Activity;".to_string();
+        dex1.strings[2].value = "Lcom/acme/CycleA;".to_string();
+        dex1.strings[3].value = "Lcom/acme/CycleB;".to_string();
+        dex1.class_defs[0].superclass_idx = 1; // BaseActivity -> android.app.Activity
+        dex1.class_defs[1].superclass_idx = 3; // CycleA -> CycleB
+        dex1.class_defs.push(ClassDef {
+            class_idx: 3,
+            access_flags: 0x1,
+            superclass_idx: 2, // CycleB -> CycleA
+            interfaces_off: 0,
+            interfaces: vec![],
+            source_file_idx: crate::header::NO_INDEX,
+            annotations_off: 0,
+            class_data_off: 0,
+            static_values_off: 0,
+            static_values: None,
+        });
+        dex1.class_data.push(None);
+        dex1.annotations.push(None);
+
+        // dex2: PayActivity extends BaseActivity, PayActivity$1 extends Object,
+        //       PayViewModel extends ViewModel (no UI parent), plus runtime annotation on PayActivity.
+        let mut dex2 = fixture_dex();
+        dex2.strings[0].value = "Lcom/acme/PayActivity;".to_string();
+        dex2.strings[1].value = "Lcom/example/VmpProtect;".to_string();
+        dex2.strings[2].value = "Lcom/acme/PayViewModel;".to_string();
+        dex2.strings[3].value = "Lcom/acme/BaseActivity;".to_string();
+        dex2.strings[4].value = "Lcom/acme/PayActivity$1;".to_string();
+        dex2.strings[5].value = "Landroidx/lifecycle/ViewModel;".to_string();
+        dex2.types.push(TypeId { descriptor_idx: 4 }); // type 6: PayActivity$1
+        dex2.types.push(TypeId { descriptor_idx: 5 }); // type 7: ViewModel
+        dex2.methods.push(MethodId {
+            class_idx: 6,
+            proto_idx: 1,
+            name_idx: 9,
+        }); // method 4: PayActivity$1#run
+        dex2.class_defs[0].superclass_idx = 3; // PayActivity -> BaseActivity (in dex1)
+        dex2.class_defs[1].superclass_idx = 7; // PayViewModel -> ViewModel
+        dex2.class_defs.push(ClassDef {
+            class_idx: 6, // PayActivity$1 -> Object (superclass NO_INDEX)
+            access_flags: 0x1,
+            superclass_idx: crate::header::NO_INDEX,
+            interfaces_off: 0,
+            interfaces: vec![],
+            source_file_idx: crate::header::NO_INDEX,
+            annotations_off: 0,
+            class_data_off: 0,
+            static_values_off: 0,
+            static_values: None,
+        });
+        dex2.class_data.push(Some(ClassData {
+            static_fields: vec![],
+            instance_fields: vec![],
+            direct_methods: vec![],
+            virtual_methods: vec![EncodedMethod {
+                method_idx: 4,
+                access_flags: 0x1,
+                code_off: 0,
+                code: None,
+            }],
+        }));
+        dex2.annotations.push(None);
+
+        let index = AutoExcludeIndex::build(&[&dex1, &dex2], None);
+        assert!(index.is_excluded("com.acme.PayActivity", None));
+        assert!(index.is_excluded("com.acme.PayActivity$1", None));
+        assert!(!index.is_excluded("com.acme.CycleA", None));
+        assert!(!index.is_excluded("com.acme.PayViewModel", None));
+
+        // Include com.acme.* without annotations: PayActivity (3 methods) + PayActivity$1 (1)
+        // are auto-excluded; PayViewModel (1 method) survives.
+        let rules_no_ann = RuleSet::parse(&[], &["com.acme.*"], &[]).unwrap();
+        let out = select_methods_with_options(&dex2, &rules_no_ann, None, Some(&index));
+        assert_eq!(out.auto_excluded, 4);
+        assert_eq!(out.selected.len(), 1);
+        assert_eq!(out.selected[0].class_name, "com.acme.PayViewModel");
+
+        // @VmpProtect on PayActivity bypasses core auto-exclude, unless user exclude blocks it.
+        let rules_with_ann =
+            RuleSet::parse(&["com.example.VmpProtect"], &["com.acme.*"], &[]).unwrap();
+        let out = select_methods_with_options(&dex2, &rules_with_ann, None, Some(&index));
+        assert_eq!(out.auto_excluded, 2); // PayActivity#c (synthetic) + PayActivity$1#run
+        assert_eq!(out.selected.len(), 3); // PayActivity#a, PayActivity#b, PayViewModel#run
+        assert_eq!(out.annotation_rule_hits, vec![2]);
+
+        let rules_user_excl = RuleSet::parse(
+            &["com.example.VmpProtect"],
+            &["com.acme.*"],
+            &["com.acme.PayActivity#a(*)"],
+        )
+        .unwrap();
+        let out = select_methods_with_options(&dex2, &rules_user_excl, None, Some(&index));
+        assert_eq!(out.selected.len(), 2);
+        assert_eq!(out.exclude_hits, vec![1]);
+    }
+
+    #[test]
+    fn compose_count_ignores_user_excluded_and_rule_hits_track_zeroes() {
+        let mut dex = fixture_dex();
+        dex.strings[0].value = "Lcom/example/ui/ComposableSingletons$HomeKt;".to_string();
+        let rules = RuleSet::parse(
+            &["com.example.MissingAnnotation"],
+            &["com.example.ui.*", "com.example.NeverMatched.*"],
+            &["com.example.ui.ComposableSingletons$HomeKt#a(*)"],
+        )
+        .unwrap();
+        let out = select_methods_with_options(&dex, &rules, None, None);
+        // Method `a` was matched by user exclude, so only `b` + `c` count as compose_excluded.
+        assert_eq!(out.compose_excluded, 2);
+        assert_eq!(out.include_hits, vec![3, 0]);
+        assert_eq!(out.exclude_hits, vec![1]);
+        assert_eq!(out.annotation_rule_hits, vec![0]);
     }
 }
