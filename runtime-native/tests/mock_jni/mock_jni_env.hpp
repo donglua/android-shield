@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace shield::testing {
@@ -44,6 +45,8 @@ struct MockJniState {
     std::unordered_map<const void*, char> array_kinds;
     bool jni_type_mismatch = false;
     std::string last_nonvirtual_owner;
+    std::unordered_set<std::string> interface_classes;
+    std::unordered_map<std::string, std::string> superclass_by_name;
 };
 
 inline MockJniState*& mock_state_slot() noexcept {
@@ -53,6 +56,11 @@ inline MockJniState*& mock_state_slot() noexcept {
 
 inline _jmethodID* int_value_method_id() noexcept {
     static int tag = 1;
+    return reinterpret_cast<_jmethodID*>(&tag);
+}
+
+inline _jmethodID* is_interface_method_id() noexcept {
+    static int tag = 7;
     return reinterpret_cast<_jmethodID*>(&tag);
 }
 
@@ -78,7 +86,15 @@ inline jclass find_class(JNIEnv* /*env*/, const char* name) {
     return ptr;
 }
 
-inline jclass get_superclass(JNIEnv* /*env*/, jclass /*clazz*/) {
+inline jclass get_superclass(JNIEnv* /*env*/, jclass clazz) {
+    auto* st = mock_state_slot();
+    auto* mock_cls = static_cast<MockClassObject*>(clazz);
+    if (mock_cls != nullptr) {
+        auto it = st->superclass_by_name.find(mock_cls->name);
+        if (it != st->superclass_by_name.end()) {
+            return find_class(nullptr, it->second.c_str());
+        }
+    }
     return find_class(nullptr, "java/lang/Object");
 }
 
@@ -142,6 +158,10 @@ inline jmethodID get_method_id(JNIEnv* /*env*/, jclass clazz, const char* name, 
     auto* mock_cls = static_cast<MockClassObject*>(clazz);
     if (mock_cls != nullptr) {
         mock_state_slot()->last_get_method_owner = mock_cls->name;
+    }
+    if (name != nullptr && std::strcmp(name, "isInterface") == 0 &&
+        sig != nullptr && std::strcmp(sig, "()Z") == 0) {
+        return is_interface_method_id();
     }
     if (name != nullptr && std::strcmp(name, "intern") == 0 &&
         sig != nullptr && std::strcmp(sig, "()Ljava/lang/String;") == 0) {
@@ -308,7 +328,16 @@ public:
         jni_table.CallVoidMethodA = [](JNIEnv*, jobject, jmethodID, const jvalue*) {};
         jni_table.CallStaticVoidMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) {};
         jni_table.CallNonvirtualVoidMethodA = [](JNIEnv*, jobject, jclass, jmethodID, const jvalue*) {};
-        jni_table.CallBooleanMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jboolean { return obj != nullptr ? static_cast<jboolean>(static_cast<MockIntObject*>(obj)->value) : jboolean{}; };
+        jni_table.CallBooleanMethodA = [](JNIEnv*, jobject obj, jmethodID method_id, const jvalue*) -> jboolean {
+            if (method_id == is_interface_method_id()) {
+                auto* mock_cls = static_cast<MockClassObject*>(obj);
+                return mock_cls != nullptr &&
+                               mock_state_slot()->interface_classes.count(mock_cls->name) != 0
+                           ? JNI_TRUE
+                           : JNI_FALSE;
+            }
+            return obj != nullptr ? static_cast<jboolean>(static_cast<MockIntObject*>(obj)->value) : jboolean{};
+        };
         jni_table.CallStaticBooleanMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jboolean { return jboolean{}; };
         jni_table.CallNonvirtualBooleanMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jboolean { return obj != nullptr ? static_cast<jboolean>(static_cast<MockIntObject*>(obj)->value) : jboolean{}; };
         jni_table.CallByteMethodA = [](JNIEnv*, jobject obj, jmethodID, const jvalue*) -> jbyte { return obj != nullptr ? static_cast<jbyte>(static_cast<MockIntObject*>(obj)->value) : jbyte{}; };

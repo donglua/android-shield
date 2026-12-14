@@ -501,6 +501,32 @@ private:
         return cls;
     }
 
+    // True when `cls` is an interface (Interface.super.m() target).
+    // Reflection failures degrade to false; the caller then takes
+    // the superclass path and falls back to the owner on failure.
+    bool class_is_interface(jclass cls) noexcept {
+        if (env_ == nullptr || cls == nullptr) {
+            return false;
+        }
+        jclass class_cls = env_->GetObjectClass(cls);
+        if (class_cls == nullptr) {
+            env_->ExceptionClear();
+            return false;
+        }
+        jmethodID mid = env_->GetMethodID(class_cls, "isInterface", "()Z");
+        env_->DeleteLocalRef(class_cls);
+        if (mid == nullptr) {
+            env_->ExceptionClear();
+            return false;
+        }
+        const jboolean v = env_->CallBooleanMethodA(cls, mid, nullptr);
+        if (env_->ExceptionCheck() == JNI_TRUE) {
+            env_->ExceptionClear();
+            return false;
+        }
+        return v == JNI_TRUE;
+    }
+
     jclass load_via_app_loader(const char* findclass_name, jobject loader) noexcept {
         if (loader == nullptr || findclass_name == nullptr) {
             return nullptr;
@@ -1561,22 +1587,47 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
         return Flow::kContinue;
     }
 
-    // Resolve on the method reference's owner class for every
-    // invoke kind. For invoke-super the owner is the superclass
-    // named by the reference, or the interface for a default
-    // method call (Interface.super.m()); deriving the superclass
-    // of the declaring class instead resolves interface defaults
-    // on java/lang/Object and fails with NoSuchMethodError.
-    // CallNonvirtual with the owner class preserves super/direct
-    // semantics without virtual dispatch through the receiver.
+    // Resolve on the method reference's owner class, except for
+    // invoke-super: DEX super dispatch starts at the superclass
+    // of the declaring class of the executing method, not at the
+    // reference owner. The owner may name an abstract ancestor
+    // above the concrete implementation (reference rebinding),
+    // and GetMethodID on it returns the abstract declaration, so
+    // CallNonvirtual on the owner throws AbstractMethodError even
+    // though a concrete override sits between the declaring class
+    // and that ancestor. Anchoring at the declaring class's
+    // superclass finds the nearest implementation, matching ART.
+    // Interface default calls (Interface.super.m()) keep the
+    // owner, which is the interface itself.
     jclass cls = resolve_class(method->owner_type_idx);
     if (cls == nullptr) {
         if (jni_failed(flow)) return flow;
         return fail_flow(Status::kInvalidOpcode);
     }
+    jclass dispatch_cls = cls;
+    jclass super_cls = nullptr;
+    if (op == INVOKE_SUPER && !class_is_interface(cls)) {
+        jclass declaring = resolve_class(meta_.declaring_class_idx);
+        if (declaring != nullptr) {
+            super_cls = env_->GetSuperclass(declaring);
+        } else if (env_->ExceptionCheck() == JNI_TRUE) {
+            env_->ExceptionClear();  // fall back to the owner below
+        }
+        if (super_cls != nullptr) {
+            dispatch_cls = super_cls;
+        }
+    }
     jmethodID mid = is_static ? env_->GetStaticMethodID(cls, name, desc)
-                              : env_->GetMethodID(cls, name, desc);
+                              : env_->GetMethodID(dispatch_cls, name, desc);
+    if (mid == nullptr && dispatch_cls != cls) {
+        // Superclass anchoring found nothing (stale declaring
+        // class metadata); retry on the reference owner.
+        env_->ExceptionClear();
+        dispatch_cls = cls;
+        mid = env_->GetMethodID(cls, name, desc);
+    }
     if (mid == nullptr) {
+        if (super_cls != nullptr) env_->DeleteLocalRef(super_cls);
         if (jni_failed(flow)) return flow;
         return fail_flow(Status::kInvalidOpcode);
     }
@@ -1589,7 +1640,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
         TYPE v{};                                                                         \
         if (is_static) v = env_->STATIC(cls, mid, argv_j);                                \
         else if (op == INVOKE_DIRECT || op == INVOKE_SUPER)                               \
-            v = env_->NONVIRTUAL(receiver, cls, mid, argv_j);                             \
+            v = env_->NONVIRTUAL(receiver, dispatch_cls, mid, argv_j);                             \
         else v = env_->VIRTUAL(receiver, mid, argv_j);                                   \
         raw = CONVERT;                                                                    \
         break;                                                                            \
@@ -1598,7 +1649,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
         case shld::value_kind::VOID: {
             if (is_static) env_->CallStaticVoidMethodA(cls, mid, argv_j);
             else if (op == INVOKE_DIRECT || op == INVOKE_SUPER)
-                env_->CallNonvirtualVoidMethodA(receiver, cls, mid, argv_j);
+                env_->CallNonvirtualVoidMethodA(receiver, dispatch_cls, mid, argv_j);
             else env_->CallVoidMethodA(receiver, mid, argv_j);
             break;
         }
@@ -1624,7 +1675,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
         case shld::value_kind::OBJ: {
             if (is_static) ref = env_->CallStaticObjectMethodA(cls, mid, argv_j);
             else if (op == INVOKE_DIRECT || op == INVOKE_SUPER)
-                ref = env_->CallNonvirtualObjectMethodA(receiver, cls, mid, argv_j);
+                ref = env_->CallNonvirtualObjectMethodA(receiver, dispatch_cls, mid, argv_j);
             else ref = env_->CallObjectMethodA(receiver, mid, argv_j);
             break;
         }
@@ -1632,6 +1683,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
             return fail_flow(Status::kInvalidOpcode);
     }
 #undef CALL_CASE
+    if (super_cls != nullptr) env_->DeleteLocalRef(super_cls);
     if (jni_failed(flow)) {
         if (ref != nullptr) env_->DeleteLocalRef(ref);
         return flow;

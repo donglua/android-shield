@@ -346,7 +346,7 @@ return-object v0
 ### 7.4 设备端解释器对接不变量（C++17 侧边界）
 
 - **并发懒缓存**：`TypePool`（`jclass` GlobalRef）、`FieldPool`（`jfieldID`）与 `MethodRefPool`（`jmethodID`）按数组下标懒加载，采用原子槽位与一次性解析锁保证多线程安全；类查找统一经由 `nativeInit` 缓存的 `appClassLoader`，规避原生后台线程 `FindClass` 失败。
-- **invoke 解析类**：五种 invoke 一律按 method ref 的 owner 类解析（`GetMethodID`/`GetStaticMethodID`），`invoke-direct`/`invoke-super` 再以 owner 类 `CallNonvirtual*MethodA`。`invoke-super` 的 owner 是引用命名的父类，或接口默认方法调用（`Interface.super.m()`）的接口；严禁用定义类的 `GetSuperclass` 推导（接口默认方法会解析到 `java/lang/Object` 并抛 `NoSuchMethodError`），也严禁 `GetObjectClass(this)` 虚分派。字段解析同理按 field ref owner 类，`const-class`/`check-cast`/`instanceof` 按 type 索引解析。
+- **invoke 解析类**：`invoke-virtual`/`invoke-interface`/`invoke-static`/`invoke-direct` 按 method ref 的 owner 类解析（`GetMethodID`/`GetStaticMethodID`），`invoke-direct` 再以 owner 类 `CallNonvirtual*MethodA`。`invoke-super` 例外：DEX 的 super 分派自执行方法定义类的父类起查找最近实现，不得按 owner 解析——owner 可能命名具体实现之上的抽象祖先（引用重绑定），`GetMethodID` 在其上返回抽象声明，`CallNonvirtual` 将抛 `AbstractMethodError`。运行时以 `declaring_class_idx` 锚定定义类、取其父类解析并 `CallNonvirtual`；owner 为接口时（`Interface.super.m()`，以 `Class.isInterface` 判定）仍按 owner 解析。严禁 `GetObjectClass(this)` 虚分派。字段解析按 field ref owner 类，`const-class`/`check-cast`/`instanceof` 按 type 索引解析。
 - **显式空指针保护与异常流**：对字段、数组与实例调用前必须显式判空并主动抛 `NullPointerException`（防止 CheckJNI abort）；每次可能抛异常的 JNI 调用后统一执行 `ExceptionCheck` → `ExceptionOccurred` → `ExceptionClear` 并按 `TryEntry` 声明顺序线性匹配。
 - **LocalRef 确定性回收**：每个引用槽维护别名计数，在槽位覆写、指令临时对象销毁及帧退出时精准 `DeleteLocalRef`，防止长循环触发 JNI LocalRef 表溢出。
 

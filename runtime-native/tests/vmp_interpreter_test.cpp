@@ -547,6 +547,7 @@ int test_register_fault_diagnostics_and_const_class() {
 // of the declaring class.
 int test_invoke_super_interface_default_owner() {
     shield::testing::MockJniHarness jni;
+    jni.state.interface_classes.insert("x/Factory");
     jni.jni_table.CallNonvirtualIntMethodA =
         [](JNIEnv*, jobject, jclass clazz, jmethodID, const jvalue*) -> jint {
         auto* mock_cls = static_cast<shield::testing::MockClassObject*>(clazz);
@@ -609,6 +610,80 @@ int test_invoke_super_interface_default_owner() {
     CHECK(res.i32_value == 7);
     CHECK(jni.state.last_get_method_owner == "x/Factory");
     CHECK(jni.state.last_nonvirtual_owner == "x/Factory");
+    return 0;
+}
+
+// invoke-super whose reference owner names an abstract ancestor
+// above the concrete implementation: resolution must anchor at
+// the superclass of the executing method's declaring class, not
+// at the owner. GetMethodID on the abstract owner returns the
+// abstract declaration and CallNonvirtual on it throws
+// AbstractMethodError on ART.
+int test_invoke_super_abstract_owner_anchors_at_superclass() {
+    shield::testing::MockJniHarness jni;
+    jni.state.superclass_by_name["x/Sub"] = "x/Mid";
+    jni.jni_table.CallNonvirtualIntMethodA =
+        [](JNIEnv*, jobject, jclass clazz, jmethodID, const jvalue*) -> jint {
+        auto* mock_cls = static_cast<shield::testing::MockClassObject*>(clazz);
+        if (mock_cls != nullptr) {
+            shield::testing::mock_state_slot()->last_nonvirtual_owner = mock_cls->name;
+        }
+        return 9;
+    };
+
+    std::vector<std::uint8_t> code;
+    code.push_back(shld::opcode::NEW_INSTANCE);
+    code.push_back(1);            // dst v1
+    push_u32_le(code, 0);         // type 0 (x/Sub, declaring class)
+    code.push_back(shld::opcode::INVOKE_SUPER);
+    push_u32_le(code, 0);         // pool method 0 (owner = abstract ancestor)
+    code.push_back(1);            // argc (receiver only)
+    code.push_back(1);            // argv v1
+    code.push_back(shld::opcode::MOVE_RESULT_32);
+    code.push_back(0);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+    auto prog = make_single_method_program(2, 0, code, false);
+    prog.methods.methods[0].declaring_class_idx = 0;  // x/Sub
+
+    const char* strings[] = {"Lx/Sub;", "x/Sub", "Lx/AbstractBase;",
+                             "x/AbstractBase", "value", "()I"};
+    std::vector<std::uint8_t> blob;
+    for (const char* text : strings) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+    }
+    prog.pools.header.str_blob_off = 48;
+    prog.pools.plaintext.assign(48, 0);
+    prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+    prog.pools.header.param_kinds_off =
+        static_cast<std::uint32_t>(prog.pools.plaintext.size());
+    shield::container::PoolTypeEntry sub;
+    sub.desc_str_idx = 0;
+    sub.findclass_str_idx = 1;
+    prog.pools.types.push_back(sub);
+    shield::container::PoolTypeEntry base;
+    base.desc_str_idx = 2;
+    base.findclass_str_idx = 3;
+    prog.pools.types.push_back(base);
+    shield::container::PoolMethodEntry method;
+    method.owner_type_idx = 1;  // abstract ancestor, not x/Mid
+    method.name_str_idx = 4;
+    method.desc_str_idx = 5;
+    method.param_kinds_rel_off = 0;
+    method.ret_kind = shld::value_kind::INT;
+    method.param_count = 0;
+    prog.pools.methods.push_back(method);
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) == shield::Status::kOk);
+    CHECK(res.i32_value == 9);
+    CHECK(jni.state.last_get_method_owner == "x/Mid");
+    CHECK(jni.state.last_nonvirtual_owner == "x/Mid");
     return 0;
 }
 
@@ -1124,6 +1199,9 @@ int main() {
         return 1;
     }
     if (test_invoke_super_interface_default_owner() != 0) {
+        return 1;
+    }
+    if (test_invoke_super_abstract_owner_anchors_at_superclass() != 0) {
         return 1;
     }
     if (test_float_double_field_put_bits() != 0) {
