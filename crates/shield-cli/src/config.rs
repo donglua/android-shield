@@ -13,69 +13,43 @@ use std::fmt;
 use shield_apk::AbiFilter;
 use shield_dex::rules::{MethodPattern, RuleSet};
 
-/// Runtime bridge package; never virtualized, whatever the rule
-/// source, because stubs call into it.
-pub const RUNTIME_PACKAGE: &str = "com.shield.rt";
+/// Protection scope controlling the default baseline and built-in
+/// `core` UI/generated-code auto-exclusions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// `<manifest_package>.*` ∪ `include` ∪ `annotations`, with
+    /// cross-DEX UI inheritance and generated-code auto-exclusion.
+    Core,
+    /// `<manifest_package>.*` ∪ `include` ∪ `annotations`, without
+    /// UI/generated auto-exclusion (mandatory runtime + Compose only).
+    App,
+    /// When both `include` and `annotations` are empty, selects
+    /// `*` (whole APK); otherwise selects `include ∪ annotations`
+    /// verbatim without UI/generated auto-exclusion.
+    All,
+}
 
-/// Jetpack Compose packages; excluded by the default rules and
-/// re-added after CLI exclude overrides, like the runtime
-/// package. Business `@Composable` functions outside this
-/// package are caught by the built-in Compose detection in
-/// `shield_dex::rules` (Composer parameter / annotation /
-/// synthetic class), whatever the rule source.
-pub const COMPOSE_PACKAGE_PATTERN: &str = "androidx.compose.*";
-
-/// Package segments treated as the UI layer by the default
-/// rules. A class under `<package>.<segment>.*` or
-/// `<package>.*.<segment>.*` for any of these segments is
-/// excluded from virtualization: UI code is hot, synthetic-heavy
-/// and the hardest to fault-locate when interpretation diverges,
-/// while business logic carries the protection value.
-pub const DEFAULT_UI_SEGMENTS: &[&str] = &[
-    "ui",
-    "compose",
-    "activity",
-    "activities",
-    "fragment",
-    "fragments",
-    "view",
-    "views",
-    "widget",
-    "widgets",
-    "screen",
-    "screens",
-];
-
-/// Default exclude patterns derived from the application
-/// package: the runtime bridge, Jetpack Compose, the UI layer
-/// (package segments above plus `*Activity` / `*Fragment` class
-/// names anywhere under the package) and generated code
-/// (DataBinding, `R`, `BR`, `BuildConfig`). Third-party code
-/// needs no pattern: the default include covers only the
-/// application package, so libraries under their own packages
-/// are never selected. Libraries shaded or relocated under the
-/// application package are indistinguishable from business code
-/// and need an explicit `--exclude`.
-pub fn default_exclude_patterns(package: &str) -> Vec<String> {
-    let mut patterns = vec![
-        format!("{RUNTIME_PACKAGE}.*"),
-        COMPOSE_PACKAGE_PATTERN.to_string(),
-    ];
-    for segment in DEFAULT_UI_SEGMENTS {
-        patterns.push(format!("{package}.{segment}.*"));
-        patterns.push(format!("{package}.*.{segment}.*"));
+impl Scope {
+    pub fn parse(value: &str) -> Result<Self, ConfigError> {
+        match value {
+            "core" => Ok(Scope::Core),
+            "app" => Ok(Scope::App),
+            "all" => Ok(Scope::All),
+            other => Err(err(
+                0,
+                format!("unknown scope {other:?}; expected core, app, or all"),
+            )),
+        }
     }
-    for suffix in ["Activity", "Fragment"] {
-        patterns.push(format!("{package}.*{suffix}"));
-        patterns.push(format!("{package}.*{suffix}$*"));
+
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Core => "core",
+            Scope::App => "app",
+            Scope::All => "all",
+        }
     }
-    patterns.push(format!("{package}.databinding.*"));
-    patterns.push(format!("{package}.*.databinding.*"));
-    patterns.push(format!("{package}.R"));
-    patterns.push(format!("{package}.R$*"));
-    patterns.push(format!("{package}.BR"));
-    patterns.push(format!("{package}.BuildConfig"));
-    patterns
 }
 
 /// Example configuration written by `protect --init-config`.
@@ -84,197 +58,42 @@ pub fn default_exclude_patterns(package: &str) -> Vec<String> {
 /// shipped example can never drift from what the parser accepts.
 pub const EXAMPLE_CONFIG: &str = r#"# android-shield 配置示例
 #
-# 生成可编辑副本：shield-cli protect --init-config
-# 按 APK 生成（包名与子包结构自动填好）：
-#   shield-cli protect --init-config --input app.apk
-# （在当前目录生成 shield-config.yaml，已存在时拒绝覆盖）
-# 使用：shield-cli protect --config shield-config.yaml --input app.apk ...
+# 生成副本：shield-cli protect --init-config [--input app.apk]
+# 使用方式：shield-cli protect --config shield-config.yaml --input app.apk ...
 #
-# 本文件是 YAML 子集：只支持缩进映射、`- item` 字符串列表、普通或
-# 引号标量与 # 注释；不支持 tab、锚点、流式集合（[ ] / { }）和
-# 多行字符串。未知键、重复键、拼错的键都会报错，不会静默忽略。
-# 省略的字段取默认值：mode: fast、abiFilter: auto、
-# vmp.enabled: true、vmp.skipUnsupported: true，规则列表默认为空。
+# YAML 子集约定：仅支持缩进映射、`- item` 列表与 `#` 注释（不支持 tab/流式集合）；
+# 未知键与重复键直接报错。
 #
-# ============ 规则来源：默认 / 配置文件 / 命令行 ============
+# 保护范围（vmp.scope）：
+#   core — 默认：保护 manifest 应用包（及下方 include/annotations），
+#          自动排除运行时、Compose、UI 组件（跨 DEX 继承树）与生成代码
+#          （R/BR/BuildConfig/DataBinding/Dagger/Hilt/*$serializer）
+#   app  — 本包全量：保护应用包全部代码（含 UI），仅强制排除运行时与 Compose
+#   all  — 全量 / 自定义：include 与 annotations 均为空时选中整 APK（*）；
+#          填写了 include 或 annotations 时仅保护所写规则
 #
-# 配置文件可选，三种来源互斥地决定 include/exclude 的起点：
-#
-# 1. 不传 --config、也不传 --include（默认规则）：按 APK manifest
-#    包名生成，include 为 <包名>.*，exclude 为运行时包、Jetpack
-#    Compose、UI 层与生成代码（即下方 exclude 清单换成实际包名）。
-#    此时单独传 --exclude 只是在默认清单上继续追加收窄，
-#    默认排除不会被替换掉。
-# 2. 传 --config（本文件）：规则按文件原文生效，完全替换默认
-#    规则，不叠加默认 UI/生成代码排除。下方 exclude 已按默认
-#    清单写全，删掉哪一行，对应代码就可能被 include 选中。
-#    空配置文件同样是配置来源：include 为空，不选任何方法。
-# 3. 传 --include / --exclude（命令行）：逐字段替换。传了
-#    --include 就替换 include 列表，传了 --exclude 就替换
-#    exclude 列表，未传的字段保留配置文件（或默认）的值；
-#    annotations 没有命令行对应项，始终保留配置文件的值。
-#    无配置文件时传 --include，默认规则不再生成（UI 排除也不
-#    叠加）；命令行覆盖后，运行时包 com.shield.rt.* 与
-#    androidx.compose.* 两条排除会被自动补回。
-#
-# protect 控制台会先打印实际生效的 include/exclude 清单，
-# report.json 的 rules_source 记录来源（default / config / cli），
-# include_rules / exclude_rules 记录生效列表。改完规则先看这两处
-# 确认，再看 coverage 的选中/虚拟化/跳过计数。
-#
-# ============ 选中公式与优先级 ============
-#
-#   选中 = (annotations 命中 ∪ include 命中) \ exclude 命中
-#
-# exclude 永远优先：只要命中任一 exclude 就不选，哪怕 include
-# 写得更具体；规则之间没有先后顺序，也没有「更具体者胜」。
-# annotations 与 include 是并集关系，任一命中即可入选，
-# 但同样受 exclude 约束。
-#
-# 两类代码与规则无关、始终不虚拟化：
-# - Jetpack Compose：androidx.compose.*、业务 @Composable
-#   （按 Composer 参数、@Composable 注解、ComposableSingletons
-#   合成类识别）命中规则也保持明文，计入 coverage 的
-#   compose_excluded_methods。UI 层其余代码没有这种强制排除，
-#   靠下方 exclude 清单；删掉对应行就会被选中。
-# - 无字节码体或不可转发的方法：构造器 <init>、<clinit>、
-#   native、abstract。它们即使被规则选中也会跳过并记入
-#   report.json 的跳过原因，不计入虚拟化数。
-#
-# ============ 规则语法 ============
-#
-# 每条规则形如 类名通配[#方法名通配[(参数描述符)返回值描述符]]：
-#
-#   com.example.app.*                  包内全部类（含子包、内部类）
-#                                      的全部方法
-#   com.example.app.security.*         只选 security 包（含子包）
-#   com.example.app.Signer             指定类的全部方法（无 # 后缀）
-#   com.example.app.Signer#sign        指定方法，任意参数（任意重载）
-#   com.example.app.Signer#sign(*)     同上，(*) 显式表示任意参数
-#   com.example.app.Signer#sign()      只选无参的 sign()
-#   com.example.app.Signer#sign([BLjava/lang/String;)[B
-#                                      精确签名：参数与返回值都是
-#                                      Dalvik 描述符，不是 Java 类型名
-#   com.example.app.*Repository#save*  类名/方法名都可用通配
-#
-# 通配符：* 匹配任意长度字符（包括 . 和 $，所以 com.example.app.*
-# 覆盖子包与内部类；注意末尾的 . 是字面量，com.example.app* 还会
-# 误伤 com.example.application 这类同前缀包，不要这样写）；
-# ? 匹配恰好一个字符。其余字符按字面匹配，大小写敏感。
-# 类名写点分形式；斜杠形式 com/example/app/Signer 与描述符形式
-# Lcom/example/app/Signer; 也可识别并归一化。内部类用 $ 连接，
-# 如 com.example.app.Outer$Inner。
-# 参数部分省略、写 (*) 或只写方法名都表示任意参数；写了具体
-# 描述符则必须与 DEX 中的参数列表逐字相等，返回值描述符可省略，
-# 写了也必须相等。混淆包的类名/方法名以 DEX 中实际名称为准；
-# 传 --r8-mapping 后可用原始名书写，混淆名同时有效。
-#
-# 常见写法：
-# - 只选核心包：include 只写 com.example.app.security.* 与
-#   com.example.app.risk.*，验证通过后再逐步扩大。
-# - 排除某个包：include 写 com.example.app.*，exclude 追加
-#   com.example.app.legacy.*（exclude 优先，无需改 include）。
-# - 只选某个类的方法：include 只写
-#   com.example.app.security.Signer#sign(*) 一条。
+# 优先级：系统强制排除（com.shield.rt.* + Compose）> exclude（CLI --exclude 追加）
+#         > core 自动排除（annotations 打标可绕过）> scope 基线 ∪ include ∪ annotations
+# 规则语法：类名通配[#方法名通配[(参数描述符)返回值描述符]]，见 docs/architecture.md §5
 
-# 配置格式版本，目前只支持 1；写其他值直接报错。
 version: 1
-
-# 保护模式，目前只支持 fast；其他值（如 hardened）直接报错，
-# 不会降级执行。命令行 --mode 可覆盖本字段。
 mode: fast
-
-# ABI 注入策略，只影响 libshield.so 注入哪些 ABI，不删除 APK
-# 原有原生库：APK 已含原生库时，向其已有的每个 ABI 注入，
-# 本字段不生效；APK 无原生库时，auto 同时注入 arm64-v8a 与
-# armeabi-v7a，arm64-only 只注入 arm64-v8a（省体积，但产物
-# 不能在纯 32 位设备上运行）。
-abiFilter: auto
+abiFilter: auto # auto | arm64-only
 
 vmp:
-  # 是否启用方法虚拟化。false 时不选中、不虚拟化任何方法
-  # （report.json 给出警告），但重打包、签名照常进行，
-  # 显式传入的 bridge dex / native 库仍会注入。
   enabled: true
-
+  scope: core # core | app | all；省略时仅按下方 rules 生效（全空则不选）
   rules:
-    # 按注解选方法：写注解类型的全限定名，支持通配（如
-    # com.example.app.*Protect）。只认运行时可见注解
-    # （RuntimeVisibleAnnotations，R8 需保留注解类与
-    # -keepattributes RuntimeVisibleAnnotations）：方法级注解
-    # 选中该方法，类级注解选中该类全部非 synthetic 方法。
-    # 与 include 取并集，仍受 exclude 约束。没有对应注解时
-    # 删掉本节或留空列表；示例注解不存在时不产生任何选中。
+    # 注解选中（RuntimeVisibleAnnotations），在 core 下可穿透自动 UI 排除
     annotations:
-      - com.example.app.VmpProtect
-
-    # 入选范围。把 com.example.app 换成目标应用的包名。
-    # 当前写法配合下方 exclude 等价于默认核心包规则；
-    # 建议先收窄到核心业务包，验证通过后再逐步扩大。
+      # - com.example.app.VmpProtect
+    # 追加/指定包含规则；若只保护少数核心包，建议配合 scope: all 使用
     include:
-      - com.example.app.*
-      # 只保护指定包/方法的写法示例（改用时删掉上一行）：
       # - com.example.app.security.*
       # - com.example.app.risk.*
-      # - com.example.app.security.Signer#sign(*)
-
-    # 排除范围，优先于 include 与 annotations。以下为默认规则
-    # 同款完整清单：运行时包、Compose、UI 层包名段（直接子包与
-    # 任意嵌套层级各一条）、*Activity/*Fragment 类名（含内部类）
-    # 与生成代码。配置文件不叠加默认排除，删行即放行对应代码。
+    # 排除规则（永远优先，CLI --exclude 会在此基础上继续追加）
     exclude:
-      # 运行时桥接包：桩代码调用它，永远不能虚拟化。
-      - com.shield.rt.*
-      # Jetpack Compose 本体（业务 @Composable 另有内置识别）。
-      - androidx.compose.*
-      # UI 层包名段：<包名>.<段>.* 与 <包名>.*.<段>.*。
-      - com.example.app.ui.*
-      - com.example.app.*.ui.*
-      - com.example.app.compose.*
-      - com.example.app.*.compose.*
-      - com.example.app.activity.*
-      - com.example.app.*.activity.*
-      - com.example.app.activities.*
-      - com.example.app.*.activities.*
-      - com.example.app.fragment.*
-      - com.example.app.*.fragment.*
-      - com.example.app.fragments.*
-      - com.example.app.*.fragments.*
-      - com.example.app.view.*
-      - com.example.app.*.view.*
-      - com.example.app.views.*
-      - com.example.app.*.views.*
-      - com.example.app.widget.*
-      - com.example.app.*.widget.*
-      - com.example.app.widgets.*
-      - com.example.app.*.widgets.*
-      - com.example.app.screen.*
-      - com.example.app.*.screen.*
-      - com.example.app.screens.*
-      - com.example.app.*.screens.*
-      # Activity/Fragment 类名（任意包层级，含内部类）。
-      - com.example.app.*Activity
-      - com.example.app.*Activity$*
-      - com.example.app.*Fragment
-      - com.example.app.*Fragment$*
-      # 生成代码：DataBinding、R、BR、BuildConfig。
-      - com.example.app.databinding.*
-      - com.example.app.*.databinding.*
-      - com.example.app.R
-      - com.example.app.R$*
-      - com.example.app.BR
-      - com.example.app.BuildConfig
-      # 按包/热点方法单独排除示例：
-      # - com.example.app.legacy.*
-      # - com.example.app.risk.HotLoop#fastCalc(*)
-
-  # 选中方法无法虚拟化时的处理。true（默认）：跳过该方法，
-  # 保留原字节码，原因写入 report.json。false：方法降级
-  # （字节码翻译）阶段失败时整单报错退出，适合 CI 中要求
-  # 选中即必须保护的场景；但构造器/clinit、native/abstract、
-  # 寄存器超限、不支持指令等资格校验跳过与整 DEX 跳过
-  # （索引溢出、不支持的 DEX 特性）在两种取值下都只跳过
-  # 记录，不会让整单失败。
+      # - com.example.app.player.*
   skipUnsupported: true
 "#;
 
@@ -282,40 +101,26 @@ vmp:
 /// `protect --init-config --input <apk>`: the example template
 /// with the placeholder package replaced by the APK manifest
 /// package, preceded by a comment block describing the package
-/// structure found in the APK dex files. `subpackages` holds
-/// `(first segment below the application package, class count)`
-/// pairs, largest first; the empty segment counts classes
-/// directly in the application package. The rules are exactly
-/// the default core-package rules for `package`, written out so
-/// they can be narrowed by editing instead of starting from the
-/// placeholder example.
+/// structure found in the APK dex files.
 pub fn generated_config(package: &str, subpackages: &[(String, usize)]) -> String {
     let mut out = String::new();
     out.push_str("# android-shield 配置（按 APK 生成）\n");
     out.push_str("#\n");
     out.push_str(&format!("# 应用包名（manifest）：{package}\n"));
     if subpackages.is_empty() {
-        out.push_str("# dex 中未发现该包名下的类，规则仍按默认核心包生成。\n");
+        out.push_str("# dex 中未发现该包名下的类，默认 scope: core 仍按 manifest 包名生效。\n");
     } else {
-        out.push_str("# dex 中该包名下的子包结构（类数，UI 段已被下方 exclude 排除）：\n");
+        out.push_str("# dex 中该包名下的子包结构（类数；core 模式会自动排除 UI 继承树与生成代码）：\n");
         for (segment, count) in subpackages {
             if segment.is_empty() {
                 out.push_str(&format!("#   {package}（包根类）：{count}\n"));
             } else {
-                let ui = if DEFAULT_UI_SEGMENTS.contains(&segment.as_str()) {
-                    "（UI 层，已排除）"
-                } else {
-                    ""
-                };
-                out.push_str(&format!("#   {package}.{segment}.*：{count}{ui}\n"));
+                out.push_str(&format!("#   {package}.{segment}.*：{count}\n"));
             }
         }
     }
     out.push_str("#\n");
-    out.push_str("# 下方 include/exclude 即默认核心包规则写全：include 覆盖整个\n");
-    out.push_str("# 应用包，exclude 排除运行时包、Compose、UI 层与生成代码。\n");
-    out.push_str("# 建议先收窄到核心业务包（改 include），验证通过后再逐步扩大；\n");
-    out.push_str("# 规则语义见下方注释与 shield-config.example.yaml。\n");
+    out.push_str("# 若只保护少数核心包，可将 scope 改为 all 并在 include 中列出目标包。\n");
     out.push_str("#\n");
     out.push_str(&EXAMPLE_CONFIG.replace("com.example.app", package));
     out
@@ -369,6 +174,19 @@ fn err(line: usize, reason: impl Into<String>) -> ConfigError {
     }
 }
 
+/// Effective rule configuration resolved against the APK manifest
+/// package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveRules {
+    pub scope: Option<Scope>,
+    pub use_core_auto_exclude: bool,
+    pub rules: RuleSet,
+    /// Number of leading `rules.include` entries synthesized from
+    /// `scope` (`0` or `1`), excluded from user zero-hit warnings.
+    pub baseline_include_len: usize,
+    pub missing_manifest_package: bool,
+}
+
 /// Parsed protection configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -377,6 +195,7 @@ pub struct Config {
     pub mode: String,
     pub abi_filter: AbiFilter,
     pub vmp_enabled: bool,
+    pub scope: Option<Scope>,
     pub rules: RuleSet,
     pub rules_source: RulesSource,
     /// Skip unsupported methods with a report entry instead of
@@ -390,6 +209,7 @@ impl Default for Config {
             mode: "fast".to_string(),
             abi_filter: AbiFilter::Auto,
             vmp_enabled: true,
+            scope: Some(Scope::Core),
             rules: RuleSet::default(),
             rules_source: RulesSource::Default,
             skip_unsupported: true,
@@ -398,39 +218,18 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Derive default rules from the application package name:
-    /// include the application package (business logic; libraries
-    /// under their own packages are never selected), exclude the
-    /// runtime bridge, Jetpack Compose, the UI layer and
-    /// generated code (see [`default_exclude_patterns`]). Only
-    /// applies to the no-config default; a parsed config file
-    /// keeps its rules unchanged (the built-in Compose detection
-    /// still applies). Widen coverage with an explicit
-    /// `--include`, which replaces the default include and drops
-    /// the default excludes except the mandatory runtime and
-    /// Compose ones.
-    pub fn apply_default_rules(&mut self, package: &str) {
-        if self.rules_source != RulesSource::Default {
-            return;
-        }
-        self.rules = RuleSet {
-            annotations: Vec::new(),
-            include: vec![pattern(&format!("{package}.*"))],
-            exclude: default_exclude_patterns(package)
-                .iter()
-                .map(|rule| pattern(rule))
-                .collect(),
-        };
-    }
-
-    /// Apply `--mode` / `--include` / `--exclude` overrides. CLI
-    /// values win over the config file field by field: a non-empty
-    /// `include` replaces the include list, likewise `exclude`;
-    /// untouched fields keep their config (or default) values. The
-    /// runtime package exclusion is always present afterwards.
+    /// Apply `--mode` / `--scope` / `--include` / `--exclude`
+    /// overrides.
+    ///
+    /// - `--include` replaces `rules.include`, and without an
+    ///   explicit `--scope` switches `scope` to `all` (selecting
+    ///   only those patterns, bypassing `core` baseline and auto
+    ///   UI/generated exclusions).
+    /// - `--exclude` always appends to `rules.exclude`.
     pub fn apply_cli_overrides(
         &mut self,
         mode: Option<&str>,
+        scope: Option<Scope>,
         include: &[String],
         exclude: &[String],
     ) -> Result<(), ConfigError> {
@@ -443,8 +242,13 @@ impl Config {
             }
             self.mode = mode.to_string();
         }
-        if include.is_empty() && exclude.is_empty() {
+        if scope.is_none() && include.is_empty() && exclude.is_empty() {
             return Ok(());
+        }
+        if let Some(scope) = scope {
+            self.scope = Some(scope);
+        } else if !include.is_empty() {
+            self.scope = Some(Scope::All);
         }
         let parse_all = |rules: &[String]| -> Result<Vec<MethodPattern>, ConfigError> {
             rules
@@ -456,26 +260,50 @@ impl Config {
             self.rules.include = parse_all(include)?;
         }
         if !exclude.is_empty() {
-            // On the manifest-derived default, `--exclude` only
-            // narrows further: replacing the list would silently
-            // drop the UI/generated-code exclusions. Config-file
-            // rules keep replace semantics.
-            if self.rules_source == RulesSource::Default && include.is_empty() {
-                self.rules.exclude.extend(parse_all(exclude)?);
-            } else {
-                self.rules.exclude = parse_all(exclude)?;
-            }
-        }
-        for mandatory in [
-            pattern(&format!("{RUNTIME_PACKAGE}.*")),
-            pattern(COMPOSE_PACKAGE_PATTERN),
-        ] {
-            if !self.rules.exclude.contains(&mandatory) {
-                self.rules.exclude.push(mandatory);
-            }
+            self.rules.exclude.extend(parse_all(exclude)?);
         }
         self.rules_source = RulesSource::Cli;
         Ok(())
+    }
+
+    /// Resolve effective include rules and `core` auto-exclusion
+    /// flag using the APK manifest package name.
+    pub fn resolve_effective_rules(&self, manifest_package: Option<&str>) -> EffectiveRules {
+        let mut rules = self.rules.clone();
+        let mut baseline_include_len = 0;
+        let mut missing_manifest_package = false;
+        let mut use_core_auto_exclude = false;
+
+        match self.scope {
+            Some(Scope::Core) | Some(Scope::App) => {
+                use_core_auto_exclude = self.scope == Some(Scope::Core);
+                if let Some(pkg) = manifest_package.filter(|p| !p.trim().is_empty()) {
+                    if let Ok(base) = MethodPattern::parse(&format!("{pkg}.*")) {
+                        if !rules.include.contains(&base) {
+                            rules.include.insert(0, base);
+                            baseline_include_len = 1;
+                        }
+                    } else {
+                        missing_manifest_package = true;
+                    }
+                } else {
+                    missing_manifest_package = true;
+                }
+            }
+            Some(Scope::All) if rules.include.is_empty() && rules.annotations.is_empty() => {
+                rules.include.push(pattern("*"));
+                baseline_include_len = 1;
+            }
+            Some(Scope::All) | None => {}
+        }
+
+        EffectiveRules {
+            scope: self.scope,
+            use_core_auto_exclude,
+            rules,
+            baseline_include_len,
+            missing_manifest_package,
+        }
     }
 }
 
@@ -654,6 +482,7 @@ impl Config {
         let lines = lex(text)?;
         if lines.is_empty() {
             return Ok(Config {
+                scope: None,
                 rules_source: RulesSource::Config,
                 ..Config::default()
             });
@@ -666,7 +495,11 @@ impl Config {
             return Err(err(lines[consumed].number, "inconsistent indentation"));
         }
 
-        let mut config = Config::default();
+        let mut config = Config {
+            scope: None,
+            rules_source: RulesSource::Config,
+            ..Config::default()
+        };
         let mut annotations: Vec<String> = Vec::new();
         let mut include: Vec<String> = Vec::new();
         let mut exclude: Vec<String> = Vec::new();
@@ -702,6 +535,12 @@ impl Config {
                         match vmp_key.as_str() {
                             "enabled" => {
                                 config.vmp_enabled = as_bool(vmp_node, *vmp_line, "vmp.enabled")?;
+                            }
+                            "scope" => {
+                                let value = as_scalar(vmp_node, *vmp_line, "vmp.scope")?;
+                                config.scope = Some(
+                                    Scope::parse(value).map_err(|e| err(*vmp_line, e.reason))?,
+                                );
                             }
                             "skipUnsupported" => {
                                 config.skip_unsupported =
@@ -790,22 +629,15 @@ vmp:
         assert_eq!(config.abi_filter, AbiFilter::Auto);
         assert!(config.vmp_enabled);
         assert!(config.skip_unsupported);
+        assert_eq!(config.scope, Some(Scope::Core));
         assert_eq!(config.rules_source, RulesSource::Config);
-        assert_eq!(config.rules.annotations, vec!["com.example.app.VmpProtect"]);
-        assert_eq!(config.rules.include.len(), 1);
-        assert_eq!(config.rules.include[0].class_pattern, "com.example.app.*");
-        // The example exclude list mirrors the default rules for
-        // the placeholder package, as its comments claim.
-        let example_excludes: Vec<&str> = config
-            .rules
-            .exclude
-            .iter()
-            .map(|rule| rule.class_pattern.as_str())
-            .collect();
-        assert_eq!(
-            example_excludes,
-            default_exclude_patterns("com.example.app")
-        );
+        assert!(config.rules.annotations.is_empty());
+        assert!(config.rules.include.is_empty());
+        assert!(config.rules.exclude.is_empty());
+        let eff = config.resolve_effective_rules(Some("com.example.app"));
+        assert!(eff.use_core_auto_exclude);
+        assert_eq!(eff.rules.include.len(), 1);
+        assert_eq!(eff.rules.include[0].class_pattern, "com.example.app.*");
     }
 
     #[test]
@@ -820,119 +652,135 @@ vmp:
         );
         assert!(text.contains("# 应用包名（manifest）：com.acme.shop"));
         assert!(text.contains("#   com.acme.shop.biz.*：120"));
-        assert!(text.contains("#   com.acme.shop.ui.*：45（UI 层，已排除）"));
+        assert!(text.contains("#   com.acme.shop.ui.*：45"));
         assert!(!text.contains("com.example.app"));
         let config = Config::parse(&text).unwrap();
-        assert_eq!(config.rules.include.len(), 1);
-        assert_eq!(config.rules.include[0].class_pattern, "com.acme.shop.*");
-        let excludes: Vec<&str> = config
-            .rules
-            .exclude
-            .iter()
-            .map(|rule| rule.class_pattern.as_str())
-            .collect();
-        assert_eq!(excludes, default_exclude_patterns("com.acme.shop"));
+        assert_eq!(config.scope, Some(Scope::Core));
+        let eff = config.resolve_effective_rules(Some("com.acme.shop"));
+        assert!(eff.use_core_auto_exclude);
+        assert_eq!(eff.rules.include[0].class_pattern, "com.acme.shop.*");
     }
 
     #[test]
     fn defaults_and_empty_rules() {
         let config = Config::parse("version: 1\nvmp:\n  rules:\n    include:\n").unwrap();
         assert!(config.rules.include.is_empty());
+        assert_eq!(config.scope, None);
         assert_eq!(config.rules_source, RulesSource::Config);
-        // An explicitly supplied (even empty) config file is a
-        // config source, not the manifest-derived default.
-        assert_eq!(Config::parse("").unwrap().rules_source, RulesSource::Config);
-        assert_eq!(Config::default().rules_source, RulesSource::Default);
+        assert!(config
+            .resolve_effective_rules(Some("com.example"))
+            .rules
+            .include
+            .is_empty());
+
+        // An explicitly supplied empty config file stays empty (never expands to `*`).
+        let empty = Config::parse("").unwrap();
+        assert_eq!(empty.rules_source, RulesSource::Config);
+        assert_eq!(empty.scope, None);
+        assert!(empty
+            .resolve_effective_rules(Some("com.example"))
+            .rules
+            .include
+            .is_empty());
+
+        let def = Config::default();
+        assert_eq!(def.rules_source, RulesSource::Default);
+        assert_eq!(def.scope, Some(Scope::Core));
     }
 
     #[test]
-    fn default_rules_cover_application_package() {
-        let mut config = Config::default();
-        config.apply_default_rules("com.example.app");
-        assert_eq!(config.rules_source, RulesSource::Default);
-        assert_eq!(config.rules.include.len(), 1);
-        assert_eq!(config.rules.include[0].class_pattern, "com.example.app.*");
-        assert_eq!(
-            config.rules.exclude.len(),
-            default_exclude_patterns("com.example.app").len()
-        );
-        assert_eq!(config.rules.exclude[0].class_pattern, "com.shield.rt.*");
-        assert_eq!(config.rules.exclude[1].class_pattern, "androidx.compose.*");
-        assert!(config.rules.exclude[1].matches(
-            "androidx.compose.runtime.Composer",
-            "start",
-            "()",
-            "V"
-        ));
-        assert!(config.rules.exclude[0].matches("com.shield.rt.VmpRuntime", "exec", "()", "V"));
+    fn scope_resolution_truth_table() {
+        // 1. Default (core) -> <pkg>.*, auto-exclude on
+        let def = Config::default();
+        let eff = def.resolve_effective_rules(Some("com.example.app"));
+        assert_eq!(eff.scope, Some(Scope::Core));
+        assert!(eff.use_core_auto_exclude);
+        assert_eq!(eff.baseline_include_len, 1);
+        assert_eq!(eff.rules.include[0].class_pattern, "com.example.app.*");
 
-        // Business logic stays selected; the UI layer, generated
-        // code and third-party packages do not.
-        let selected = |class: &str| config.rules.is_selected(class, "run", "()", "V", false);
-        assert!(selected("com.example.app.biz.Signer"));
-        assert!(selected("com.example.app.data.repo.UserRepository"));
-        assert!(selected("com.example.app.MainViewModel"));
-        assert!(!selected("com.example.app.ui.Main"));
-        assert!(!selected("com.example.app.feature.ui.HomeScreen"));
-        assert!(!selected("com.example.app.ui.activity.WelcomeActivity"));
-        assert!(!selected("com.example.app.widget.MarqueeTextView"));
-        assert!(!selected("com.example.app.MainActivity"));
-        assert!(!selected("com.example.app.MainActivity$1"));
-        assert!(!selected("com.example.app.detail.DetailFragment"));
-        assert!(!selected("com.example.app.databinding.ActivityMainBinding"));
-        assert!(!selected("com.example.app.R"));
-        assert!(!selected("com.example.app.R$string"));
-        assert!(!selected("com.example.app.BR"));
-        assert!(!selected("com.example.app.BuildConfig"));
-        assert!(!selected("com.thirdparty.lib.Helper"));
-        assert!(!selected("androidx.compose.runtime.Composer"));
+        // 2. CLI --include without --scope (even over config with core) -> switches to `all`
+        let mut cfg = Config::parse("version: 1\nvmp:\n  scope: core\n").unwrap();
+        cfg.apply_cli_overrides(None, None, &["com.example.sec.*".to_string()], &[])
+            .unwrap();
+        assert_eq!(cfg.scope, Some(Scope::All));
+        assert_eq!(cfg.rules_source, RulesSource::Cli);
+        let eff = cfg.resolve_effective_rules(Some("com.example.app"));
+        assert!(!eff.use_core_auto_exclude);
+        assert_eq!(eff.baseline_include_len, 0);
+        assert_eq!(eff.rules.include.len(), 1);
+        assert_eq!(eff.rules.include[0].class_pattern, "com.example.sec.*");
 
-        // A parsed config file is never rewritten by defaults.
-        let mut parsed = Config::parse("vmp:\n  rules:\n    include:\n      - a.B#c\n").unwrap();
-        parsed.apply_default_rules("com.example.app");
-        assert_eq!(parsed.rules.include[0].class_pattern, "a.B");
-        assert_eq!(parsed.rules_source, RulesSource::Config);
+        // 3. CLI --scope core --include A -> <pkg>.* ∪ A, auto-exclude on
+        let mut cfg = Config::default();
+        cfg.apply_cli_overrides(
+            None,
+            Some(Scope::Core),
+            &["com.example.extra.*".to_string()],
+            &[],
+        )
+        .unwrap();
+        let eff = cfg.resolve_effective_rules(Some("com.example.app"));
+        assert!(eff.use_core_auto_exclude);
+        assert_eq!(eff.baseline_include_len, 1);
+        assert_eq!(eff.rules.include.len(), 2);
+        assert_eq!(eff.rules.include[0].class_pattern, "com.example.app.*");
+        assert_eq!(eff.rules.include[1].class_pattern, "com.example.extra.*");
+
+        // 4. --scope app -> <pkg>.*, auto-exclude off
+        let mut cfg = Config::default();
+        cfg.apply_cli_overrides(None, Some(Scope::App), &[], &[])
+            .unwrap();
+        let eff = cfg.resolve_effective_rules(Some("com.example.app"));
+        assert_eq!(eff.scope, Some(Scope::App));
+        assert!(!eff.use_core_auto_exclude);
+        assert_eq!(eff.rules.include[0].class_pattern, "com.example.app.*");
+
+        // 5. --scope all with empty rules -> `*`
+        let mut cfg = Config::default();
+        cfg.apply_cli_overrides(None, Some(Scope::All), &[], &[])
+            .unwrap();
+        let eff = cfg.resolve_effective_rules(Some("com.example.app"));
+        assert_eq!(eff.scope, Some(Scope::All));
+        assert!(!eff.use_core_auto_exclude);
+        assert_eq!(eff.baseline_include_len, 1);
+        assert_eq!(eff.rules.include[0].class_pattern, "*");
+
+        // 6. YAML scope: all with annotations only -> no `*`
+        let cfg = Config::parse(
+            "version: 1\nvmp:\n  scope: all\n  rules:\n    annotations:\n      - com.example.Vmp\n",
+        )
+        .unwrap();
+        let eff = cfg.resolve_effective_rules(Some("com.example.app"));
+        assert!(eff.rules.include.is_empty());
+        assert_eq!(eff.rules.annotations, vec!["com.example.Vmp"]);
+
+        // 7. Missing manifest package in core/app flags warning
+        let eff = Config::default().resolve_effective_rules(None);
+        assert!(eff.missing_manifest_package);
+        assert!(eff.rules.include.is_empty());
     }
 
     #[test]
-    fn cli_overrides_win_over_config() {
+    fn cli_exclude_always_appends_over_config() {
         let mut config = Config::parse(SAMPLE).unwrap();
         config
-            .apply_cli_overrides(Some("fast"), &["com.example.security.*#*".to_string()], &[])
+            .apply_cli_overrides(Some("fast"), None, &[], &["com.example.Hot#*".to_string()])
             .unwrap();
         assert_eq!(config.rules_source, RulesSource::Cli);
-        assert_eq!(config.rules.include.len(), 1);
-        assert_eq!(
-            config.rules.include[0].class_pattern,
-            "com.example.security.*"
-        );
-        // Untouched exclude keeps the config value and gains the
-        // runtime package and Compose exclusions.
-        assert_eq!(config.rules.exclude.len(), 3);
-        assert_eq!(config.rules.exclude[1].class_pattern, "com.shield.rt.*");
-        assert_eq!(config.rules.exclude[2].class_pattern, "androidx.compose.*");
-
-        // Exclude-only override on the default config narrows
-        // further; the default UI/generated exclusions stay.
-        let mut config = Config::default();
-        config.apply_default_rules("com.example.app");
-        let default_excludes = config.rules.exclude.len();
-        config
-            .apply_cli_overrides(None, &[], &["com.example.app.Hot#*".to_string()])
-            .unwrap();
-        assert_eq!(config.rules_source, RulesSource::Cli);
-        assert_eq!(config.rules.include[0].class_pattern, "com.example.app.*");
-        assert_eq!(config.rules.exclude.len(), default_excludes + 1);
-        assert!(!config
-            .rules
-            .is_selected("com.example.app.ui.Main", "run", "()", "V", false));
+        assert_eq!(config.rules.exclude.len(), 2);
+        assert_eq!(config.rules.exclude[0].class_pattern, "com.example.risk.HotLoop");
+        assert_eq!(config.rules.exclude[1].class_pattern, "com.example.Hot");
 
         assert!(config
-            .apply_cli_overrides(Some("hardened"), &[], &[])
+            .apply_cli_overrides(Some("hardened"), None, &[], &[])
             .is_err());
         assert!(config
-            .apply_cli_overrides(None, &["#bad".to_string()], &[])
+            .apply_cli_overrides(None, None, &["#bad".to_string()], &[])
             .is_err());
+        assert_eq!(Scope::Core.as_str(), "core");
+        assert_eq!(Scope::App.as_str(), "app");
+        assert_eq!(Scope::All.as_str(), "all");
+        assert!(Scope::parse("custom").is_err());
     }
 
     #[test]
@@ -940,6 +788,7 @@ vmp:
         assert!(Config::parse("bogus: 1\n").is_err());
         assert!(Config::parse("mode: hardened\n").is_err());
         assert!(Config::parse("abiFilter: x86\n").is_err());
+        assert!(Config::parse("vmp:\n  scope: bogus\n").is_err());
         assert!(Config::parse("vmp:\n  rules:\n    incldue:\n      - a.B#c\n").is_err());
         assert!(Config::parse("vmp:\n\tenabled: true\n").is_err());
     }

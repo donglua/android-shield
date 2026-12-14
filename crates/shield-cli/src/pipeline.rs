@@ -40,8 +40,8 @@ use shield_dex::remap::{
 };
 use shield_dex::rules::{
     check_dex_features, check_eligibility, check_invoke_super_interface,
-    estimate_stub_additions_for, select_methods_with_stats, IndexCapacity, R8Mapping,
-    SelectedMethod, SkipReason,
+    estimate_stub_additions_for, select_methods_with_options, AutoExcludeIndex, IndexCapacity,
+    R8Mapping, SelectedMethod, SkipReason,
 };
 use shield_dex::shld_emit::emit_container;
 use shield_dex::stub::{generate_stub, StubSpec};
@@ -569,6 +569,7 @@ pub fn protect(
             ));
         }
     }
+    let effective = config.resolve_effective_rules(manifest.package.as_deref());
     let mut report = ProtectReport {
         protected: Vec::new(),
         skipped: Vec::new(),
@@ -582,8 +583,8 @@ pub fn protect(
             .map(|cert| to_hex(&sha256(cert)))
             .unwrap_or_default(),
         rules_source: config.rules_source.as_str().to_string(),
-        include_rules: config.rules.include.iter().map(render_rule).collect(),
-        exclude_rules: config.rules.exclude.iter().map(render_rule).collect(),
+        include_rules: effective.rules.include.iter().map(render_rule).collect(),
+        exclude_rules: effective.rules.exclude.iter().map(render_rule).collect(),
         warnings: input_warnings,
         sizes: SizeBreakdown {
             shield_16kb_ok: true,
@@ -592,13 +593,12 @@ pub fn protect(
         coverage: CoverageReport::default(),
     };
     if config.vmp_enabled
-        && config.rules_source == crate::config::RulesSource::Default
-        && config.rules.include.is_empty()
+        && effective.missing_manifest_package
+        && effective.rules.include.is_empty()
+        && effective.rules.annotations.is_empty()
     {
         report.warnings.push(
-            "no --config supplied and the manifest package could not be read; \
-             no methods selected"
-                .to_string(),
+            "manifest package could not be read; no methods selected".to_string(),
         );
     }
 
@@ -633,9 +633,18 @@ pub fn protect(
     let mut pending: Vec<Vec<PendingMethod>> = Vec::new();
     let mut next_method_id: u32 = 0;
     if config.vmp_enabled {
+        let dex_refs: Vec<&DexFile> = dex_files.iter().collect();
+        let auto_exclude = effective
+            .use_core_auto_exclude
+            .then(|| AutoExcludeIndex::build(&dex_refs, options.r8_mapping));
         for (dex_index, dex) in dex_files.iter().enumerate() {
             let dex_entry = &dex_names[dex_index];
-            let outcome = select_methods_with_stats(dex, &config.rules, options.r8_mapping);
+            let outcome = select_methods_with_options(
+                dex,
+                &effective.rules,
+                options.r8_mapping,
+                auto_exclude.as_ref(),
+            );
             dex_compose_excluded[dex_index] = outcome.compose_excluded;
             let selected = outcome.selected;
             dex_selected[dex_index] = selected.len();
@@ -2205,12 +2214,90 @@ mod tests {
         assert!(verify(&signed, None, false).unwrap().contains("verify: ok"));
     }
 
+    fn manifest_with_package(package: &str) -> Vec<u8> {
+        let strings = ["manifest", "package", package];
+        let mut pool_data = Vec::new();
+        let mut offsets = Vec::new();
+        for s in strings {
+            offsets.push(pool_data.len() as u32);
+            pool_data.push(s.chars().count() as u8);
+            pool_data.push(s.len() as u8);
+            pool_data.extend_from_slice(s.as_bytes());
+            pool_data.push(0);
+        }
+        while !pool_data.len().is_multiple_of(4) {
+            pool_data.push(0);
+        }
+        let strings_start = 28 + offsets.len() * 4;
+        let pool_size = strings_start + pool_data.len();
+        let mut pool = Vec::new();
+        pool.extend_from_slice(&0x0001u16.to_le_bytes()); // CHUNK_STRING_POOL
+        pool.extend_from_slice(&28u16.to_le_bytes());
+        pool.extend_from_slice(&(pool_size as u32).to_le_bytes());
+        pool.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes());
+        pool.extend_from_slice(&(1u32 << 8).to_le_bytes()); // UTF8
+        pool.extend_from_slice(&(strings_start as u32).to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes());
+        for offset in &offsets {
+            pool.extend_from_slice(&offset.to_le_bytes());
+        }
+        pool.extend_from_slice(&pool_data);
+
+        let mut element = Vec::new();
+        element.extend_from_slice(&0x0102u16.to_le_bytes()); // CHUNK_START_ELEMENT
+        element.extend_from_slice(&16u16.to_le_bytes());
+        element.extend_from_slice(&(16u32 + 20 + 20).to_le_bytes());
+        element.extend_from_slice(&0u32.to_le_bytes());
+        element.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        element.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        element.extend_from_slice(&0u32.to_le_bytes());
+        element.extend_from_slice(&20u16.to_le_bytes());
+        element.extend_from_slice(&20u16.to_le_bytes());
+        element.extend_from_slice(&1u16.to_le_bytes());
+        element.extend_from_slice(&0u16.to_le_bytes());
+        element.extend_from_slice(&0u16.to_le_bytes());
+        element.extend_from_slice(&0u16.to_le_bytes());
+        element.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        element.extend_from_slice(&1u32.to_le_bytes());
+        element.extend_from_slice(&2u32.to_le_bytes());
+        element.extend_from_slice(&8u16.to_le_bytes());
+        element.push(0);
+        element.push(0x03); // TYPE_STRING
+        element.extend_from_slice(&2u32.to_le_bytes());
+
+        let total = 8 + pool.len() + element.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0003u16.to_le_bytes()); // CHUNK_XML
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&pool);
+        out.extend_from_slice(&element);
+        out
+    }
+
+    fn fixture_apk_with_package(package: &str) -> Vec<u8> {
+        write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                manifest_with_package(package),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new(
+                "resources.arsc",
+                CompressionMethod::Stored,
+                [2, 0, 12, 0].repeat(16),
+            ),
+        ])
+        .unwrap()
+    }
+
     #[test]
     fn protect_with_default_rules_from_package() {
-        // No config file: rules derive from the manifest package
-        // (fixture classes live in com.example).
-        let mut config = Config::default();
-        config.apply_default_rules("com.example");
+        // No config file: default `core` scope derives from the
+        // manifest package (fixture classes live in com.example).
+        let config = Config::default();
         let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
         let options = ProtectOptions {
             config: &config,
@@ -2220,21 +2307,11 @@ mod tests {
             native_libraries: Vec::new(),
             seed: Some(42),
         };
-        let (_signed, report) = protect(&fixture_apk(), &options).unwrap();
+        let (_signed, report) = protect(&fixture_apk_with_package("com.example"), &options).unwrap();
         assert_eq!(report.protected.len(), 2);
         assert_eq!(report.rules_source, "default");
         assert_eq!(report.include_rules, vec!["com.example.*#*(*)"]);
-        assert_eq!(
-            report.exclude_rules.len(),
-            crate::config::default_exclude_patterns("com.example").len()
-        );
-        assert_eq!(report.exclude_rules[0], "com.shield.rt.*#*(*)");
-        assert!(report
-            .exclude_rules
-            .contains(&"com.example.ui.*#*(*)".to_string()));
-        assert!(report
-            .exclude_rules
-            .contains(&"com.example.databinding.*#*(*)".to_string()));
+        assert!(report.exclude_rules.is_empty());
         assert!(rules_summary(&report).contains("rules (default): include [com.example.*#*(*)]"));
         assert!(report_json(&report).contains("\"rules_source\": \"default\""));
     }

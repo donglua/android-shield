@@ -23,7 +23,7 @@ use shield_apk::pkcs12::parse_pkcs12;
 use shield_apk::ApkWorkspace;
 use shield_dex::rules::R8Mapping;
 
-use config::{generated_config, Config, EXAMPLE_CONFIG};
+use config::{generated_config, Config, Scope, EXAMPLE_CONFIG};
 use pipeline::{
     coverage_summary, inspect, mapping_text, protect, report_json, rules_summary, size_summary,
     verify, ProtectOptions,
@@ -49,8 +49,14 @@ protect options:
                            generate rules for that APK (manifest
                            package and dex package structure);
                            without it, write the generic example
-  --include <glob>         Include rule, repeatable (overrides config)
-  --exclude <glob>         Exclude rule, repeatable (overrides config)
+  --scope <core|app|all>   Protection scope:
+                           core (default: manifest pkg, auto-excludes
+                                 UI inheritance & generated code),
+                           app  (full manifest pkg incl. UI),
+                           all  (whole APK when no rules, or rules only)
+  --include <glob>         Include rule, repeatable (replaces config
+                           include; without --scope, switches to all)
+  --exclude <glob>         Exclude rule, repeatable (always appends)
   --mode <mode>            Protection mode (overrides config)
   --r8-mapping <txt>       R8 mapping.txt for original-name rule matching
   --keystore <path>        JKS or PKCS#12 keystore (detected by content)
@@ -159,6 +165,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "input",
     "output",
     "config",
+    "scope",
     "include",
     "exclude",
     "mode",
@@ -512,24 +519,14 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         Some(path) => Config::parse(&read_text(path)?).map_err(|e| e.to_string())?,
         None => Config::default(),
     };
+    let cli_scope = match opt(options, "scope") {
+        Some(value) => Some(Scope::parse(value).map_err(|e| e.to_string())?),
+        None => None,
+    };
     let cli_include = options.get("include").cloned().unwrap_or_default();
     let cli_exclude = options.get("exclude").cloned().unwrap_or_default();
-    // No config file and no CLI include rules: default to the
-    // application package from the binary manifest. A manifest that
-    // cannot be parsed leaves the rule set empty; the pipeline
-    // records that as a report warning.
-    if opt(options, "config").is_none() && cli_include.is_empty() {
-        if let Ok(workspace) = ApkWorkspace::load(&input) {
-            if let Some(package) = workspace
-                .entry("AndroidManifest.xml")
-                .and_then(|entry| manifest_package_name(&entry.data))
-            {
-                config.apply_default_rules(&package);
-            }
-        }
-    }
     config
-        .apply_cli_overrides(opt(options, "mode"), &cli_include, &cli_exclude)
+        .apply_cli_overrides(opt(options, "mode"), cli_scope, &cli_include, &cli_exclude)
         .map_err(|e| e.to_string())?;
     let r8_mapping = match opt(options, "r8-mapping") {
         Some(path) => Some(R8Mapping::parse(&read_text(path)?).map_err(|e| e.to_string())?),
