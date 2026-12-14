@@ -82,7 +82,8 @@ flowchart TD
 |  0x0001 SEC_VMP_ISA     : 256 字节随机 Opcode 置换表              |
 |  0x0002 SEC_VMP_POOLS   : 全局 String / Type / Field / Method 池 |
 |  0x0003 SEC_VMP_METHODS : 方法元信息 + 规范 VMP 指令流 + 异常表   |
-|  0x0100+ (预留)         : 加密 DEX / SO 元数据 / RASP 与证书策略  |
+|  0x0100 SEC_DEX_ENCRYPTED: 每抽取 DEX 一段（见 §3.6）             |
+|  0x0101+ (预留)         : SO 元数据 / RASP 与证书策略             |
 +------------------------------------------------------------------+
 ```
 
@@ -105,13 +106,58 @@ Nonce 与密钥派生约定：
 - **载荷加载（`assets/shield.dat` 双通道）**：载荷统一存放在标准 `assets/shield.dat`（强制 `STORED` 不压缩），原生兼容 APK 与未来 AAB（`base/assets/`）目录规范。`VmpRuntime` 静态块执行 `System.loadLibrary("shield")` 后仅调用 `nativeInit(appClassLoader)`，不依赖 `Context`，无需修改 `AndroidManifest.xml` 或代理 `Application`：
   - **主通道（Native 零拷贝直读）**：Native 层通过 `/proc/self/maps` 或 `ClassLoader` 定位 `base.apk` 路径，直接解析 ZIP Local File Header 并以 `mmap` 只读映射 `assets/shield.dat`（RASP 扩展阶段无缝切换为内联 `SVC #0` `openat`/`mmap` 绕过 `libc` Hook），避免 Java 堆整包拷贝峰值，也消除 `nativeInit(byte[], ...)` 入参被 Java 层 Hook 直接截获的风险；同时缓存 `appClassLoader` 避免后台线程 `FindClass` 查找业务类失败。
   - **回退通道（`ClassLoader` 流式兜底）**：仅当 Split APK 或定制容器导致 Native 无法直接定位主 APK 时，回退至 `VmpRuntime.class.getClassLoader().getResourceAsStream("assets/shield.dat")` 读取。
-- **MultiDex 注入与 64K 槽位预检**：不向原 `classes.dex` 追加桥接类，而是将预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`。但将源 DEX 内的受保护方法改写为调用 `VmpRuntime.exec*` 的 Stub 时，仍会在源 DEX 中按需新增 `VmpRuntime` 与基本类型装箱的 `method_ids` / `type_ids` / `proto_ids` 引用；因此 **Pass 1 资格校验**会按目标 DEX 实际待保护方法精确估算新增引用数并核查 65535 剩余槽位，不足时自动跳过该 DEX 并在 `report.json` 输出告警。
+- **MultiDex 注入与 64K 槽位预检**：不向原 `classes.dex` 追加桥接类，而是将预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`（开启 DEX 抽取时次级 DEX 已移除，桥接 DEX 顺延为 `classes2.dex`，见 §3.6）。但将源 DEX 内的受保护方法改写为调用 `VmpRuntime.exec*` 的 Stub 时，仍会在源 DEX 中按需新增 `VmpRuntime` 与基本类型装箱的 `method_ids` / `type_ids` / `proto_ids` 引用；因此 **Pass 1 资格校验**会按目标 DEX 实际待保护方法精确估算新增引用数并核查 65535 剩余槽位，不足时自动跳过该 DEX 并在 `report.json` 输出告警。
 - **ABI 严格匹配与过滤开关**：仅向原 APK `lib/` 目录下已存在的 ABI 注入对应架构的 `libshield.so`；当原 APK 不包含任何 `.so`（纯 Java/Kotlin 应用）时，按 `abiFilter` 配置决定注入策略——默认 `auto` 同时注入 `arm64-v8a` 与 `armeabi-v7a`，设为 `arm64-only` 时仅注入 `arm64-v8a` 以节省 32 位原生库体积。
 
 ### 3.5 可观测性与安全降级
 
 - **映射表输出**：每次加固生成 `vmp-mapping.txt`（记录 `method_id` 与原始类/方法签名映射）及 `report.json`（记录已保护方法、跳过方法及具体原因），便于线上崩溃排查与自动化审计。
 - **安全降级策略**：遇到 `<init>` 构造函数、`native` / `abstract` 方法、源 DEX 64K 索引剩余槽位不足、无法安全追踪配对的复杂 `String` `<init>` 控制流、当前运行时暂不支持的 Dalvik 指令（如 `invoke-custom` / `invoke-polymorphic`，以及块级 `monitor-enter` / `monitor-exit` 支持启用前）时，自动跳过并在 `report.json` 中标明原因，避免产生 `VerifyError`、索引溢出或运行时崩溃。
+
+### 3.6 DEX 加密抽取层（`dexEncrypt`，默认关）
+
+配置 `dexEncrypt.enabled: true` 或 CLI `--dex-encrypt` 开启。开启后
+`classes2.dex` 起全部次级 DEX 在虚拟化 Stub 改写与保守优化之后整包
+抽取，主 DEX（`classes.dex`）始终保留在 APK 中：
+
+- **主机端**：每个次级 DEX 以最终字节做 raw DEFLATE 压缩，写入
+  `SHLD` 容器 `0x0100` 段（每 DEX 一段，按原 DEX 序号升序，段
+  flags=1）；段明文为 `dex_index | raw_size | compressed_size |
+  crc32`（各 u32）加 DEFLATE 流，与 VMP 段共用同一容器、会话密钥
+  与 AEAD。抽取的 DEX 条目随后从 APK 移除，桥接 DEX 顺延为
+  `classes2.dex`。二进制 Manifest 结构化改写注入
+  `<provider android:name="com.shield.rt.ShieldProvider"
+  android:authorities="<manifest包名>.shield.provider"
+  android:exported="false" android:initOrder="2147483647">` 作为
+  `<application>` 首个子元素：缺失字符串追加进字符串池（清除
+  sorted 标志）、资源映射补齐框架属性 ID、无 Android 命名空间
+  声明时补声明；已声明同类 Provider 或 authority 冲突、缺
+  `<application>`、Manifest 无法解析时 protect 直接报错，不产出
+  Provider 装不上的 APK。开启抽取时 `--bridge-dex`（且其中必须
+  含 `ShieldProvider` 类）与 `--native-lib-dir` 为硬性要求；单
+  DEX 应用开启后只警告、不抽取、不注入 Provider。
+- **运行时**：`ShieldProvider` 以最高 `initOrder` 在其他 Provider
+  与 `Application.onCreate` 之前安装：读 `assets/shield.dat`，
+  Native 侧解密容器、逐段 inflate 并校验序号单调、尺寸、CRC 与
+  DEX magic（任一失败整包拒绝并抛错，不做部分装载），同时发布
+  VMP 程序（无虚拟化方法时容器只有抽取段，程序为空表）；
+  Java 侧把解密 DEX 合并进应用 `ClassLoader` 的 `dexElements`
+  （原有元素顺序不变，抽取元素追加在后）。API 26+ 用
+  `InMemoryDexClassLoader`（直接缓冲区，明文不落盘）；API
+  24/25 回退为写入私有 code cache（只读）后 `DexClassLoader`
+  装载，明文 DEX 在该版本段会落盘。`dexElements` 合并依赖
+  `BaseDexClassLoader.pathList` 反射（灰名单隐藏 API），未来
+  Android 版本若收紧，安装会显式抛错而非静默缺类；多版本真机
+  矩阵验证尚未完成，启用前应在目标版本实测。
+- **边界**：`Application` 子类及其 attach 阶段触达的类必须位于
+  主 DEX（Provider 安装前系统已实例化 Application）；次级 DEX
+  中的 Manifest 组件与其他 Provider 在抽取装载后解析。抽取不
+  改变虚拟化选中口径：被虚拟化方法的 Stub 随所在 DEX 一起加密，
+  未选中/跳过方法以明文字节码形态存放在加密段内。coverage 按
+  虚拟化 / 抽取 / 明文三划分总方法数（见
+  `docs/compatibility.md` §9），抽取段字节计入 `sizes` 的载荷与
+  总体积。快速模式密钥模型不变：抽取抗静态反编译与篡改，不抗
+  针对通用运行时库的离线脱壳。
 
 ## 4. 设备端 Native 运行时设计要点
 
@@ -192,6 +238,7 @@ Nonce 与密钥派生约定：
 | `mode` | 只支持 `fast`，默认 `fast` | 保护模式；其他值（如 `hardened`）报错，不降级执行 |
 | `abiFilter` | `auto`（默认）/ `arm64-only` | 只影响 `libshield.so` 注入哪些 ABI，不删除原有原生库：APK 已含原生库时向其已有每个 ABI 注入，本字段不生效；无原生库时 `auto` 注入 `arm64-v8a` + `armeabi-v7a`，`arm64-only` 只注入 `arm64-v8a`（产物不能在纯 32 位设备运行） |
 | `optimize` | `conservative`（默认）/ `off` | 虚拟化前保守优化（`shield-optimize`）：跨 DEX 类层次分析后，仅删除确定无引用且无反射痕迹的 `private` 方法（名字/类名不出现在字符串常量中、类无 native 方法与反射调用点、非构造器/序列化回调/synthetic/带注解），并清理未引用字符串；删除清单与保留原因计数写入 `report.json` 的 `optimize` 段，覆盖率分母为优化后方法数。`off` 或 CLI `--optimize off` 关闭。任一 DEX 优化后无法安全重写时该 DEX 保持原样并警告 |
+| `dexEncrypt.enabled` | `false`（默认）/ `true`；CLI `--dex-encrypt` 等价开启 | 次级 DEX 整包压缩加密抽取（§3.6）：`classes2.dex` 起移除并加密进载荷、注入最高 `initOrder` 的 `ShieldProvider`、桥接 DEX 顺延 `classes2.dex`；主 DEX 保留。开启且存在次级 DEX 时必须提供 `--bridge-dex` 与 `--native-lib-dir`；单 DEX 只警告不抽取 |
 | `vmp.enabled` | `true`（默认）/ `false` | `false` 时不选中、不虚拟化任何方法并给出警告；重打包、签名照常，显式传入的 bridge dex / native 库仍注入 |
 | `vmp.scope` | `core` / `app` / `all`（无配置文件时默认 `core`；配置文件省略时仅按 `rules` 生效） | 控制入选基线与 `core` 自动 UI/生成代码排除开关 |
 | `vmp.rules.annotations` | 列表，默认空 | 按注解选方法，见 §5.2（`core` 下可穿透自动 UI 排除） |
@@ -245,6 +292,8 @@ version: 1
 mode: fast
 abiFilter: auto
 optimize: conservative
+dexEncrypt:
+  enabled: false
 
 vmp:
   enabled: true
@@ -260,5 +309,6 @@ vmp:
   skipUnsupported: true
 ```
 
-后续扩展配置块（`dexEncrypt`、`soProtect`、`rasp`）尚未实现，
-当前写入配置文件会按未知键报错。
+后续扩展配置块（`soProtect`、`rasp`）尚未实现，
+当前写入配置文件会按未知键报错。`dexEncrypt` 仅支持
+`enabled` 子键，未知子键同样报错。

@@ -52,7 +52,10 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 1. **64K 方法数上限**：
    - `vmp-bridge.dex` 追加为独立 `classes{N+1}.dex`，不占用原主 DEX 的方法数配额。
    - 被改写方法所在的源 DEX 仍需按需新增最多约 10–12 条 `VmpRuntime` 与基本类型装箱 `method_ids` / `type_ids` / `proto_ids` 引用；**Pass 1 资格校验**在改写前精确核查源 DEX 剩余槽位，若已逼近 `65535` 上限则自动跳过该 DEX 并在 `report.json` 给出拆分告警，防止产出越界文件。
-2. **DEX 格式版本**：
+2. **DEX 加密抽取（`dexEncrypt`，默认关）**：
+   - 次级 DEX（`classes2.dex` 起）整包压缩加密进载荷并从 APK 移除，主 DEX 保留、桥接 DEX 顺延 `classes2.dex`；启动时最高 `initOrder` 的 `ShieldProvider` 解密并合并进应用 `ClassLoader` 的 `dexElements`（API 26+ 内存装载，API 24/25 经私有 code cache 文件回退，明文落盘）。机制与边界见 `docs/architecture.md` §3.6。
+   - `Application` 子类及 attach 阶段触达的类必须在主 DEX；`dexElements` 合并依赖灰名单反射，未来 Android 版本收紧时显式报错。多 Android 版本真机矩阵尚未验证，启用前应在目标版本与厂商 ROM 实测冷启动、其他 Provider 顺序与多进程场景。
+3. **DEX 格式版本**：
    - 完整支持主流 AGP / D8 产出的 **DEX v35–v40** 单文件格式。
    - Android 15 及以上引入的 **DEX v41 多容器单文件格式**（多个 DEX 合并存放于同一文件中）在当前基线中会显式识别并拒绝处理，留待后续阶段扩展支持。
 
@@ -64,8 +67,8 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 - **JNI LocalRef 上限**：低版本 Android 7 对单线程局部引用表容量较为敏感。运行时通过 `VReg` 别名引用计数与确定性 `DeleteLocalRef` 回收机制，保证高频循环与深层调用不触发 LocalRef 表溢出。
 - **包体积增量**：增量由四部分构成，`protect` 控制台与 `report.json` 的 `sizes` 字段逐项给出（原包/产物/各部分增量）：
   - **未改动条目零增量**：原 APK 的原生库、资源、assets 等未改动 `DEFLATED` 条目原样复制其压缩流，不重新压缩；被改写的 DEX 使用动态 Huffman DEFLATE 重压，与原工具链压缩率同级。此前全量重压（固定 Huffman）会让压缩条目整体膨胀约一到两成，是大包增量的主要来源，已消除。
-  - **VMP 载荷 `assets/shield.dat`**：与被虚拟化方法总量成正比，AEAD 密文不可压缩、强制 `STORED`；规则覆盖面越大增量越大。只保护低频高价值逻辑时通常为 KB 到低 MB 量级；默认规则收窄到核心业务包（排除 UI 层与生成代码），显式 `--include` 扩到全包时可达数 MB 至十余 MB。载荷明文先压缩再加密列为后续优化（需运行时增加 inflate）。
-  - **运行时注入**：`libshield.so` 按原 APK 已有 ABI 注入（不新增 ABI、不重复打包），构建脚本 strip 后单 ABI 约百 KB 量级；`vmp-bridge.dex` 约 2 KB。
+  - **VMP 载荷 `assets/shield.dat`**：与被虚拟化方法总量成正比，AEAD 密文不可压缩、强制 `STORED`；规则覆盖面越大增量越大。只保护低频高价值逻辑时通常为 KB 到低 MB 量级；默认规则收窄到核心业务包（排除 UI 层与生成代码），显式 `--include` 扩到全包时可达数 MB 至十余 MB。VMP 段明文先压缩再加密列为后续优化；抽取 DEX 段已先 DEFLATE 压缩再加密，运行时含 inflate 实现。
+  - **运行时注入**：`libshield.so` 按原 APK 已有 ABI 注入（不新增 ABI、不重复打包），构建脚本 strip 后单 ABI 约百 KB 量级；`vmp-bridge.dex` 数 KB。开启 `dexEncrypt` 时次级 DEX 条目被移除、其压缩加密段计入载荷（`sizes.extracted_payload_bytes`，已含在 `payload_bytes` 内），总体积变化以 `sizes` 为准。
   - **容器开销**：ZIP 头、对齐填充与 v2/v3 签名块，KB 量级。
   - 合理预期：窄规则（核心方法）增量在 1 MB 以内；默认核心包规则增量主要由载荷决定，以 `sizes.payload_bytes` 与 coverage 为准评估是否进一步收窄或扩大。
 
@@ -73,7 +76,7 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 
 - **商店审核合规**：
   - 不动态下载或释放外部可执行代码（所有 DEX 与 `.so` 均静态打包于安装文件内）。
-  - 不调用系统非公开 API，不采集设备隐私标识，原生满足 16 KB `.so` 页对齐规范。
+  - 默认基线不调用系统非公开 API；可选 `dexEncrypt` 的 `dexElements` 合并使用灰名单反射（见 §4），启用时需自行评估目标商店与系统版本政策。不采集设备隐私标识，原生满足 16 KB `.so` 页对齐规范。
   - Google Play 新应用发布要求使用 **AAB** 格式，当前基线支持 APK，AAB 输入输出在第二阶段补齐。
 - **热修复框架（Tinker / Sophix 等）**：若补丁对比依赖原基线 DEX，应在加固前保留基线映射，或排除频繁热修的业务类进入 VMP 规则。
 - **多壳叠加**：不建议将本工具与第三方整体 DEX 加密壳叠加使用（尤其是篡改 `ClassLoader` 或拦截 APK 资源读取路径的壳），避免载荷读取失效或符号冲突；多引擎复合保护应使用平台内置的 DEX / SO 扩展 Pass 统一编排。
@@ -148,6 +151,9 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `protected_methods` | 实际虚拟化并写入载荷的方法数 |
 | `protected_percent_of_total` | `protected / total`：整包代码的虚拟化占比，评估保护面时看这个 |
 | `protected_percent_of_selected` | `protected / selected`：选中方法的成功率，低说明规则选到了大量不可虚拟化方法 |
+| `extracted_methods` / `extracted_percent_of_total` | 未虚拟化但位于抽取加密 DEX 内的方法数及占比（`dexEncrypt` 关闭时为 0） |
+| `plaintext_methods` / `plaintext_percent_of_total` | 未虚拟化且留在明文 DEX 条目中的方法数及占比；`protected + extracted + plaintext = total` |
+| `per_dex[].extracted_dex` | 该 DEX 是否已被抽取移除（其未虚拟化方法计入 `extracted_methods` 而非明文） |
 | `skipped_methods` | 选中但被资格校验/lowering 跳过的方法数，仍为明文 DEX |
 | `skip_reasons[]` | 按原因聚合的跳过计数与示例签名；`CONSTRUCTOR_OR_CLINIT` 与 `NATIVE_OR_ABSTRACT` 是结构性跳过，`UNSUPPORTED_OPCODE`（含 invoke-custom 等）是覆盖率损失的主要来源 |
 | `not_selected_methods` | 未被规则选中的方法数（规则外或被 exclude） |
@@ -155,7 +161,7 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `auto_excluded_methods` | `scope: core` 下被跨 DEX UI 继承树或生成代码自动排除的方法数（`not_selected_methods` 的子集） |
 | `per_dex[]` | 按 DEX 条目拆分的同一组计数，定位某个 DEX 覆盖异常时看这个 |
 
-判断顺序：先看 `protected_percent_of_total` 是否达到预期保护面；偏低时看
+判断顺序：先看虚拟化 / 抽取 / 明文三占比是否达到预期保护面（`dexEncrypt` 开启后明文应只剩主 DEX 未虚拟化部分）；再看 `protected_percent_of_total`；偏低时看
 `selected_methods` 是否过小（规则太窄或 `auto_excluded_methods` 较多，可按需切 `--scope app`/`all`）还是 `skipped_methods` 过大（规则
 选到了不可虚拟化代码），再按 `skip_reasons` 的 Top 原因决定收窄规则、
 接受明文还是等待对应指令支持。`compose_excluded_methods` 与 `auto_excluded_methods` 单独列出是为了

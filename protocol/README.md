@@ -55,7 +55,24 @@
 
 解释器必须检查指令边界、寄存器边界、跳转目标和最大执行步数。遇到未知指令、非法操作数或非法跳转时返回错误，不得越界读取。
 
-## 3. VMP Sections
+## 3. DEX 加密段（`0x0100`）
+
+`dexEncrypt` 开启时，每个被抽取的次级 DEX（`classes2.dex` 起）占一个
+`DEX_ENCRYPTED` Section，按原 DEX 序号升序排列，段 `flags = 1`
+（DEFLATE）。段明文布局（Little-Endian）：
+
+| 偏移 | 字段 | 长度 |
+| --- | --- | --- |
+| 0 | `dex_index` (`u32`，>= 2 且严格递增） | 4 |
+| 4 | `raw_size` (`u32`，DEX 原始字节数） | 4 |
+| 8 | `compressed_size` (`u32`，其后 DEFLATE 流长度） | 4 |
+| 12 | `crc32` (`u32`，原始 DEX 的 ZIP CRC-32） | 4 |
+| 16 | raw DEFLATE 流（整包 DEX） | `compressed_size` |
+
+运行时逐段校验 flags、序号单调、尺寸、CRC 与 DEX magic，任一失败
+整包拒绝。容器可只有 DEX 段（无虚拟化方法）或 VMP 段与 DEX 段共存。
+
+## 4. VMP Sections
 
 Golden 载荷包含三个独立加密的 Section：
 
@@ -63,7 +80,7 @@ Golden 载荷包含三个独立加密的 Section：
 2. `SEC_VMP_POOLS`：48 字节空池 Header。计数与长度均为零，各表偏移均为 48。
 3. `SEC_VMP_METHODS`：遵循 `docs/shield-dex.md` 的 32 字节 Header 和 32 字节 `MethodMeta`，无参数和异常表。
 
-## 4. 跨语言 Golden 验收
+## 5. 跨语言 Golden 验收
 
 Rust `shield-core` 的 `emit_golden` Example 使用确定性的 Header、Section 数据和 Opcode 置换生成两个方法：
 
