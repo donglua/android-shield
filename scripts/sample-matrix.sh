@@ -48,11 +48,20 @@ extra_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
-        --cli) cli=$2; shift 2 ;;
-        --out) out_dir=$2; shift 2 ;;
-        --config|--scope|--include|--exclude|--keystore|--ks-pass|--ks-key-alias|\
-        --key-pass|--cert|--key|--bridge-dex|--native-lib-dir|--r8-mapping|--mode)
-            protect_args+=("$1" "$2"); shift 2 ;;
+        --cli|--out|--config|--scope|--include|--exclude|--keystore|--ks-pass|\
+        --ks-key-alias|--key-pass|--cert|--key|--bridge-dex|--native-lib-dir|\
+        --r8-mapping|--mode)
+            if [ $# -lt 2 ]; then
+                echo "error: option $1 requires a value" >&2
+                usage >&2
+                exit 2
+            fi
+            case "$1" in
+                --cli) cli=$2 ;;
+                --out) out_dir=$2 ;;
+                *) protect_args+=("$1" "$2") ;;
+            esac
+            shift 2 ;;
         --) shift; extra_args=("$@"); break ;;
         -*) echo "error: unknown option $1" >&2; usage >&2; exit 2 ;;
         *)
@@ -73,6 +82,14 @@ if [ ! -d "$sample_dir" ]; then
     echo "error: sample directory not found: $sample_dir" >&2
     exit 2
 fi
+# Strip trailing slashes so the relative-path computation below
+# behaves the same with or without them (root "/" is kept).
+while [ "${#sample_dir}" -gt 1 ]; do
+    case "$sample_dir" in
+        */) sample_dir=${sample_dir%/} ;;
+        *) break ;;
+    esac
+done
 
 # Collect samples (recursive, sorted for deterministic output).
 samples=()
@@ -133,6 +150,7 @@ results_file="$out_dir/.results.tsv"
 failures=0
 for sample in "${samples[@]}"; do
     rel=${sample#"$sample_dir"/}
+    rel=${rel#/}  # sample_dir="/" leaves a leading slash
     name=$(printf '%s' "$rel" | sed 's#/#__#g; s#\.[Aa][Pp][Kk]$##')
     protected="$out_dir/$name-protected.apk"
     report="$out_dir/$name.report.json"
