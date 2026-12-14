@@ -72,7 +72,7 @@ android-shield/
   `assets/shield.dat`（ChaCha20-Poly1305，`STORED` 不压缩）。
 - 注入文件：`lib/<abi>/libshield.so`（VMP 解释器）与
   `vmp-bridge.dex`（追加为 `classes{N+1}.dex`，含 `VmpRuntime`）。
-- 未选中的代码（UI、Compose、生成代码、三方库及被跳过的方法）
+- 未选中的代码（UI、AndroidX、Compose、生成代码、三方库及被跳过的方法）
   保持明文 DEX；资源、assets 与原有 native 库等未改动条目原样
   复制压缩流，不重新压缩。
 - 开启 `dexEncrypt`（配置 `dexEncrypt.enabled: true` 或 CLI
@@ -102,8 +102,8 @@ android-shield/
 ## 最简加固命令
 
 配置文件可选。无 `--config` 时默认 `scope` 为 `core`：按 APK manifest
-包名选中应用包，内置强制排除运行时包（`com.shield.rt.*`）与 Jetpack
-Compose，并在 `core` 下自动通过**跨 MultiDex 类继承树**排除 UI 组件
+包名选中应用包，内置强制排除运行时包（`com.shield.rt.*`）、AndroidX
+（`androidx.*`，显式 `include` 也不覆盖）与 Jetpack Compose，并在 `core` 下自动通过**跨 MultiDex 类继承树**排除 UI 组件
 （`Activity`、`Fragment`、`View`、`Dialog`、`Adapter`、`ViewHolder`、
 `ViewBinding`、`Application` 及其内部类）及生成代码（`*.R`、`*.BR`、
 `*.BuildConfig`、`*.databinding.*`、Dagger/Hilt/`*$serializer`）。
@@ -122,7 +122,7 @@ cargo run --release -p shield-cli -- protect \
 
 可通过 `--scope <core|app|all>`、`--include <glob>`、`--exclude <glob>`
 （可重复）与 `--mode` 调整范围：
-- `--scope app`：本包全量（含 UI），仅保留运行时与 Compose 强制排除；
+- `--scope app`：本包全量（含 UI），仅保留运行时、AndroidX 与 Compose 强制排除；
 - `--scope all`：无 `include`/`annotations` 时选整 APK（`*`），有规则时
   只按所写规则生效；
 - 传 `--include` 且未传 `--scope` 时自动切为 `all`（只保护指定规则）；
@@ -134,7 +134,7 @@ cargo run --release -p shield-cli -- protect \
 protect 控制台先打印生效的 include/exclude 清单与 `scope`，再打印一行
 coverage 摘要：总定义方法数、规则选中数、已虚拟化数及占比、抽取
 （加密 DEX 内未虚拟化）数及占比、明文 DEX 数及占比、跳过数、
-Compose 排除数、`core` 自动排除数与 Top 跳过原因；三者
+AndroidX 排除数、Compose 排除数、`core` 自动排除数与 Top 跳过原因；三者
 （虚拟化 + 抽取 + 明文）划分总方法数。零命中规则与 manifest
 包名漂移会输出告警。`report.json` 的 `coverage` 字段含按 DEX 分项
 （含 `extracted_dex` 标记）与每类跳过原因的示例签名，`dex_encrypt`

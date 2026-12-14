@@ -189,7 +189,7 @@ Nonce 与密钥派生约定：
 规则来源由 `rules_source`（`default` / `config` / `cli`）记录，保护档位由
 `vmp.scope`（`core` / `app` / `all`）决定：
 
-| `scope` | 入选范围 | 自动排除（UI 继承树 + 生成代码） | 系统强制排除（`com.shield.rt.*` + Compose） |
+| `scope` | 入选范围 | 自动排除（UI 继承树 + 生成代码） | 系统强制排除（`com.shield.rt.*` + `androidx.*` + Compose） |
 | :--- | :--- | :---: | :---: |
 | **`core`**（无配置时 CLI 默认） | `<manifest包名>.*` ∪ `include` ∪ `annotations` | ✅ 开启 | ✅ 不可关闭 |
 | **`app`** | `<manifest包名>.*` ∪ `include` ∪ `annotations` | ❌ 关闭 | ✅ 不可关闭 |
@@ -208,7 +208,8 @@ Nonce 与密钥派生约定：
 
 1. **系统强制排除**（内置，不可关闭，无需写进 YAML）：
    - 运行时桥接包 `com.shield.rt.*`
-   - Jetpack Compose：`androidx.compose.*` 与业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons` 合成类识别），命中规则但被此排除的方法计入 `coverage.compose_excluded_methods`。
+   - AndroidX：`androidx.*` 全部包（含 Compose 包），与 Compose 同级强制排除，显式 `include` 也不覆盖；命中规则但被此排除的方法计入 `coverage.androidx_excluded_methods`。
+   - Jetpack Compose：业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons` 合成类识别），命中规则但被此排除的方法计入 `coverage.compose_excluded_methods`（`androidx.*` 包内方法计入上一项，不重复计数）。
 2. **用户显式 `exclude`**：永远优先于 `include` 与 `annotations`；规则之间无先后顺序。
 3. **`scope: core` 自动排除**（命中规则但被此排除的方法计入 `coverage.auto_excluded_methods`；被 `annotations` 如 `@VmpProtect` 显式打标的方法可穿透此层）：
    - **跨 MultiDex UI 继承树**：扫描全部 `classes*.dex` 的 `superclass` / `interfaces` 传递闭包（结合 `--r8-mapping`），自动识别继承/实现自 `Activity`、`Fragment`、`View`、`Dialog`、`PopupWindow`、`Adapter`、`RecyclerView$Adapter` / `ViewHolder` / `ItemDecoration` / `LayoutManager`、`PagerAdapter`、`ViewBinding`、`ViewDataBinding`、`Application` 的类及其 `$*` 内部类/匿名类。不依赖包名启发式，抗 R8 混淆且兼容多模块。
@@ -264,7 +265,7 @@ shield-cli protect \
   --ks-key-alias release
 
 # 切换 scope（如整包全量或本包含 UI 全量）或临时追加排除
-shield-cli protect --input app.apk --scope all --exclude 'androidx.*' ...
+shield-cli protect --input app.apk --scope all --exclude 'com.example.legacy.*' ...
 
 # 完整参数（未混淆包可省略 --r8-mapping；口令推荐使用 env:/file: 避免泄露于 CI 日志与 ps 进程表）
 shield-cli protect \
