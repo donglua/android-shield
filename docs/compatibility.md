@@ -125,7 +125,7 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | v1 签名残留 | 已覆盖 | `MANIFEST.MF`/`*.SF`/`*.RSA`/`*.DSA`/`*.EC`/`SIG-*` 过滤，保留 `META-INF/services` 等 |
 | native lib 16 KB 对齐 | 已覆盖 | 64 位 STORED `.so` 16 KB ZIP 对齐 + ELF PT_LOAD 审计；`extractNativeLibs=false` 且 `.so` 为 DEFLATED 时 report 告警 |
 | useEmbeddedDex | 已修复 | 检出时 report 告警（stored DEX 为 4 字节对齐） |
-| 大文件 / assets | 部分覆盖 | 全内存处理，数百 MB 包内存峰值约为包体数倍；未改动条目仍解压重压（不可压缩回退 STORED） |
+| 大文件 / assets | 部分覆盖 | 全内存处理，数百 MB 包内存峰值约为包体数倍；未改动 DEFLATED 条目已原样复制压缩流不重压（见 §5） |
 
 ### 8.3 Keystore
 
