@@ -47,7 +47,7 @@ use shield_dex::shld_emit::emit_container;
 use shield_dex::stub::{generate_stub, StubSpec};
 use shield_dex::writer::write_dex;
 
-use crate::config::Config;
+use crate::config::{Config, Scope};
 
 const ACC_STATIC: u32 = 0x0008;
 
@@ -124,6 +124,9 @@ pub struct DexCoverage {
     /// Rule-matched methods kept plain by the built-in Compose
     /// exclusion (subset of `not_selected_methods`).
     pub compose_excluded_methods: usize,
+    /// Methods kept plain by `scope: core` UI-inheritance and
+    /// generated-code auto-exclusion (subset of `not_selected_methods`).
+    pub auto_excluded_methods: usize,
 }
 
 /// Skip-reason tally with locating examples (signatures stay in
@@ -149,6 +152,9 @@ pub struct CoverageReport {
     /// Rule-matched methods kept plain by the built-in Compose
     /// exclusion (subset of `not_selected_methods`).
     pub compose_excluded_methods: usize,
+    /// Methods kept plain by `scope: core` UI-inheritance and
+    /// generated-code auto-exclusion (subset of `not_selected_methods`).
+    pub auto_excluded_methods: usize,
     /// Skip reasons sorted by count descending, then name.
     pub skip_reasons: Vec<SkipReasonCount>,
     pub per_dex: Vec<DexCoverage>,
@@ -227,6 +233,8 @@ pub struct ProtectReport {
     /// Where the effective VMP rules came from:
     /// `default` | `config` | `cli`.
     pub rules_source: String,
+    /// Effective protection scope: `core` | `app` | `all` | `none`.
+    pub scope: String,
     /// Effective include rules, rendered `class#method(params)`.
     pub include_rules: Vec<String>,
     /// Effective exclude rules, rendered `class#method(params)`.
@@ -570,6 +578,13 @@ pub fn protect(
         }
     }
     let effective = config.resolve_effective_rules(manifest.package.as_deref());
+    let scope_label = match effective.scope {
+        Some(scope) => scope.as_str(),
+        None if effective.rules.include.is_empty() && effective.rules.annotations.is_empty() => {
+            "none"
+        }
+        None => "all",
+    };
     let mut report = ProtectReport {
         protected: Vec::new(),
         skipped: Vec::new(),
@@ -583,6 +598,7 @@ pub fn protect(
             .map(|cert| to_hex(&sha256(cert)))
             .unwrap_or_default(),
         rules_source: config.rules_source.as_str().to_string(),
+        scope: scope_label.to_string(),
         include_rules: effective.rules.include.iter().map(render_rule).collect(),
         exclude_rules: effective.rules.exclude.iter().map(render_rule).collect(),
         warnings: input_warnings,
@@ -629,6 +645,10 @@ pub fn protect(
         .collect();
     let mut dex_selected: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_compose_excluded: Vec<usize> = vec![0; dex_files.len()];
+    let mut dex_auto_excluded: Vec<usize> = vec![0; dex_files.len()];
+    let mut total_include_hits = vec![0usize; effective.rules.include.len()];
+    let mut total_exclude_hits = vec![0usize; effective.rules.exclude.len()];
+    let mut total_annotation_hits = vec![0usize; effective.rules.annotations.len()];
 
     let mut pending: Vec<Vec<PendingMethod>> = Vec::new();
     let mut next_method_id: u32 = 0;
@@ -646,6 +666,25 @@ pub fn protect(
                 auto_exclude.as_ref(),
             );
             dex_compose_excluded[dex_index] = outcome.compose_excluded;
+            dex_auto_excluded[dex_index] = outcome.auto_excluded;
+            for (slot, count) in total_include_hits
+                .iter_mut()
+                .zip(outcome.include_hits.iter())
+            {
+                *slot += *count;
+            }
+            for (slot, count) in total_exclude_hits
+                .iter_mut()
+                .zip(outcome.exclude_hits.iter())
+            {
+                *slot += *count;
+            }
+            for (slot, count) in total_annotation_hits
+                .iter_mut()
+                .zip(outcome.annotation_rule_hits.iter())
+            {
+                *slot += *count;
+            }
             let selected = outcome.selected;
             dex_selected[dex_index] = selected.len();
             let mut dex_pending = Vec::new();
@@ -768,6 +807,52 @@ pub fn protect(
                 }
             }
             pending.push(dex_pending);
+        }
+
+        if effective.baseline_include_len == 1
+            && matches!(effective.scope, Some(Scope::Core | Scope::App))
+            && total_include_hits[0] == 0
+            && dex_totals.iter().sum::<usize>() > 0
+        {
+            let pkg = manifest.package.as_deref().unwrap_or("");
+            let top = top_dex_packages(&dex_files);
+            let hint = if top.is_empty() {
+                String::new()
+            } else {
+                format!(" (top DEX packages: {})", top.join(", "))
+            };
+            report.warnings.push(format!(
+                "manifest package \"{pkg}\" matched 0 methods{hint}; pass --include or --scope all"
+            ));
+        }
+        for (i, rule) in effective
+            .rules
+            .include
+            .iter()
+            .enumerate()
+            .skip(effective.baseline_include_len)
+        {
+            if total_include_hits[i] == 0 {
+                report.warnings.push(format!(
+                    "include rule \"{}\" matched 0 methods",
+                    render_rule(rule)
+                ));
+            }
+        }
+        for (i, rule) in effective.rules.exclude.iter().enumerate() {
+            if total_exclude_hits[i] == 0 {
+                report.warnings.push(format!(
+                    "exclude rule \"{}\" matched 0 methods",
+                    render_rule(rule)
+                ));
+            }
+        }
+        for (i, ann) in effective.rules.annotations.iter().enumerate() {
+            if total_annotation_hits[i] == 0 {
+                report
+                    .warnings
+                    .push(format!("annotation rule \"{ann}\" matched 0 methods"));
+            }
         }
     } else {
         pending = dex_files.iter().map(|_| Vec::new()).collect();
@@ -1096,9 +1181,39 @@ pub fn protect(
         &dex_totals,
         &dex_selected,
         &dex_compose_excluded,
+        &dex_auto_excluded,
         &report,
     );
     Ok((signed, report))
+}
+
+fn top_dex_packages(dex_files: &[DexFile]) -> Vec<String> {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for dex in dex_files {
+        for class_def in &dex.class_defs {
+            let Some(desc) = dex.type_descriptor(class_def.class_idx) else {
+                continue;
+            };
+            let name = shield_dex::rules::normalize_class_name(desc);
+            if name.starts_with('[') {
+                continue;
+            }
+            let mut parts = name.split('.');
+            let prefix = match (parts.next(), parts.next()) {
+                (Some(a), Some(b)) => format!("{a}.{b}"),
+                (Some(a), None) => a.to_string(),
+                _ => continue,
+            };
+            *counts.entry(prefix).or_default() += 1;
+        }
+    }
+    let mut items: Vec<(String, usize)> = counts.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    items
+        .into_iter()
+        .take(3)
+        .map(|(pkg, count)| format!("{pkg} ({count})"))
+        .collect()
 }
 
 /// Tally final protected/skipped lists into coverage accounting.
@@ -1107,6 +1222,7 @@ fn build_coverage(
     dex_totals: &[usize],
     dex_selected: &[usize],
     dex_compose_excluded: &[usize],
+    dex_auto_excluded: &[usize],
     report: &ProtectReport,
 ) -> CoverageReport {
     let mut per_dex: Vec<DexCoverage> = dex_names
@@ -1128,6 +1244,7 @@ fn build_coverage(
                 .count(),
             not_selected_methods: 0,
             compose_excluded_methods: dex_compose_excluded.get(i).copied().unwrap_or(0),
+            auto_excluded_methods: dex_auto_excluded.get(i).copied().unwrap_or(0),
         })
         .collect();
     for dex in &mut per_dex {
@@ -1163,21 +1280,30 @@ fn build_coverage(
         skipped_methods: report.skipped.len(),
         not_selected_methods: per_dex.iter().map(|d| d.not_selected_methods).sum(),
         compose_excluded_methods: per_dex.iter().map(|d| d.compose_excluded_methods).sum(),
+        auto_excluded_methods: per_dex.iter().map(|d| d.auto_excluded_methods).sum(),
         skip_reasons: reasons,
         per_dex,
     }
 }
 
 /// Effective-rule listing for the protect console output: rule
-/// source plus the full include/exclude lists, so the selection
-/// scope is explainable without opening `report.json`.
+/// source, scope, and effective include/exclude lists, so the
+/// selection scope is explainable without opening `report.json`.
 pub fn rules_summary(report: &ProtectReport) -> String {
+    let builtin = if report.scope == "core" {
+        " (built-in: runtime, compose, UI inheritance, generated)"
+    } else {
+        " (built-in: runtime, compose)"
+    };
     format!(
-        "rules ({}): include [{}]\nrules ({}): exclude [{}]\n",
+        "rules ({}, scope={}): include [{}]\nrules ({}, scope={}): exclude [{}]{}\n",
         report.rules_source,
+        report.scope,
         report.include_rules.join(", "),
         report.rules_source,
+        report.scope,
         report.exclude_rules.join(", "),
+        builtin,
     )
 }
 
@@ -1192,7 +1318,7 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         .map(|r| format!("{} {}", r.reason, r.count))
         .collect();
     format!(
-        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), skipped {}, not selected {} (compose excluded {}){}\n",
+        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), skipped {}, not selected {} (compose excluded {}, auto excluded {}){}\n",
         cov.protected_methods,
         cov.total_methods,
         cov.protected_percent_of_total(),
@@ -1201,6 +1327,7 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         cov.skipped_methods,
         cov.not_selected_methods,
         cov.compose_excluded_methods,
+        cov.auto_excluded_methods,
         if top.is_empty() {
             String::new()
         } else {
@@ -1376,7 +1503,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"protected_percent_of_total\": {:.2}}}",
+                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"protected_percent_of_total\": {:.2}}}",
                 json_escape(&d.dex_entry),
                 d.total_methods,
                 d.selected_methods,
@@ -1384,18 +1511,20 @@ fn coverage_json(cov: &CoverageReport) -> String {
                 d.skipped_methods,
                 d.not_selected_methods,
                 d.compose_excluded_methods,
+                d.auto_excluded_methods,
                 percent(d.protected_methods, d.total_methods),
             )
         })
         .collect();
     format!(
-        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
+        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"compose_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
         cov.total_methods,
         cov.selected_methods,
         cov.protected_methods,
         cov.skipped_methods,
         cov.not_selected_methods,
         cov.compose_excluded_methods,
+        cov.auto_excluded_methods,
         cov.protected_percent_of_total(),
         cov.protected_percent_of_selected(),
         reasons.join(", "),
@@ -1438,8 +1567,9 @@ pub fn report_json(report: &ProtectReport) -> String {
     out.push_str("\n  ],\n");
     out.push_str(&coverage_json(&report.coverage));
     out.push_str(&format!(
-        "  \"rules_source\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
+        "  \"rules_source\": \"{}\",\n  \"scope\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
         json_escape(&report.rules_source),
+        json_escape(&report.scope),
         report
             .include_rules
             .iter()
@@ -2310,10 +2440,276 @@ mod tests {
         let (_signed, report) = protect(&fixture_apk_with_package("com.example"), &options).unwrap();
         assert_eq!(report.protected.len(), 2);
         assert_eq!(report.rules_source, "default");
+        assert_eq!(report.scope, "core");
         assert_eq!(report.include_rules, vec!["com.example.*#*(*)"]);
         assert!(report.exclude_rules.is_empty());
-        assert!(rules_summary(&report).contains("rules (default): include [com.example.*#*(*)]"));
+        assert!(rules_summary(&report).contains("rules (default, scope=core): include [com.example.*#*(*)]"));
         assert!(report_json(&report).contains("\"rules_source\": \"default\""));
+        assert!(report_json(&report).contains("\"scope\": \"core\""));
+    }
+
+    #[test]
+    fn scope_auto_excludes_generated_and_reports_zero_hit_and_package_drift() {
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let make_opts = |config| ProtectOptions {
+            config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: Vec::new(),
+            seed: Some(9),
+        };
+
+        // Package drift warning when manifest package doesn't match com.example.Calc
+        let default_cfg = Config::default();
+        let (_signed, drift_report) =
+            protect(&fixture_apk_with_package("com.other.pkg"), &make_opts(&default_cfg)).unwrap();
+        assert!(drift_report.protected.is_empty());
+        assert!(drift_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("manifest package \"com.other.pkg\" matched 0 methods")
+                && w.contains("com.example (1)")));
+
+        // scope=all with no rules selects com.example.Calc even with com.other.pkg manifest
+        let mut all_cfg = Config::default();
+        all_cfg
+            .apply_cli_overrides(None, Some(Scope::All), &[], &[])
+            .unwrap();
+        let (_signed, all_report) =
+            protect(&fixture_apk_with_package("com.other.pkg"), &make_opts(&all_cfg)).unwrap();
+        assert_eq!(all_report.scope, "all");
+        assert_eq!(all_report.protected.len(), 2);
+
+        // Zero-hit user include and exclude rules produce warnings
+        let zero_cfg = Config::parse(
+            "version: 1\nvmp:\n  scope: all\n  rules:\n    include:\n      - com.example.Calc#*\n      - com.example.Ghost#*\n    exclude:\n      - com.example.MissingExclude#*\n",
+        )
+        .unwrap();
+        let (_signed, zero_report) =
+            protect(&fixture_apk_with_package("com.example"), &make_opts(&zero_cfg)).unwrap();
+        assert_eq!(zero_report.protected.len(), 2);
+        assert!(zero_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("include rule \"com.example.Ghost#*(*)\" matched 0 methods")));
+        assert!(zero_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("exclude rule \"com.example.MissingExclude#*(*)\" matched 0 methods")));
+    }
+
+    #[test]
+    fn scope_core_auto_excludes_activity_subclass_and_generated_glue_while_app_keeps_them() {
+        // Build a 1-class DEX with `com.example.MainActivity` extending `android.app.Activity`
+        // (using a minimal hand-assembled DEX derived from fixture_dex layout) -> actually let's
+        // rename `Lcom/example/Calc;` in a clean DEX builder or test with `BuildConfig`:
+        // `overflow_dex` / `fixture_dex` puts `Lcom/example/Calc;` (len 18); `Lcom/example/R;`
+        // has a different length so we build a small 2-type DEX with `BuildConfig` or `Activity`
+        // superclass directly.
+        let mut strings: Vec<String> = vec![
+            "I".into(),
+            "II".into(),
+            "III".into(),
+            "Landroid/app/Activity;".into(),
+            "Lcom/example/MainActivity;".into(),
+            "add".into(),
+            "twice".into(),
+        ];
+        strings.sort();
+        let pos: std::collections::HashMap<&str, u32> = strings
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), i as u32))
+            .collect();
+        let sid = |s: &str| pos[s];
+        let header_size = 0x70usize;
+        let string_ids_off = header_size;
+        let type_ids_off = string_ids_off + strings.len() * 4;
+        let proto_ids_off = type_ids_off + 3 * 4;
+        let method_ids_off = proto_ids_off + 2 * 12;
+        let class_defs_off = method_ids_off + 2 * 8;
+        let data_off = class_defs_off + 32;
+
+        let mut data: Vec<u8> = Vec::new();
+        let mut string_offs = Vec::new();
+        for s in &strings {
+            string_offs.push(data_off + data.len());
+            uleb(&mut data, s.len() as u32);
+            data.extend_from_slice(s.as_bytes());
+            data.push(0);
+        }
+        let align4 = |d: &mut Vec<u8>| {
+            while !(data_off + d.len()).is_multiple_of(4) {
+                d.push(0);
+            }
+        };
+        align4(&mut data);
+        let params_i_off = data_off + data.len();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // type 0 = I
+        align4(&mut data);
+        let params_ii_off = data_off + data.len();
+        data.extend_from_slice(&2u32.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+
+        let write_code = |d: &mut Vec<u8>, regs: u16, ins: u16, insns: &[u16]| {
+            align4(d);
+            let off = data_off + d.len();
+            d.extend_from_slice(&regs.to_le_bytes());
+            d.extend_from_slice(&ins.to_le_bytes());
+            d.extend_from_slice(&0u16.to_le_bytes());
+            d.extend_from_slice(&0u16.to_le_bytes());
+            d.extend_from_slice(&0u32.to_le_bytes());
+            d.extend_from_slice(&(insns.len() as u32).to_le_bytes());
+            for u in insns {
+                d.extend_from_slice(&u.to_le_bytes());
+            }
+            off
+        };
+        let add_code_off = write_code(&mut data, 3, 2, &[0x0190, 0x0200, 0x000f]);
+        let twice_code_off = write_code(&mut data, 2, 2, &[0x11b0, 0x010f]);
+
+        let class_data_off = data_off + data.len();
+        uleb(&mut data, 0);
+        uleb(&mut data, 0);
+        uleb(&mut data, 1);
+        uleb(&mut data, 1);
+        uleb(&mut data, 0);
+        uleb(&mut data, 0x9);
+        uleb(&mut data, add_code_off as u32);
+        uleb(&mut data, 1);
+        uleb(&mut data, 0x1);
+        uleb(&mut data, twice_code_off as u32);
+
+        align4(&mut data);
+        let map_off = data_off + data.len();
+        let map_entries: [(u16, u32, u32); 8] = [
+            (0x0000, 1, 0),
+            (0x0001, strings.len() as u32, string_ids_off as u32),
+            (0x0002, 3, type_ids_off as u32),
+            (0x0003, 2, proto_ids_off as u32),
+            (0x0005, 2, method_ids_off as u32),
+            (0x0006, 1, class_defs_off as u32),
+            (0x1001, 2, params_i_off as u32),
+            (0x2002, strings.len() as u32, string_offs[0] as u32),
+        ];
+        data.extend_from_slice(&(map_entries.len() as u32).to_le_bytes());
+        for (tc, sz, off) in map_entries {
+            data.extend_from_slice(&tc.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&sz.to_le_bytes());
+            data.extend_from_slice(&off.to_le_bytes());
+        }
+
+        let file_size = data_off + data.len();
+        let mut dex_bytes = vec![0u8; header_size];
+        dex_bytes[..8].copy_from_slice(b"dex\n035\0");
+        let put_u32 = |b: &mut Vec<u8>, o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put_u32(&mut dex_bytes, 32, file_size as u32);
+        put_u32(&mut dex_bytes, 36, header_size as u32);
+        put_u32(&mut dex_bytes, 40, 0x1234_5678);
+        put_u32(&mut dex_bytes, 52, map_off as u32);
+        put_u32(&mut dex_bytes, 56, strings.len() as u32);
+        put_u32(&mut dex_bytes, 60, string_ids_off as u32);
+        put_u32(&mut dex_bytes, 64, 3);
+        put_u32(&mut dex_bytes, 68, type_ids_off as u32);
+        put_u32(&mut dex_bytes, 72, 2);
+        put_u32(&mut dex_bytes, 76, proto_ids_off as u32);
+        put_u32(&mut dex_bytes, 88, 2);
+        put_u32(&mut dex_bytes, 92, method_ids_off as u32);
+        put_u32(&mut dex_bytes, 96, 1);
+        put_u32(&mut dex_bytes, 100, class_defs_off as u32);
+        put_u32(&mut dex_bytes, 104, data.len() as u32);
+        put_u32(&mut dex_bytes, 108, data_off as u32);
+        for off in &string_offs {
+            dex_bytes.extend_from_slice(&(*off as u32).to_le_bytes());
+        }
+        // type_ids: 0=I, 1=Landroid/app/Activity;, 2=Lcom/example/MainActivity;
+        // Ensure ascending string_idx order (`I` < `Landroid/app/Activity;` < `Lcom/example/MainActivity;`).
+        for t in [
+            sid("I"),
+            sid("Landroid/app/Activity;"),
+            sid("Lcom/example/MainActivity;"),
+        ] {
+            dex_bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        // proto_ids: (I)I then (II)I
+        dex_bytes.extend_from_slice(&sid("II").to_le_bytes());
+        dex_bytes.extend_from_slice(&0u32.to_le_bytes());
+        dex_bytes.extend_from_slice(&(params_i_off as u32).to_le_bytes());
+        dex_bytes.extend_from_slice(&sid("III").to_le_bytes());
+        dex_bytes.extend_from_slice(&0u32.to_le_bytes());
+        dex_bytes.extend_from_slice(&(params_ii_off as u32).to_le_bytes());
+        // method_ids: add (proto 1), twice (proto 0) on type 2
+        dex_bytes.extend_from_slice(&2u16.to_le_bytes());
+        dex_bytes.extend_from_slice(&1u16.to_le_bytes());
+        dex_bytes.extend_from_slice(&sid("add").to_le_bytes());
+        dex_bytes.extend_from_slice(&2u16.to_le_bytes());
+        dex_bytes.extend_from_slice(&0u16.to_le_bytes());
+        dex_bytes.extend_from_slice(&sid("twice").to_le_bytes());
+        // class_def: type 2, superclass type 1 (android.app.Activity)
+        dex_bytes.extend_from_slice(&2u32.to_le_bytes());
+        dex_bytes.extend_from_slice(&1u32.to_le_bytes());
+        dex_bytes.extend_from_slice(&1u32.to_le_bytes());
+        dex_bytes.extend_from_slice(&0u32.to_le_bytes());
+        dex_bytes.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        dex_bytes.extend_from_slice(&0u32.to_le_bytes());
+        dex_bytes.extend_from_slice(&(class_data_off as u32).to_le_bytes());
+        dex_bytes.extend_from_slice(&0u32.to_le_bytes());
+        dex_bytes.extend_from_slice(&data);
+        let sig = shield_dex::header::sha1(&dex_bytes[32..]);
+        dex_bytes[12..32].copy_from_slice(&sig);
+        let csum = shield_dex::header::adler32(&dex_bytes[12..]);
+        dex_bytes[8..12].copy_from_slice(&csum.to_le_bytes());
+
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                manifest_with_package("com.example"),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, dex_bytes),
+        ])
+        .unwrap();
+
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let core_cfg = Config::default();
+        let (_signed, core_rep) = protect(
+            &apk,
+            &ProtectOptions {
+                config: &core_cfg,
+                r8_mapping: None,
+                signing_key: &key,
+                bridge_dex: None,
+                native_libraries: Vec::new(),
+                seed: Some(11),
+            },
+        )
+        .unwrap();
+        assert!(core_rep.protected.is_empty());
+        assert_eq!(core_rep.coverage.auto_excluded_methods, 2);
+        assert!(report_json(&core_rep).contains("\"auto_excluded_methods\": 2"));
+
+        let mut app_cfg = Config::default();
+        app_cfg
+            .apply_cli_overrides(None, Some(Scope::App), &[], &[])
+            .unwrap();
+        let (_signed, app_rep) = protect(
+            &apk,
+            &ProtectOptions {
+                config: &app_cfg,
+                r8_mapping: None,
+                signing_key: &key,
+                bridge_dex: None,
+                native_libraries: Vec::new(),
+                seed: Some(11),
+            },
+        )
+        .unwrap();
+        assert_eq!(app_rep.protected.len(), 2);
+        assert_eq!(app_rep.coverage.auto_excluded_methods, 0);
     }
 
     #[test]

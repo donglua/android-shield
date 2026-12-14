@@ -42,7 +42,6 @@ impl Scope {
         }
     }
 
-    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Scope::Core => "core",
