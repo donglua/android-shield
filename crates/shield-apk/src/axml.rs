@@ -153,6 +153,39 @@ pub fn manifest_package_name(bytes: &[u8]) -> Option<String> {
     manifest_info(bytes).package
 }
 
+/// Every string in the binary manifest's string pool (element and
+/// attribute names and values, including declared component class
+/// names). `None` when the document or its pool cannot be parsed,
+/// so callers can treat the manifest as unscannable rather than
+/// empty.
+pub fn manifest_strings(bytes: &[u8]) -> Option<Vec<String>> {
+    let header_size = u16_at(bytes, 2).map(usize::from)?;
+    if u16_at(bytes, 0) != Some(CHUNK_XML) {
+        return None;
+    }
+    let total_size = (u32_at(bytes, 4)? as usize).min(bytes.len());
+    if header_size < 8 || header_size > total_size {
+        return None;
+    }
+    let mut offset = header_size;
+    while offset + 8 <= total_size {
+        let chunk_type = u16_at(bytes, offset)?;
+        let chunk_size = u32_at(bytes, offset + 4)? as usize;
+        if chunk_size < 8
+            || offset
+                .checked_add(chunk_size)
+                .is_none_or(|e| e > total_size)
+        {
+            return None;
+        }
+        if chunk_type == CHUNK_STRING_POOL {
+            return StringPool::parse(bytes, offset, chunk_size).map(|pool| pool.strings);
+        }
+        offset += chunk_size;
+    }
+    None
+}
+
 /// Walk every start-element chunk and collect the [`ManifestInfo`]
 /// facts. Malformed input yields the facts gathered before the
 /// malformed chunk (possibly none); callers treat missing facts as
@@ -1363,5 +1396,18 @@ mod tests {
         .is_err());
         assert!(inject_content_provider(&[0u8; 64], "a.B", "a.b").is_err());
         assert!(inject_content_provider(&[], "a.B", "a.b").is_err());
+    }
+
+    #[test]
+    fn manifest_strings_returns_pool_or_none() {
+        for utf8 in [true, false] {
+            let bytes = fixture_manifest("com.example.app", utf8, true);
+            assert_eq!(
+                manifest_strings(&bytes).unwrap(),
+                vec!["manifest", "package", "com.example.app"]
+            );
+        }
+        assert_eq!(manifest_strings(&[0u8; 64]), None);
+        assert_eq!(manifest_strings(&[]), None);
     }
 }

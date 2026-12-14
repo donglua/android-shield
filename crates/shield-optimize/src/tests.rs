@@ -515,6 +515,10 @@ fn optimize_level_parsing_is_strict() {
         OptimizeLevel::parse("conservative").unwrap(),
         OptimizeLevel::Conservative
     );
+    assert_eq!(
+        OptimizeLevel::parse("strict").unwrap(),
+        OptimizeLevel::Strict
+    );
     assert_eq!(OptimizeLevel::default(), OptimizeLevel::Off);
     for bad in ["", "aggressive", "CONSERVATIVE", "on", " conservative"] {
         assert!(OptimizeLevel::parse(bad).is_err(), "{bad:?} must reject");
@@ -592,4 +596,109 @@ fn empty_dex_set_yields_empty_plan() {
     let plan = analyze(&[]);
     assert_eq!(plan.removed_methods(), 0);
     assert!(plan.per_dex.is_empty());
+}
+
+fn strict_context<'a>(
+    manifest: Option<&'a [String]>,
+    native_blobs: &'a [&'a [u8]],
+) -> AnalyzeContext<'a> {
+    AnalyzeContext {
+        level: OptimizeLevel::Strict,
+        manifest_strings: manifest,
+        native_blobs,
+    }
+}
+
+#[test]
+fn strict_removes_only_without_any_trace() {
+    let dex = build(
+        &[
+            ("entry", ACC_PUBLIC | ACC_STATIC, ret()),
+            ("dead", ACC_PRIVATE | ACC_STATIC, ret()),
+        ],
+        &[],
+        false,
+    );
+    let manifest = vec!["com.example".to_string(), "activity".to_string()];
+    let blob: &[u8] = b"\x00unrelated\x00Java_com_example_Other_run\x00";
+    let plan = analyze_with(
+        std::slice::from_ref(&dex),
+        &strict_context(Some(&manifest), &[blob]),
+    );
+    assert_eq!(plan.removed_methods(), 1);
+    assert_eq!(plan.per_dex[0].removals[0].method_name, "dead");
+}
+
+#[test]
+fn strict_manifest_trace_keeps() {
+    let dex = build(&[("dead", ACC_PRIVATE | ACC_STATIC, ret())], &[], false);
+    for trace in [".A", "com.example.A", "dead"] {
+        let manifest = vec![trace.to_string()];
+        let plan = analyze_with(
+            std::slice::from_ref(&dex),
+            &strict_context(Some(&manifest), &[]),
+        );
+        assert!(plan.per_dex[0].removals.is_empty(), "trace {trace}");
+        assert_eq!(plan.kept_reasons.get("manifest_trace"), Some(&1));
+    }
+}
+
+#[test]
+fn strict_unscannable_manifest_keeps_all() {
+    let dex = build(&[("dead", ACC_PRIVATE | ACC_STATIC, ret())], &[], false);
+    let plan = analyze_with(std::slice::from_ref(&dex), &strict_context(None, &[]));
+    assert!(plan.per_dex[0].removals.is_empty());
+    assert_eq!(plan.kept_reasons.get("manifest_unscannable"), Some(&1));
+}
+
+#[test]
+fn strict_native_trace_keeps() {
+    let dex = build(&[("dead", ACC_PRIVATE | ACC_STATIC, ret())], &[], false);
+    for blob in [
+        &b"\x00com/example/A\x00"[..],
+        &b"\x00dead\x00"[..],
+        &b"\x00()V\x00"[..],
+        &b"\x00Java_com_example_A_dead\x00"[..],
+    ] {
+        let manifest: Vec<String> = Vec::new();
+        let plan = analyze_with(
+            std::slice::from_ref(&dex),
+            &strict_context(Some(&manifest), &[blob]),
+        );
+        assert!(plan.per_dex[0].removals.is_empty(), "blob {blob:?}");
+        assert_eq!(plan.kept_reasons.get("native_trace"), Some(&1));
+    }
+    // A longer C string merely containing the name is not a JNI
+    // lookup trace for it.
+    let manifest: Vec<String> = Vec::new();
+    let blob: &[u8] = b"\x00deadline\x00";
+    let plan = analyze_with(
+        std::slice::from_ref(&dex),
+        &strict_context(Some(&manifest), &[blob]),
+    );
+    assert_eq!(plan.removed_methods(), 1);
+}
+
+#[test]
+fn strict_signature_string_keeps_but_conservative_removes() {
+    let dex = build(
+        &[
+            ("entry", ACC_PUBLIC | ACC_STATIC, const_string(0)),
+            ("dead", ACC_PRIVATE | ACC_STATIC, ret()),
+        ],
+        &["()V"],
+        false,
+    );
+    let manifest: Vec<String> = Vec::new();
+    let strict = analyze_with(
+        std::slice::from_ref(&dex),
+        &strict_context(Some(&manifest), &[]),
+    );
+    assert!(strict.per_dex[0].removals.is_empty());
+    assert_eq!(
+        strict.kept_reasons.get("signature_string_constant"),
+        Some(&1)
+    );
+    let conservative = analyze(std::slice::from_ref(&dex));
+    assert_eq!(conservative.removed_methods(), 1);
 }

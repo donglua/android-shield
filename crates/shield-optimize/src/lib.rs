@@ -20,6 +20,26 @@
 //!   reflection-API call site;
 //! - it carries no annotation.
 //!
+//! `Strict` (the `protect` default) adds the strictest available
+//! inference on top of every guard above:
+//!
+//! - the binary manifest must be scannable, and neither the class
+//!   (dotted, descriptor, JNI slash, or relative `.Name` form) nor
+//!   the method name may appear in its string pool, so declared
+//!   components and `android:onClick`-style callbacks cannot
+//!   reach it;
+//! - neither the class (all forms above), the method name, the JNI
+//!   signature, nor the mangled `Java_...` symbol may appear as a
+//!   C string in any pre-existing native library, so hardcoded JNI
+//!   `FindClass` / `GetMethodID` lookups cannot reach it;
+//! - the class carries no annotation and is not an enum, the JNI
+//!   signature never appears as a string constant, and dynamic
+//!   class-loader call sites count as reflection.
+//!
+//! Names constructed at runtime (string concatenation, decryption,
+//! external configuration) leave no static trace in any tier; that
+//! residual is why `off` remains available.
+
 //! Anything unscannable keeps the method. The pass never removes
 //! classes, fields, or non-private methods, so the public and
 //! package surface of the APK is unchanged.
@@ -50,15 +70,17 @@ const SERIALIZATION_CALLBACKS: &[&str] = &[
     "writeReplace",
 ];
 
-/// Optimization level. `Off` is the default in `protect` (post-build
-/// APKs lack ProGuard `-keep` rules, so native `.so` JNI or cross-class
-/// reflection can invoke `private` methods without a DEX call site);
-/// `Conservative` is opt-in.
+/// Optimization level. `Off` is the default in `protect`: post-build
+/// APKs lack ProGuard `-keep` rules, so removal is opt-in. `Strict`
+/// removes only methods with no reference trace in DEX, manifest, or
+/// native libraries; `Conservative` keeps the DEX-only guards without
+/// the manifest / native-library trace scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptimizeLevel {
     #[default]
     Off,
     Conservative,
+    Strict,
 }
 
 impl OptimizeLevel {
@@ -66,8 +88,9 @@ impl OptimizeLevel {
         match value {
             "off" => Ok(OptimizeLevel::Off),
             "conservative" => Ok(OptimizeLevel::Conservative),
+            "strict" => Ok(OptimizeLevel::Strict),
             other => Err(format!(
-                "unknown optimize level {other:?}; expected conservative or off"
+                "unknown optimize level {other:?}; expected strict, conservative or off"
             )),
         }
     }
@@ -76,8 +99,20 @@ impl OptimizeLevel {
         match self {
             OptimizeLevel::Off => "off",
             OptimizeLevel::Conservative => "conservative",
+            OptimizeLevel::Strict => "strict",
         }
     }
+}
+
+/// External evidence for [`analyze_with`]: the manifest string pool
+/// and pre-existing native library contents. `Strict` requires the
+/// manifest pool (`None` keeps every private method) and scans the
+/// native blobs for class/method traces; `Conservative` ignores both.
+#[derive(Debug, Default)]
+pub struct AnalyzeContext<'a> {
+    pub level: OptimizeLevel,
+    pub manifest_strings: Option<&'a [String]>,
+    pub native_blobs: &'a [&'a [u8]],
 }
 
 /// One dead private method approved for removal.
@@ -282,14 +317,112 @@ fn method_ref_key(dex: &DexFile, method_idx: u32) -> Option<RefKey> {
     Some((owner, name, params, return_type))
 }
 
-fn is_reflection_owner(descriptor: &str) -> bool {
+fn is_reflection_owner(descriptor: &str, strict: bool) -> bool {
     descriptor == "Ljava/lang/Class;"
         || descriptor.starts_with("Ljava/lang/reflect/")
         || descriptor.starts_with("Ljava/lang/invoke/")
+        || (strict
+            && matches!(
+                descriptor,
+                "Ldalvik/system/DexClassLoader;"
+                    | "Ldalvik/system/PathClassLoader;"
+                    | "Ldalvik/system/InMemoryDexClassLoader;"
+                    | "Ldalvik/system/BaseDexClassLoader;"
+            ))
 }
 
-/// Analyze all DEX files and produce the conservative plan.
+/// JNI mangled symbol prefix for a class/method pair, e.g.
+/// `Java_com_example_A_dead`. `_` escapes to `_1`, `$` to `_00024`;
+/// other non-ASCII characters escape to `_0xxxx` per JNI rules.
+fn jni_symbol(class_descriptor: &str, method_name: &str) -> String {
+    fn mangle(text: &str, out: &mut String) {
+        for ch in text.chars() {
+            match ch {
+                '/' => out.push('_'),
+                '_' => out.push_str("_1"),
+                ';' => out.push_str("_2"),
+                '[' => out.push_str("_3"),
+                '$' => out.push_str("_00024"),
+                c if c.is_ascii_alphanumeric() => out.push(c),
+                c => out.push_str(&format!("_0{:04x}", c as u32)),
+            }
+        }
+    }
+    let mut symbol = String::from("Java_");
+    mangle(slash_name(class_descriptor), &mut symbol);
+    symbol.push('_');
+    mangle(method_name, &mut symbol);
+    symbol
+}
+
+/// Trace needles for one candidate: every static form under which
+/// manifest or native code could name the class or method.
+fn trace_needles(candidate: &Candidate) -> Vec<String> {
+    let class = &candidate.owner_descriptor;
+    let simple = slash_name(class).rsplit('/').next().unwrap_or_default();
+    vec![
+        dotted(class),
+        class.clone(),
+        slash_name(class).to_string(),
+        format!(".{simple}"),
+        candidate.removal.method_name.clone(),
+        format!(
+            "{}{}",
+            candidate.removal.params, candidate.removal.return_type
+        ),
+        jni_symbol(class, &candidate.removal.method_name),
+    ]
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Which needles appear as C strings (printable-ASCII runs) in any
+/// native blob. Non-ASCII needles fall back to a byte substring
+/// search, since JNI names are UTF-8 C strings.
+fn native_trace_hits(blobs: &[&[u8]], needles: &HashSet<String>) -> HashSet<String> {
+    let mut hits: HashSet<String> = HashSet::new();
+    for blob in blobs {
+        let mut start: Option<usize> = None;
+        for (index, &byte) in blob.iter().enumerate().chain([(blob.len(), &0u8)]) {
+            if (0x20..=0x7e).contains(&byte) {
+                start.get_or_insert(index);
+            } else if let Some(begin) = start.take() {
+                if let Ok(run) = std::str::from_utf8(&blob[begin..index]) {
+                    if needles.contains(run) {
+                        hits.insert(run.to_string());
+                    }
+                }
+            }
+        }
+        for needle in needles {
+            if !needle.is_ascii() && contains_bytes(blob, needle.as_bytes()) {
+                hits.insert(needle.clone());
+            }
+        }
+    }
+    hits
+}
+
+/// Analyze all DEX files with the conservative (DEX-only) guards.
 pub fn analyze(dexes: &[DexFile]) -> OptimizePlan {
+    analyze_with(
+        dexes,
+        &AnalyzeContext {
+            level: OptimizeLevel::Conservative,
+            ..AnalyzeContext::default()
+        },
+    )
+}
+
+/// Analyze all DEX files and produce the plan for `context.level`.
+/// `Off` is not handled here; callers skip the pass entirely.
+pub fn analyze_with(dexes: &[DexFile], context: &AnalyzeContext) -> OptimizePlan {
+    let strict = context.level == OptimizeLevel::Strict;
     let hierarchy = ClassHierarchy::build(dexes);
     let mut kept: BTreeMap<&'static str, usize> = BTreeMap::new();
     let bump = |kept: &mut BTreeMap<&'static str, usize>, reason: &'static str| {
@@ -419,7 +552,7 @@ pub fn analyze(dexes: &[DexFile]) -> OptimizePlan {
                         match kind {
                             IndexKind::Method => {
                                 if let Some(key) = method_ref_key(dex, idx) {
-                                    if is_reflection_owner(&key.0) {
+                                    if is_reflection_owner(&key.0, strict) {
                                         reflection_classes.insert(class_descriptor.clone());
                                     }
                                     if native_methods_by_sig
@@ -493,6 +626,15 @@ pub fn analyze(dexes: &[DexFile]) -> OptimizePlan {
                         .collect()
                 })
                 .unwrap_or_default();
+            let class_annotated = dex
+                .annotations
+                .get(class_def_index)
+                .and_then(|d| d.as_ref())
+                .is_some_and(|d| {
+                    d.class_annotations
+                        .as_ref()
+                        .is_some_and(|set| !set.entries.is_empty())
+                });
 
             for method in data.direct_methods.iter().chain(&data.virtual_methods) {
                 if method.access_flags & ACC_PRIVATE == 0 {
@@ -536,6 +678,16 @@ pub fn analyze(dexes: &[DexFile]) -> OptimizePlan {
                     || const_strings.contains(slash_name(class_descriptor))
                 {
                     Some("class_name_string_constant")
+                } else if strict && context.manifest_strings.is_none() {
+                    Some("manifest_unscannable")
+                } else if strict && class_annotated {
+                    Some("annotated_class")
+                } else if strict && def.access_flags & 0x4000 != 0 {
+                    Some("enum_class")
+                } else if strict
+                    && const_strings.contains(&format!("{params}{return_type}"))
+                {
+                    Some("signature_string_constant")
                 } else {
                     None
                 };
@@ -561,11 +713,42 @@ pub fn analyze(dexes: &[DexFile]) -> OptimizePlan {
         }
     }
 
+    // Strict trace pruning: manifest / native-library name traces
+    // keep the method, and kept methods' references stay live for
+    // the fixpoint below.
+    let mut trace_kept: HashSet<MethodKey> = HashSet::new();
+    if strict && !candidates.is_empty() {
+        let manifest: HashSet<&str> = context
+            .manifest_strings
+            .unwrap_or_default()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let needles: HashSet<String> = candidates.iter().flat_map(trace_needles).collect();
+        let native_hits = native_trace_hits(context.native_blobs, &needles);
+        for candidate in &candidates {
+            let needles = trace_needles(candidate);
+            // Manifest names classes and callbacks, not JNI
+            // signatures or symbols: check the first five needles.
+            if needles[..5].iter().any(|n| manifest.contains(n.as_str())) {
+                trace_kept.insert(candidate.key);
+                bump(&mut kept, "manifest_trace");
+            } else if needles.iter().any(|n| native_hits.contains(n)) {
+                trace_kept.insert(candidate.key);
+                bump(&mut kept, "native_trace");
+            }
+        }
+    }
+
     // Reference pruning fixpoint: a candidate stays only if some
     // referrer outside the surviving candidate set references it
     // (owner must be hierarchy-related), or an external reference
     // (handle / call site / encoded value) names it.
-    let candidate_keys: HashSet<MethodKey> = candidates.iter().map(|c| c.key).collect();
+    let candidate_keys: HashSet<MethodKey> = candidates
+        .iter()
+        .map(|c| c.key)
+        .filter(|key| !trace_kept.contains(key))
+        .collect();
     let mut alive: HashSet<MethodKey> = candidate_keys.clone();
     loop {
         let mut pruned = Vec::new();
