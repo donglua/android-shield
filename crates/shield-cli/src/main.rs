@@ -25,8 +25,8 @@ use shield_dex::rules::R8Mapping;
 
 use config::{generated_config, Config, Scope, EXAMPLE_CONFIG};
 use pipeline::{
-    coverage_summary, inspect, mapping_text, protect, report_json, rules_summary, size_summary,
-    verify, ProtectOptions,
+    coverage_summary, inspect, mapping_text, optimize_summary, protect, report_json, rules_summary,
+    size_summary, verify, ProtectOptions,
 };
 
 const USAGE: &str = "\
@@ -58,6 +58,8 @@ protect options:
                            include; without --scope, switches to all)
   --exclude <glob>         Exclude rule, repeatable (always appends)
   --mode <mode>            Protection mode (overrides config)
+  --optimize <level>       Conservative pre-virtualization optimization:
+                           conservative (default) | off
   --r8-mapping <txt>       R8 mapping.txt for original-name rule matching
   --keystore <path>        JKS or PKCS#12 keystore (detected by content)
   --ks-pass <source>       Keystore password: env:VAR | file:PATH | pass:VALUE
@@ -169,6 +171,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "include",
     "exclude",
     "mode",
+    "optimize",
     "r8-mapping",
     "keystore",
     "ks-pass",
@@ -528,6 +531,10 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     config
         .apply_cli_overrides(opt(options, "mode"), cli_scope, &cli_include, &cli_exclude)
         .map_err(|e| e.to_string())?;
+    if let Some(level) = opt(options, "optimize") {
+        config.optimize =
+            shield_optimize::OptimizeLevel::parse(level).map_err(|e| e.to_string())?;
+    }
     let r8_mapping = match opt(options, "r8-mapping") {
         Some(path) => Some(R8Mapping::parse(&read_text(path)?).map_err(|e| e.to_string())?),
         None => None,
@@ -614,6 +621,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     let mut out = String::new();
     out.push_str(&rules_summary(&report));
     out.push_str(&coverage_summary(&report));
+    out.push_str(&optimize_summary(&report));
     for warning in &report.warnings {
         out.push_str(&format!("warning: {warning}\n"));
     }

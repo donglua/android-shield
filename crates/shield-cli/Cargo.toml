@@ -12,3 +12,4 @@ path = "src/main.rs"
 shield-apk = { path = "../shield-apk" }
 shield-core = { path = "../shield-core" }
 shield-dex = { path = "../shield-dex" }
+shield-optimize = { path = "../shield-optimize" }

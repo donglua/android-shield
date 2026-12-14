@@ -36,7 +36,8 @@ use shield_dex::extractor::{
 };
 use shield_dex::model::DexFile;
 use shield_dex::remap::{
-    bridge_symbol_additions_for, bridge_symbols_for, remap_dex, RemapError, RemapOutcome,
+    bridge_symbol_additions_for, bridge_symbols_for, remap_dex, remap_dex_dropping_strings,
+    RemapError, RemapOutcome, SymbolAdditions,
 };
 use shield_dex::rules::{
     check_dex_features, check_eligibility, check_invoke_super_interface,
@@ -46,6 +47,7 @@ use shield_dex::rules::{
 use shield_dex::shld_emit::emit_container;
 use shield_dex::stub::{generate_stub, StubSpec};
 use shield_dex::writer::write_dex;
+use shield_optimize::OptimizeLevel;
 
 use crate::config::{Config, Scope};
 
@@ -215,6 +217,34 @@ impl SizeBreakdown {
     }
 }
 
+/// One method removed by conservative optimization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedMethod {
+    pub dex_entry: String,
+    pub class_name: String,
+    pub method_name: String,
+    pub params: String,
+    pub return_type: String,
+    pub code_bytes: usize,
+}
+
+/// Conservative optimization accounting for a `protect` run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OptimizeReport {
+    /// `conservative` | `off`.
+    pub level: String,
+    pub removed_methods: Vec<RemovedMethod>,
+    pub removed_code_bytes: usize,
+    pub dropped_strings: usize,
+    pub dropped_string_bytes: usize,
+    /// String values present in more than one DEX (accounting
+    /// only; tables are already deduplicated within a DEX).
+    pub duplicate_string_values: usize,
+    pub hierarchy_classes: usize,
+    /// Private methods kept, by guard reason.
+    pub kept_reasons: Vec<(String, usize)>,
+}
+
 /// Outcome of a `protect` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtectReport {
@@ -247,6 +277,8 @@ pub struct ProtectReport {
     pub sizes: SizeBreakdown,
     /// Virtualization coverage accounting (see [`CoverageReport`]).
     pub coverage: CoverageReport,
+    /// Conservative optimization accounting (see [`OptimizeReport`]).
+    pub optimize: OptimizeReport,
 }
 
 /// Inputs to [`protect`].
@@ -607,15 +639,19 @@ pub fn protect(
             ..SizeBreakdown::default()
         },
         coverage: CoverageReport::default(),
+        optimize: OptimizeReport {
+            level: config.optimize.as_str().to_string(),
+            ..OptimizeReport::default()
+        },
     };
     if config.vmp_enabled
         && effective.missing_manifest_package
         && effective.rules.include.is_empty()
         && effective.rules.annotations.is_empty()
     {
-        report.warnings.push(
-            "manifest package could not be read; no methods selected".to_string(),
-        );
+        report
+            .warnings
+            .push("manifest package could not be read; no methods selected".to_string());
     }
 
     // Pass 1+2 per DEX: select, check eligibility, lower.
@@ -628,6 +664,76 @@ pub fn protect(
         let dex = DexFile::parse(&entry.data)
             .map_err(|e| message(format!("{name}: cannot parse DEX: {e}")))?;
         dex_files.push(dex);
+    }
+
+    // Conservative optimization before selection/virtualization:
+    // dead private methods and unreferenced strings are removed
+    // from the model; a DEX whose optimized form cannot be
+    // rewritten safely keeps its original bytes and plan entries
+    // for it are discarded with a warning.
+    let mut optimized_dex_bytes: Vec<Option<Vec<u8>>> = vec![None; dex_files.len()];
+    if config.optimize == OptimizeLevel::Conservative && !dex_files.is_empty() {
+        let plan = shield_optimize::analyze(&dex_files);
+        report.optimize.duplicate_string_values = plan.duplicate_string_values;
+        report.optimize.hierarchy_classes = plan.hierarchy_classes;
+        report.optimize.kept_reasons = plan
+            .kept_reasons
+            .iter()
+            .map(|(reason, count)| (reason.to_string(), *count))
+            .collect();
+        for (dex_index, dex_plan) in plan.per_dex.iter().enumerate() {
+            if dex_plan.removals.is_empty() && dex_plan.unreferenced_strings.is_empty() {
+                continue;
+            }
+            let dex_entry = &dex_names[dex_index];
+            if check_dex_features(&dex_files[dex_index]).is_err() {
+                report.warnings.push(format!(
+                    "{dex_entry}: skipped optimization, unsupported DEX feature"
+                ));
+                continue;
+            }
+            let mut candidate = dex_files[dex_index].clone();
+            shield_optimize::apply_removals(&mut candidate, &dex_plan.removals);
+            let drop: std::collections::BTreeSet<u32> =
+                dex_plan.unreferenced_strings.iter().copied().collect();
+            let candidate = if drop.is_empty() {
+                candidate
+            } else {
+                match remap_dex_dropping_strings(&candidate, &SymbolAdditions::default(), &drop) {
+                    Ok(outcome) => outcome.dex,
+                    Err(error) => {
+                        report.warnings.push(format!(
+                            "{dex_entry}: skipped optimization, string cleanup failed: {error}"
+                        ));
+                        continue;
+                    }
+                }
+            };
+            match write_dex(&candidate) {
+                Ok(bytes) => {
+                    optimized_dex_bytes[dex_index] = Some(bytes);
+                    dex_files[dex_index] = candidate;
+                    for removal in &dex_plan.removals {
+                        report.optimize.removed_code_bytes += removal.code_bytes;
+                        report.optimize.removed_methods.push(RemovedMethod {
+                            dex_entry: dex_entry.clone(),
+                            class_name: removal.class_name.clone(),
+                            method_name: removal.method_name.clone(),
+                            params: removal.params.clone(),
+                            return_type: removal.return_type.clone(),
+                            code_bytes: removal.code_bytes,
+                        });
+                    }
+                    report.optimize.dropped_strings += dex_plan.unreferenced_strings.len();
+                    report.optimize.dropped_string_bytes += dex_plan.unreferenced_string_bytes;
+                }
+                Err(error) => {
+                    report.warnings.push(format!(
+                        "{dex_entry}: skipped optimization, DEX serialization failed: {error}"
+                    ));
+                }
+            }
+        }
     }
 
     // Coverage accounting inputs: defined/selected counts per DEX.
@@ -1052,6 +1158,19 @@ pub fn protect(
         }
     }
 
+    // DEX files optimization rewrote but virtualization did not
+    // touch still ship in optimized form.
+    for (dex_index, bytes) in optimized_dex_bytes.iter().enumerate() {
+        let Some(bytes) = bytes else { continue };
+        let rewritten_by_stubs = report
+            .protected
+            .iter()
+            .any(|m| m.dex_entry == dex_names[dex_index]);
+        if !rewritten_by_stubs {
+            workspace.replace_entry(&dex_names[dex_index], bytes.clone())?;
+        }
+    }
+
     // Runtime injection points. Absent pieces are reported, never
     // silently assumed.
     if let Some(bridge_dex) = &options.bridge_dex {
@@ -1336,6 +1455,22 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
     )
 }
 
+/// One-line conservative-optimization summary for the console.
+pub fn optimize_summary(report: &ProtectReport) -> String {
+    let opt = &report.optimize;
+    if opt.level == "off" {
+        return "optimize: off\n".to_string();
+    }
+    format!(
+        "optimize: {} removed {} dead private method(s) ({} code), dropped {} unreferenced string(s) ({})\n",
+        opt.level,
+        opt.removed_methods.len(),
+        format_bytes(opt.removed_code_bytes as u64),
+        opt.dropped_strings,
+        format_bytes(opt.dropped_string_bytes as u64),
+    )
+}
+
 /// Attribute archive bytes to categories by compressed entry size.
 /// Overhead is the remainder (headers, alignment padding, signing
 /// block), so input and output growth is fully explained.
@@ -1533,6 +1668,40 @@ fn coverage_json(cov: &CoverageReport) -> String {
 }
 
 /// Render `report.json` for a protect run.
+fn optimize_json(opt: &OptimizeReport) -> String {
+    let removed: Vec<String> = opt
+        .removed_methods
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"dex\": \"{}\", \"class\": \"{}\", \"method\": \"{}\", \"params\": \"{}\", \"return\": \"{}\", \"code_bytes\": {}}}",
+                json_escape(&m.dex_entry),
+                json_escape(&m.class_name),
+                json_escape(&m.method_name),
+                json_escape(&m.params),
+                json_escape(&m.return_type),
+                m.code_bytes,
+            )
+        })
+        .collect();
+    let kept: Vec<String> = opt
+        .kept_reasons
+        .iter()
+        .map(|(reason, count)| format!("\"{}\": {}", json_escape(reason), count))
+        .collect();
+    format!(
+        "  \"optimize\": {{\"level\": \"{}\", \"removed_methods\": [{}], \"removed_code_bytes\": {}, \"dropped_strings\": {}, \"dropped_string_bytes\": {}, \"duplicate_string_values\": {}, \"hierarchy_classes\": {}, \"kept_reasons\": {{{}}}}},\n",
+        json_escape(&opt.level),
+        removed.join(", "),
+        opt.removed_code_bytes,
+        opt.dropped_strings,
+        opt.dropped_string_bytes,
+        opt.duplicate_string_values,
+        opt.hierarchy_classes,
+        kept.join(", "),
+    )
+}
+
 pub fn report_json(report: &ProtectReport) -> String {
     let mut out = String::from("{\n  \"protected\": [");
     for (i, method) in report.protected.iter().enumerate() {
@@ -1566,6 +1735,7 @@ pub fn report_json(report: &ProtectReport) -> String {
     }
     out.push_str("\n  ],\n");
     out.push_str(&coverage_json(&report.coverage));
+    out.push_str(&optimize_json(&report.optimize));
     out.push_str(&format!(
         "  \"rules_source\": \"{}\",\n  \"scope\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
         json_escape(&report.rules_source),
@@ -2437,13 +2607,15 @@ mod tests {
             native_libraries: Vec::new(),
             seed: Some(42),
         };
-        let (_signed, report) = protect(&fixture_apk_with_package("com.example"), &options).unwrap();
+        let (_signed, report) =
+            protect(&fixture_apk_with_package("com.example"), &options).unwrap();
         assert_eq!(report.protected.len(), 2);
         assert_eq!(report.rules_source, "default");
         assert_eq!(report.scope, "core");
         assert_eq!(report.include_rules, vec!["com.example.*#*(*)"]);
         assert!(report.exclude_rules.is_empty());
-        assert!(rules_summary(&report).contains("rules (default, scope=core): include [com.example.*#*(*)]"));
+        assert!(rules_summary(&report)
+            .contains("rules (default, scope=core): include [com.example.*#*(*)]"));
         assert!(report_json(&report).contains("\"rules_source\": \"default\""));
         assert!(report_json(&report).contains("\"scope\": \"core\""));
     }
@@ -2462,22 +2634,26 @@ mod tests {
 
         // Package drift warning when manifest package doesn't match com.example.Calc
         let default_cfg = Config::default();
-        let (_signed, drift_report) =
-            protect(&fixture_apk_with_package("com.other.pkg"), &make_opts(&default_cfg)).unwrap();
+        let (_signed, drift_report) = protect(
+            &fixture_apk_with_package("com.other.pkg"),
+            &make_opts(&default_cfg),
+        )
+        .unwrap();
         assert!(drift_report.protected.is_empty());
-        assert!(drift_report
-            .warnings
-            .iter()
-            .any(|w| w.contains("manifest package \"com.other.pkg\" matched 0 methods")
-                && w.contains("com.example (1)")));
+        assert!(drift_report.warnings.iter().any(|w| w
+            .contains("manifest package \"com.other.pkg\" matched 0 methods")
+            && w.contains("com.example (1)")));
 
         // scope=all with no rules selects com.example.Calc even with com.other.pkg manifest
         let mut all_cfg = Config::default();
         all_cfg
             .apply_cli_overrides(None, Some(Scope::All), &[], &[])
             .unwrap();
-        let (_signed, all_report) =
-            protect(&fixture_apk_with_package("com.other.pkg"), &make_opts(&all_cfg)).unwrap();
+        let (_signed, all_report) = protect(
+            &fixture_apk_with_package("com.other.pkg"),
+            &make_opts(&all_cfg),
+        )
+        .unwrap();
         assert_eq!(all_report.scope, "all");
         assert_eq!(all_report.protected.len(), 2);
 
@@ -2486,8 +2662,11 @@ mod tests {
             "version: 1\nvmp:\n  scope: all\n  rules:\n    include:\n      - com.example.Calc#*\n      - com.example.Ghost#*\n    exclude:\n      - com.example.MissingExclude#*\n",
         )
         .unwrap();
-        let (_signed, zero_report) =
-            protect(&fixture_apk_with_package("com.example"), &make_opts(&zero_cfg)).unwrap();
+        let (_signed, zero_report) = protect(
+            &fixture_apk_with_package("com.example"),
+            &make_opts(&zero_cfg),
+        )
+        .unwrap();
         assert_eq!(zero_report.protected.len(), 2);
         assert!(zero_report
             .warnings
@@ -2496,7 +2675,8 @@ mod tests {
         assert!(zero_report
             .warnings
             .iter()
-            .any(|w| w.contains("exclude rule \"com.example.MissingExclude#*(*)\" matched 0 methods")));
+            .any(|w| w
+                .contains("exclude rule \"com.example.MissingExclude#*(*)\" matched 0 methods")));
     }
 
     #[test]
@@ -2606,7 +2786,8 @@ mod tests {
         let file_size = data_off + data.len();
         let mut dex_bytes = vec![0u8; header_size];
         dex_bytes[..8].copy_from_slice(b"dex\n035\0");
-        let put_u32 = |b: &mut Vec<u8>, o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let put_u32 =
+            |b: &mut Vec<u8>, o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
         put_u32(&mut dex_bytes, 32, file_size as u32);
         put_u32(&mut dex_bytes, 36, header_size as u32);
         put_u32(&mut dex_bytes, 40, 0x1234_5678);
@@ -2710,6 +2891,61 @@ mod tests {
         .unwrap();
         assert_eq!(app_rep.protected.len(), 2);
         assert_eq!(app_rep.coverage.auto_excluded_methods, 0);
+    }
+
+    #[test]
+    fn optimize_removes_dead_private_method_and_off_keeps_it() {
+        // Fixture DEX with `twice` turned into an unreferenced
+        // private static method; `add` stays public and selected.
+        let mut dex = DexFile::parse(&fixture_dex()).unwrap();
+        let data = dex.class_data[0].as_mut().unwrap();
+        let mut twice = data.virtual_methods.remove(0);
+        twice.access_flags = 0x0002 | 0x0008; // private static
+        data.direct_methods.push(twice);
+        data.direct_methods.sort_by_key(|m| m.method_idx);
+        let dex_bytes = write_dex(&dex).unwrap();
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                [3, 0, 8, 0].repeat(16),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, dex_bytes),
+        ])
+        .unwrap();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+
+        for (optimize, expect_removed) in [("conservative", 1usize), ("off", 0usize)] {
+            let config = Config::parse(&format!(
+                "version: 1\noptimize: {optimize}\nvmp:\n  rules:\n    include:\n      - com.example.Calc#add(*)I\n"
+            ))
+            .unwrap();
+            let options = ProtectOptions {
+                config: &config,
+                r8_mapping: None,
+                signing_key: &key,
+                bridge_dex: None,
+                native_libraries: Vec::new(),
+                seed: Some(7),
+            };
+            let (signed, report) = protect(&apk, &options).unwrap();
+            assert_eq!(report.optimize.level, optimize);
+            assert_eq!(report.optimize.removed_methods.len(), expect_removed);
+            assert!(report_json(&report).contains("\"optimize\""));
+            assert!(optimize_summary(&report).contains("optimize:"));
+            let workspace = ApkWorkspace::load(&signed).unwrap();
+            let out_dex = DexFile::parse(&workspace.entry("classes.dex").unwrap().data).unwrap();
+            let defined: usize = out_dex
+                .class_data
+                .iter()
+                .flatten()
+                .map(|d| d.direct_methods.len() + d.virtual_methods.len())
+                .sum();
+            assert_eq!(defined, 2 - expect_removed);
+            if expect_removed == 1 {
+                assert_eq!(report.optimize.removed_methods[0].method_name, "twice");
+            }
+        }
     }
 
     #[test]

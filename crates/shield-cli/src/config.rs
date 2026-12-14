@@ -12,6 +12,7 @@ use std::fmt;
 
 use shield_apk::AbiFilter;
 use shield_dex::rules::{MethodPattern, RuleSet};
+use shield_optimize::OptimizeLevel;
 
 /// Protection scope controlling the default baseline and built-in
 /// `core` UI/generated-code auto-exclusions.
@@ -78,6 +79,9 @@ pub const EXAMPLE_CONFIG: &str = r#"# android-shield 配置示例
 version: 1
 mode: fast
 abiFilter: auto # auto | arm64-only
+# 保守优化（虚拟化前）：仅删除确定无引用且无反射痕迹的 private 方法，
+# 并清理未引用字符串；off 关闭。删除清单见 report.json 的 optimize 段。
+optimize: conservative # conservative | off
 
 vmp:
   enabled: true
@@ -109,7 +113,9 @@ pub fn generated_config(package: &str, subpackages: &[(String, usize)]) -> Strin
     if subpackages.is_empty() {
         out.push_str("# dex 中未发现该包名下的类，默认 scope: core 仍按 manifest 包名生效。\n");
     } else {
-        out.push_str("# dex 中该包名下的子包结构（类数；core 模式会自动排除 UI 继承树与生成代码）：\n");
+        out.push_str(
+            "# dex 中该包名下的子包结构（类数；core 模式会自动排除 UI 继承树与生成代码）：\n",
+        );
         for (segment, count) in subpackages {
             if segment.is_empty() {
                 out.push_str(&format!("#   {package}（包根类）：{count}\n"));
@@ -200,6 +206,8 @@ pub struct Config {
     /// Skip unsupported methods with a report entry instead of
     /// failing the whole run.
     pub skip_unsupported: bool,
+    /// Pre-virtualization conservative optimization level.
+    pub optimize: OptimizeLevel,
 }
 
 impl Default for Config {
@@ -212,6 +220,7 @@ impl Default for Config {
             rules: RuleSet::default(),
             rules_source: RulesSource::Default,
             skip_unsupported: true,
+            optimize: OptimizeLevel::Conservative,
         }
     }
 }
@@ -524,6 +533,10 @@ impl Config {
                     }
                     config.mode = mode.to_string();
                 }
+                "optimize" => {
+                    let value = as_scalar(node, *line, "optimize")?;
+                    config.optimize = OptimizeLevel::parse(value).map_err(|e| err(*line, e))?;
+                }
                 "abiFilter" => {
                     let value = as_scalar(node, *line, "abiFilter")?;
                     config.abi_filter = AbiFilter::parse(value)
@@ -591,6 +604,9 @@ mod tests {
 version: 1
 mode: fast
 abiFilter: auto # auto | arm64-only
+# 保守优化（虚拟化前）：仅删除确定无引用且无反射痕迹的 private 方法，
+# 并清理未引用字符串；off 关闭。删除清单见 report.json 的 optimize 段。
+optimize: conservative # conservative | off
 
 vmp:
   enabled: true
@@ -612,6 +628,7 @@ vmp:
         assert_eq!(config.abi_filter, AbiFilter::Auto);
         assert!(config.vmp_enabled);
         assert!(config.skip_unsupported);
+        assert_eq!(config.optimize, OptimizeLevel::Conservative);
         assert_eq!(config.rules.annotations, vec!["com.example.VmpProtect"]);
         assert_eq!(config.rules.include.len(), 2);
         assert_eq!(config.rules.exclude.len(), 1);
@@ -767,7 +784,10 @@ vmp:
             .unwrap();
         assert_eq!(config.rules_source, RulesSource::Cli);
         assert_eq!(config.rules.exclude.len(), 2);
-        assert_eq!(config.rules.exclude[0].class_pattern, "com.example.risk.HotLoop");
+        assert_eq!(
+            config.rules.exclude[0].class_pattern,
+            "com.example.risk.HotLoop"
+        );
         assert_eq!(config.rules.exclude[1].class_pattern, "com.example.Hot");
 
         assert!(config
