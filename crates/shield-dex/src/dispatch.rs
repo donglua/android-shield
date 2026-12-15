@@ -27,11 +27,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::header::NO_INDEX;
 use crate::model::DexFile;
 
+const ACC_PUBLIC: u32 = 0x0001;
 const ACC_PRIVATE: u32 = 0x0002;
+const ACC_PROTECTED: u32 = 0x0004;
 const ACC_STATIC: u32 = 0x0008;
 const ACC_FINAL: u32 = 0x0010;
 const ACC_INTERFACE: u32 = 0x0200;
 const ACC_ABSTRACT: u32 = 0x0400;
+
+fn package_of(descriptor: &str) -> &str {
+    match descriptor.rfind('/') {
+        Some(pos) => &descriptor[..pos],
+        None => "",
+    }
+}
 
 /// One concrete receiver class and the protected method it
 /// dispatches to.
@@ -336,6 +345,10 @@ impl ClosedWorldIndex {
             .as_ref()
             .is_some_and(|(_, method)| method.access_flags & ACC_FINAL != 0);
         let is_final_monomorphic = exact_owner_vmp_id.is_some() && (owner_final || method_final);
+        let pkg_private_owner = exact.as_ref().and_then(|(declaring, method)| {
+            ((method.access_flags & (ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE)) == 0)
+                .then_some(declaring.as_str())
+        });
 
         let mut entries = Vec::new();
         if !is_final_monomorphic {
@@ -343,6 +356,15 @@ impl ClosedWorldIndex {
                 let Some((declaring, _)) = self.resolve_for_receiver(&receiver, name, proto) else {
                     continue;
                 };
+                if let Some(base_decl) = pkg_private_owner {
+                    if declaring != base_decl && package_of(&declaring) != package_of(base_decl) {
+                        // A cross-package subclass method with the same
+                        // signature does not override a package-private
+                        // base method; omit it so runtime falls back
+                        // to JNI rather than misdispatching.
+                        continue;
+                    }
+                }
                 // A non-virtualized override is absent on
                 // purpose: protected_id misses and the receiver
                 // stays out of the map.
@@ -737,6 +759,46 @@ mod tests {
                 target_vmp_id: 7,
             }]
         );
+    }
+
+    #[test]
+    fn cross_package_package_private_not_overridden_by_other_package_subclass() {
+        let dex = dex_with(vec![
+            class(
+                "La/Base;",
+                PUBLIC,
+                Some("Ljava/lang/Object;"),
+                vec![("m", "()I", 0)], // package-private
+            ),
+            class(
+                "La/SamePkgSub;",
+                PUBLIC,
+                Some("La/Base;"),
+                vec![("m", "()I", PUBLIC)],
+            ),
+            class(
+                "Lb/OtherPkgSub;",
+                PUBLIC,
+                Some("La/Base;"),
+                vec![("m", "()I", PUBLIC)],
+            ),
+            class("Lb/OtherPkgInherit;", PUBLIC, Some("La/Base;"), vec![]),
+        ]);
+        let mut world = ClosedWorldIndex::new(&[&dex]);
+        world.register_protected("La/Base;", "m", "()I", 1);
+        world.register_protected("La/SamePkgSub;", "m", "()I", 2);
+        world.register_protected("Lb/OtherPkgSub;", "m", "()I", 3);
+
+        let slice = world.resolve_dispatch("La/Base;", "m", "()I").unwrap();
+        let mapped: BTreeMap<&str, u32> = slice
+            .entries
+            .iter()
+            .map(|e| (e.receiver_descriptor.as_str(), e.target_vmp_id))
+            .collect();
+        assert_eq!(mapped.get("La/Base;"), Some(&1));
+        assert_eq!(mapped.get("La/SamePkgSub;"), Some(&2));
+        assert_eq!(mapped.get("Lb/OtherPkgInherit;"), Some(&1));
+        assert!(!mapped.contains_key("Lb/OtherPkgSub;"));
     }
 
     #[test]
