@@ -211,6 +211,9 @@ pub struct CoverageReport {
     /// exclusion (see [`DexCoverage::hotpath_excluded_methods`];
     /// subset of `not_selected_methods`).
     pub hotpath_excluded_methods: usize,
+    /// Up to 20 `class#method(params)return` examples of
+    /// hot-path exclusions across all DEX files, for audit.
+    pub hotpath_examples: Vec<String>,
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion (subset of `not_selected_methods`).
     pub auto_excluded_methods: usize,
@@ -998,6 +1001,7 @@ pub fn protect(
     let mut dex_compose_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_flutter_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_hotpath_excluded: Vec<usize> = vec![0; dex_files.len()];
+    let mut hotpath_examples: Vec<String> = Vec::new();
     let mut dex_auto_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_framework: Vec<usize> = vec![0; dex_files.len()];
     let mut total_include_hits = vec![0usize; effective.rules.include.len()];
@@ -1033,6 +1037,11 @@ pub fn protect(
             dex_compose_excluded[dex_index] = outcome.compose_excluded;
             dex_flutter_excluded[dex_index] = outcome.flutter_excluded;
             dex_hotpath_excluded[dex_index] = outcome.hotpath_excluded;
+            for example in &outcome.hotpath_examples {
+                if hotpath_examples.len() < 20 {
+                    hotpath_examples.push(example.clone());
+                }
+            }
             dex_auto_excluded[dex_index] = outcome.auto_excluded;
             dex_framework[dex_index] = outcome.framework_methods;
             for (slot, count) in total_include_hits
@@ -1740,6 +1749,7 @@ pub fn protect(
             compose_excluded: &dex_compose_excluded,
             flutter_excluded: &dex_flutter_excluded,
             hotpath_excluded: &dex_hotpath_excluded,
+            hotpath_examples: &hotpath_examples,
             auto_excluded: &dex_auto_excluded,
             framework: &dex_framework,
         },
@@ -1787,6 +1797,7 @@ struct DexCounts<'a> {
     compose_excluded: &'a [usize],
     flutter_excluded: &'a [usize],
     hotpath_excluded: &'a [usize],
+    hotpath_examples: &'a [String],
     auto_excluded: &'a [usize],
     framework: &'a [usize],
 }
@@ -1893,6 +1904,7 @@ fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> CoverageRep
         compose_excluded_methods: per_dex.iter().map(|d| d.compose_excluded_methods).sum(),
         flutter_excluded_methods: per_dex.iter().map(|d| d.flutter_excluded_methods).sum(),
         hotpath_excluded_methods: per_dex.iter().map(|d| d.hotpath_excluded_methods).sum(),
+        hotpath_examples: counts.hotpath_examples.to_vec(),
         auto_excluded_methods: per_dex.iter().map(|d| d.auto_excluded_methods).sum(),
         extracted_methods: per_dex.iter().map(|d| d.extracted_methods).sum(),
         plaintext_methods: per_dex.iter().map(|d| d.plaintext_methods).sum(),
@@ -2183,7 +2195,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
         })
         .collect();
     format!(
-        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"hotpath_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
+        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"hotpath_excluded_methods\": {}, \"hotpath_examples\": [{}], \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
         cov.total_methods,
         cov.selected_methods,
         cov.protected_methods,
@@ -2193,6 +2205,11 @@ fn coverage_json(cov: &CoverageReport) -> String {
         cov.compose_excluded_methods,
         cov.flutter_excluded_methods,
         cov.hotpath_excluded_methods,
+        cov.hotpath_examples
+            .iter()
+            .map(|e| format!("\"{}\"", json_escape(e)))
+            .collect::<Vec<_>>()
+            .join(", "),
         cov.auto_excluded_methods,
         cov.extracted_methods,
         cov.plaintext_methods,

@@ -1025,6 +1025,10 @@ pub fn is_flutter_excluded(
 /// reference graph instead of by name.
 pub const CONSTRAINT_LAYOUT_PACKAGE_PREFIX: &str = "androidx.constraintlayout.";
 
+/// Maximum hot-path exclusion examples carried into coverage
+/// reporting for audit.
+pub const HOTPATH_EXAMPLE_LIMIT: usize = 20;
+
 /// Maximum reference-graph depth followed from a
 /// [`CONSTRAINT_LAYOUT_PACKAGE_PREFIX`] seed class. The solver
 /// graph (widget container, widgets, anchors, linear system,
@@ -1826,6 +1830,11 @@ pub struct SelectionOutcome {
     /// framework bucket; the UI entry points are own code kept
     /// plain.
     pub hotpath_excluded: usize,
+    /// Up to [`HOTPATH_EXAMPLE_LIMIT`] `class#method(params)return`
+    /// examples of hot-path exclusions, in DEX order, so the
+    /// exclusion set is auditable from `report.json` without
+    /// listing every solver/adapter method.
+    pub hotpath_examples: Vec<String>,
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion.
     pub auto_excluded: usize,
@@ -1992,6 +2001,7 @@ pub fn select_methods_with_indexes(
     let mut compose_excluded = 0usize;
     let mut flutter_excluded = 0usize;
     let mut hotpath_excluded = 0usize;
+    let mut hotpath_examples: Vec<String> = Vec::new();
     let mut auto_excluded = 0usize;
     let mut framework_methods = 0usize;
     let mut include_hits = vec![0usize; rules.include.len()];
@@ -2157,6 +2167,10 @@ pub fn select_methods_with_indexes(
                 return_type,
             ) {
                 hotpath_excluded += 1;
+                if hotpath_examples.len() < HOTPATH_EXAMPLE_LIMIT {
+                    hotpath_examples
+                        .push(format!("{class_name}#{method_name}{params}{return_type}"));
+                }
                 continue;
             }
             if !via_annotation
@@ -2185,6 +2199,7 @@ pub fn select_methods_with_indexes(
         compose_excluded,
         flutter_excluded,
         hotpath_excluded,
+        hotpath_examples,
         auto_excluded,
         framework_methods,
         include_hits,
@@ -4151,6 +4166,12 @@ com.example.Unrenamed -> com.example.Unrenamed:
         let rules = RuleSet::parse(&[], &["*"], &[]).unwrap();
         let outcome = select_methods_with_stats(&dex, &rules, None);
         assert_eq!(outcome.hotpath_excluded, 29);
+        // Audit examples are capped and carry signatures.
+        assert_eq!(outcome.hotpath_examples.len(), HOTPATH_EXAMPLE_LIMIT);
+        assert!(outcome
+            .hotpath_examples
+            .iter()
+            .any(|e| e == "com.example.MyView#onMeasure(II)V"));
         assert_eq!(outcome.framework_methods, 0);
         let selected: Vec<String> = outcome
             .selected
@@ -4204,5 +4225,38 @@ com.example.Unrenamed -> com.example.Unrenamed:
         assert_eq!(outcome.framework_methods, 2);
         assert_eq!(outcome.selected.len(), 1);
         assert_eq!(outcome.selected[0].class_name, "com.example.Business");
+    }
+
+    #[test]
+    fn r8_mapping_original_name_excludes_renamed_solver() {
+        // With mapping.txt supplied, a solver class renamed out
+        // of androidx.* is excluded by its original name even
+        // without any ConstraintLayout widget seed in the DEX.
+        let dex = synthetic_dex(vec![
+            syn_class(
+                "Ls1/a;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("solve", "()", "V")],
+            ),
+            syn_class(
+                "Lcom/example/Business;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("run", "()", "V")],
+            ),
+        ]);
+        let mapping = R8Mapping::parse(
+            "androidx.constraintlayout.solver.widgets.ConstraintWidget -> s1.a:\n",
+        )
+        .unwrap();
+        let rules = RuleSet::parse(&[], &["*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, Some(&mapping));
+        assert_eq!(outcome.androidx_excluded, 1);
+        assert_eq!(outcome.framework_methods, 1);
+        assert_eq!(outcome.selected.len(), 1);
+        assert_eq!(outcome.selected[0].class_name, "com.example.Business");
+        // Without the mapping the same class is selectable: the
+        // name alone carries no library signal.
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert_eq!(outcome.selected.len(), 2);
     }
 }
