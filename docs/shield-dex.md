@@ -49,7 +49,7 @@ crates/shield-dex/src/
 | **map 段连续性** | `map_list` 每个段的全部条目必须在文件内形成一段连续区间：ART 校验器自段偏移起逐条顺序走读，段间交错（如 `annotation_set_ref_list` 与 `annotations_directory_item` 按类交替、`debug_info_item` 与 `code_item` 按方法交替）会使走读错位并拒绝整个 DEX | `writer.rs` 按段分批写出：全部 ref list 一段、全部 directory 一段、全部 debug item 一段、全部 code item 一段，其余段同理 |
 | **段边界对齐** | `code_item`、`type_list`、`annotation_set_item`、`annotation_set_ref_list`、`annotations_directory_item`、`call_site_ids`、`method_handles` 必须 4 字节对齐；`string_data_item`、`class_data_item`、`debug_info_item`、`annotation_item`、`encoded_array_item` 为 1 字节对齐 | `writer.rs` 按段类型统一补齐 `0x00` 对齐填充 |
 | **`code_item.tries` 对齐** | 当 `tries_size` 大于 `0` 且 `insns_size` 为奇数时，`insns[]` 与 `tries[]` 之间必须插入 2 字节 `0x0000` padding | 根据 `(insns_size & 1) != 0` 自动补齐 |
-| **64K 索引容量与 `21c` 约束** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不超过 `65535`；同时 `string_ids` 重排后不得导致任意未修改方法内 `21c` 格式 `const-string` 的目标索引达到或超过 `65536` | Pass 1 按目标 DEX 实际待保护方法所需的 `exec*`/装箱入口精确预检（只注入用到的桥接符号，已有引用去重共享），超限时跳过该 DEX 并在 `report.json` 告警中给出溢出表与计数；emit 前再以真实重映射预检兜底（含 `21c` 约束），溢出的 DEX 整包跳过、其余 DEX 继续，不整包失败 |
+| **64K 索引容量与 `21c` 约束** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不超过 `65535`；同时 `string_ids` 重排后不得导致任意未修改方法内 `21c` 格式 `const-string` 的目标索引达到或超过 `65536` | Pass 1 按目标 DEX 实际待保护方法所需的 `exec*`/装箱入口精确预检（只注入用到的桥接符号，已有引用去重共享），超限时跳过该 DEX 并在 `report.json` 告警中给出溢出表与计数；emit 前再以真实重映射预检兜底（含 `21c` 约束）；预检溢出时先回收虚拟化后无引用的字符串（仅被待虚拟化方法代码引用的字符串随 Stub 替换失去引用、其值由 payload 携带，删除后保留方法的 `const-string` 索引整体下移）并重试一次，仍溢出才整 DEX 跳过、其余 DEX 继续，不整包失败 |
 | **DEX v39+ 隐藏 API 段** | `TYPE_HIDDENAPI_CLASS_DATA_ITEM (0xF000)` 内部标志位顺序与 `class_data_item` 的字段/方法顺序严格绑定 | 一期不重排：检测到 `0xF000`（或任何未建模的 map section、标识符字符串含未配对代理）时整 DEX 安全降级跳过并在报告中记 `UNSUPPORTED_DEX_FEATURE`，避免标志位错位或段被静默丢弃 |
 
 ## 3. 全 DEX 索引重映射清单（`remap.rs`）
@@ -112,7 +112,7 @@ crates/shield-dex/src/
 | `INVOKE_SUPER_INTERFACE_DEFAULT` | `invoke-super` 目标声明类为接口 | 规避 Java 8 接口默认方法分派边界 |
 | `STRING_INIT_UNPAIRABLE` | `new-instance Ljava/lang/String;` 与构造调用跨分支合并，无法静态确定唯一配对路径 | 防止 ART 6.0+ 对 `String` 调用 `AllocObject` 异常 |
 | `AMBIGUOUS_ZERO_TYPE` | 极少数混淆手写字节码中 `const/4 0` 槽位在标量与引用语义间无法唯一消歧 | 防止 JNI `IsSameObject` / `DeleteLocalRef` 误操作标量 |
-| `DEX_INDEX_OVERFLOW` | 源 DEX 新增按需 Stub 引用后，`type`/`proto`/`field`/`method` 任一表超过 `65535`，或 `string_ids` 重排使任一现有 `21c` `const-string` 索引达到 `65536` | 避免写回触发 64K 溢出或破坏未改写方法偏移 |
+| `DEX_INDEX_OVERFLOW` | 源 DEX 新增按需 Stub 引用后，`type`/`proto`/`field`/`method` 任一表超过 `65535`，或回收虚拟化后无引用的字符串后 `string_ids` 重排仍使保留方法的 `21c` `const-string` 索引达到 `65536` | 避免写回触发 64K 溢出或破坏未改写方法偏移 |
 | `UNSUPPORTED_DEX_FEATURE` | DEX 版本为 v41 多容器格式，或含暂未启用重排的 `0xF000` 段、未建模的 map section、标识符未配对代理 | 保障写回产物 100% 合法 |
 
 > **同步方法标志保留**：方法级 `ACC_SYNCHRONIZED` / `ACC_DECLARED_SYNCHRONIZED` 完整保留在 `class_data_item` 上，由 ART 在进出 Stub 时自动完成锁获取与释放。
