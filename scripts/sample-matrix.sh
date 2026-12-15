@@ -205,7 +205,9 @@ for line in open(results_path):
                     "skipped_methods", "not_selected_methods",
                     "androidx_excluded_methods",
                     "compose_excluded_methods", "flutter_excluded_methods",
-                    "auto_excluded_methods"):
+                    "auto_excluded_methods", "framework_methods",
+                    "own_methods", "own_virtualized_methods",
+                    "own_extracted_methods", "own_plaintext_methods"):
             totals[key] += cov.get(key, 0)
         for entry in cov.get("skip_reasons", []):
             reason_totals[entry.get("reason", "?")] += entry.get("count", 0)
@@ -229,7 +231,12 @@ for row in rows:
     print(f"{row['sample']:<40} {row['protect']:<8} {row['verify']:<7} {virt:<16} "
           f"{cov.get('skipped_methods', '-'):<8} {cov.get('androidx_excluded_methods', '-'):<13} {cov.get('compose_excluded_methods', '-'):<12} {cov.get('flutter_excluded_methods', '-'):<12} {cov.get('auto_excluded_methods', '-'):<10} {reasons}")
 print("-" * 143)
-print(f"TOTAL {len(rows)} samples: virtualized {totals['protected_methods']}/{totals['total_methods']} "
+print(f"TOTAL {len(rows)} samples: framework excluded {totals['framework_methods']}, "
+      f"own virtualized {totals['own_virtualized_methods']}/{totals['own_methods']} "
+      f"({pct(totals['own_virtualized_methods'], totals['own_methods']):.1f}% of own), "
+      f"own plaintext {totals['own_plaintext_methods']} "
+      f"({pct(totals['own_plaintext_methods'], totals['own_methods']):.1f}% of own), "
+      f"own extracted {totals['own_extracted_methods']}; virtualized {totals['protected_methods']}/{totals['total_methods']} "
       f"({pct(totals['protected_methods'], totals['total_methods']):.1f}% of total, "
       f"{pct(totals['protected_methods'], totals['selected_methods']):.1f}% of {totals['selected_methods']} selected), "
       f"skipped {totals['skipped_methods']}, not selected {totals['not_selected_methods']} "
@@ -243,6 +250,8 @@ summary = {
     "totals": dict(totals),
     "protected_percent_of_total": round(pct(totals["protected_methods"], totals["total_methods"]), 2),
     "protected_percent_of_selected": round(pct(totals["protected_methods"], totals["selected_methods"]), 2),
+    "own_virtualized_percent_of_own": round(pct(totals["own_virtualized_methods"], totals["own_methods"]), 2),
+    "own_plaintext_percent_of_own": round(pct(totals["own_plaintext_methods"], totals["own_methods"]), 2),
     "skip_reasons": [{"reason": r, "count": c} for r, c in reason_totals.most_common()],
 }
 json.dump(summary, open(summary_path, "w"), indent=2)

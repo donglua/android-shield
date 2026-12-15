@@ -1031,6 +1031,13 @@ pub struct SelectionOutcome {
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion.
     pub auto_excluded: usize,
+    /// All defined methods classified as built-in framework code
+    /// (runtime bridge, AndroidX, Compose, Flutter/plugin glue),
+    /// whether or not any rule matched them. This is the
+    /// framework bucket of coverage accounting: it is excluded
+    /// from the own-code denominator so framework volume cannot
+    /// inflate or deflate the own-code virtualization share.
+    pub framework_methods: usize,
     /// Hit count per `rules.include` entry (candidate methods matched).
     pub include_hits: Vec<usize>,
     /// Hit count per `rules.exclude` entry (candidate methods matched).
@@ -1159,6 +1166,7 @@ pub fn select_methods_with_options(
     let mut compose_excluded = 0usize;
     let mut flutter_excluded = 0usize;
     let mut auto_excluded = 0usize;
+    let mut framework_methods = 0usize;
     let mut include_hits = vec![0usize; rules.include.len()];
     let mut exclude_hits = vec![0usize; rules.exclude.len()];
     for (class_def_index, class_def) in dex.class_defs.iter().enumerate() {
@@ -1180,9 +1188,6 @@ pub fn select_methods_with_options(
             .map(|m| (true, m))
             .chain(data.virtual_methods.iter().map(|m| (false, m)))
         {
-            if runtime_class {
-                continue;
-            }
             let Some(method_id) = dex.methods.get(method.method_idx as usize) else {
                 continue;
             };
@@ -1210,6 +1215,27 @@ pub fn select_methods_with_options(
                 continue;
             }
             params.push(')');
+
+            // Framework bucket: every defined method of built-in
+            // framework code, matched by rules or not.
+            let framework = runtime_class
+                || is_androidx_class_name(&class_name)
+                || original_class
+                    .as_deref()
+                    .is_some_and(is_androidx_class_name)
+                || is_compose_method(
+                    &class_name,
+                    &params,
+                    composable_hits.contains(&method.method_idx),
+                )
+                || original_class.as_deref().is_some_and(is_compose_class_name)
+                || is_flutter_excluded(&class_name, original_class.as_deref(), flutter_exclude);
+            if framework {
+                framework_methods += 1;
+            }
+            if runtime_class {
+                continue;
+            }
 
             // Candidate name tuples: DEX names first, then original
             // names recovered through the R8 mapping.
@@ -1321,6 +1347,7 @@ pub fn select_methods_with_options(
         compose_excluded,
         flutter_excluded,
         auto_excluded,
+        framework_methods,
         include_hits,
         exclude_hits,
         annotation_rule_hits,
@@ -2629,6 +2656,13 @@ com.example.Unrenamed -> com.example.Unrenamed:
         let outcome = select_methods_with_stats(&dex, &rules, None);
         assert!(outcome.selected.is_empty());
         assert_eq!(outcome.androidx_excluded, 2);
+        // Framework bucket counts every defined framework method,
+        // including ones no rule matched or the user excluded.
+        assert_eq!(outcome.framework_methods, 3);
+        let rules = RuleSet::parse(&[], &["com.example.*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert_eq!(outcome.androidx_excluded, 0);
+        assert_eq!(outcome.framework_methods, 3);
     }
 
     /// Append a type descriptor to a fixture DEX, returning its

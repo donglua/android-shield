@@ -148,6 +148,23 @@ pub struct DexCoverage {
     /// DEX entry. `protected + extracted + plaintext` partitions
     /// `total_methods`.
     pub plaintext_methods: usize,
+    /// All defined methods classified as built-in framework code
+    /// (runtime bridge, AndroidX, Compose, Flutter/plugin glue),
+    /// matched by rules or not: the framework bucket. Framework
+    /// volume is kept out of the own-code denominator below.
+    pub framework_methods: usize,
+    /// Non-framework defined methods (`total - framework`).
+    pub own_methods: usize,
+    /// Own methods actually virtualized (framework code is never
+    /// virtualized, so this equals `protected_methods`).
+    pub own_virtualized_methods: usize,
+    /// Own non-virtualized methods inside extracted encrypted DEX
+    /// sections.
+    pub own_extracted_methods: usize,
+    /// Own non-virtualized methods remaining in plain DEX
+    /// entries. `framework + own_virtualized + own_extracted +
+    /// own_plaintext = total`.
+    pub own_plaintext_methods: usize,
 }
 
 /// Skip-reason tally with locating examples (signatures stay in
@@ -189,6 +206,19 @@ pub struct CoverageReport {
     pub extracted_methods: usize,
     /// Non-virtualized methods remaining in plain DEX entries.
     pub plaintext_methods: usize,
+    /// Framework bucket: all defined built-in framework methods
+    /// (see [`DexCoverage::framework_methods`]).
+    pub framework_methods: usize,
+    /// Own-code denominator: `total - framework`.
+    pub own_methods: usize,
+    /// Own methods actually virtualized.
+    pub own_virtualized_methods: usize,
+    /// Own non-virtualized methods in extracted encrypted DEX.
+    pub own_extracted_methods: usize,
+    /// Own non-virtualized methods remaining plaintext. This,
+    /// not the whole-package plaintext share, is the residual
+    /// exposure of the application's own code.
+    pub own_plaintext_methods: usize,
     /// Skip reasons sorted by count descending, then name.
     pub skip_reasons: Vec<SkipReasonCount>,
     pub per_dex: Vec<DexCoverage>,
@@ -211,6 +241,14 @@ impl CoverageReport {
     /// Plaintext DEX share of all defined methods, in percent.
     pub fn plaintext_percent_of_total(&self) -> f64 {
         percent(self.plaintext_methods, self.total_methods)
+    }
+    /// Own virtualized share of own (non-framework) methods.
+    pub fn own_virtualized_percent_of_own(&self) -> f64 {
+        percent(self.own_virtualized_methods, self.own_methods)
+    }
+    /// Own plaintext share of own (non-framework) methods.
+    pub fn own_plaintext_percent_of_own(&self) -> f64 {
+        percent(self.own_plaintext_methods, self.own_methods)
     }
 }
 
@@ -952,6 +990,7 @@ pub fn protect(
     let mut dex_compose_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_flutter_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_auto_excluded: Vec<usize> = vec![0; dex_files.len()];
+    let mut dex_framework: Vec<usize> = vec![0; dex_files.len()];
     let mut total_include_hits = vec![0usize; effective.rules.include.len()];
     let mut total_exclude_hits = vec![0usize; effective.rules.exclude.len()];
     let mut total_annotation_hits = vec![0usize; effective.rules.annotations.len()];
@@ -980,6 +1019,7 @@ pub fn protect(
             dex_compose_excluded[dex_index] = outcome.compose_excluded;
             dex_flutter_excluded[dex_index] = outcome.flutter_excluded;
             dex_auto_excluded[dex_index] = outcome.auto_excluded;
+            dex_framework[dex_index] = outcome.framework_methods;
             for (slot, count) in total_include_hits
                 .iter_mut()
                 .zip(outcome.include_hits.iter())
@@ -1643,6 +1683,7 @@ pub fn protect(
             compose_excluded: &dex_compose_excluded,
             flutter_excluded: &dex_flutter_excluded,
             auto_excluded: &dex_auto_excluded,
+            framework: &dex_framework,
         },
         &report,
     );
@@ -1688,6 +1729,7 @@ struct DexCounts<'a> {
     compose_excluded: &'a [usize],
     flutter_excluded: &'a [usize],
     auto_excluded: &'a [usize],
+    framework: &'a [usize],
 }
 
 /// Tally final protected/skipped lists into coverage accounting.
@@ -1722,6 +1764,11 @@ fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> CoverageRep
                 .any(|extracted| &extracted.dex_entry == name),
             extracted_methods: 0,
             plaintext_methods: 0,
+            framework_methods: counts.framework.get(i).copied().unwrap_or(0),
+            own_methods: 0,
+            own_virtualized_methods: 0,
+            own_extracted_methods: 0,
+            own_plaintext_methods: 0,
         })
         .collect();
     for dex in &mut per_dex {
@@ -1736,6 +1783,22 @@ fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> CoverageRep
         } else {
             dex.plaintext_methods = non_virtualized;
         }
+        // Three-bucket accounting: framework excluded / own
+        // virtualized / own plaintext (own extracted reported
+        // alongside when dexEncrypt is on).
+        dex.framework_methods = dex.framework_methods.min(dex.total_methods);
+        dex.own_methods = dex.total_methods - dex.framework_methods;
+        dex.own_virtualized_methods = dex.protected_methods.min(dex.own_methods);
+        dex.own_extracted_methods = if dex.extracted_dex {
+            dex.extracted_methods
+                .saturating_sub(dex.framework_methods)
+                .min(dex.own_methods - dex.own_virtualized_methods)
+        } else {
+            0
+        };
+        dex.own_plaintext_methods = dex
+            .own_methods
+            .saturating_sub(dex.own_virtualized_methods + dex.own_extracted_methods);
     }
     let mut reasons: Vec<SkipReasonCount> = Vec::new();
     for method in &report.skipped {
@@ -1772,6 +1835,11 @@ fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> CoverageRep
         auto_excluded_methods: per_dex.iter().map(|d| d.auto_excluded_methods).sum(),
         extracted_methods: per_dex.iter().map(|d| d.extracted_methods).sum(),
         plaintext_methods: per_dex.iter().map(|d| d.plaintext_methods).sum(),
+        framework_methods: per_dex.iter().map(|d| d.framework_methods).sum(),
+        own_methods: per_dex.iter().map(|d| d.own_methods).sum(),
+        own_virtualized_methods: per_dex.iter().map(|d| d.own_virtualized_methods).sum(),
+        own_extracted_methods: per_dex.iter().map(|d| d.own_extracted_methods).sum(),
+        own_plaintext_methods: per_dex.iter().map(|d| d.own_plaintext_methods).sum(),
         skip_reasons: reasons,
         per_dex,
     }
@@ -1809,7 +1877,14 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         .map(|r| format!("{} {}", r.reason, r.count))
         .collect();
     format!(
-        "coverage: virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), extracted {} ({:.1}%), plaintext {} ({:.1}%), skipped {}, not selected {} (androidx excluded {}, compose excluded {}, flutter excluded {}, auto excluded {}){}\n",
+        "coverage: framework excluded {}, own virtualized {}/{} ({:.1}% of own), own plaintext {} ({:.1}% of own), own extracted {}; virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), extracted {} ({:.1}%), plaintext {} ({:.1}%), skipped {}, not selected {} (androidx excluded {}, compose excluded {}, flutter excluded {}, auto excluded {}){}\n",
+        cov.framework_methods,
+        cov.own_virtualized_methods,
+        cov.own_methods,
+        cov.own_virtualized_percent_of_own(),
+        cov.own_plaintext_methods,
+        cov.own_plaintext_percent_of_own(),
+        cov.own_extracted_methods,
         cov.protected_methods,
         cov.total_methods,
         cov.protected_percent_of_total(),
@@ -2017,7 +2092,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
+                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
                 json_escape(&d.dex_entry),
                 d.total_methods,
                 d.selected_methods,
@@ -2031,6 +2106,13 @@ fn coverage_json(cov: &CoverageReport) -> String {
                 d.extracted_dex,
                 d.extracted_methods,
                 d.plaintext_methods,
+                d.framework_methods,
+                d.own_methods,
+                d.own_virtualized_methods,
+                d.own_extracted_methods,
+                d.own_plaintext_methods,
+                percent(d.own_virtualized_methods, d.own_methods),
+                percent(d.own_plaintext_methods, d.own_methods),
                 percent(d.protected_methods, d.total_methods),
                 percent(d.extracted_methods, d.total_methods),
                 percent(d.plaintext_methods, d.total_methods),
@@ -2038,7 +2120,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
         })
         .collect();
     format!(
-        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
+        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
         cov.total_methods,
         cov.selected_methods,
         cov.protected_methods,
@@ -2050,6 +2132,13 @@ fn coverage_json(cov: &CoverageReport) -> String {
         cov.auto_excluded_methods,
         cov.extracted_methods,
         cov.plaintext_methods,
+        cov.framework_methods,
+        cov.own_methods,
+        cov.own_virtualized_methods,
+        cov.own_extracted_methods,
+        cov.own_plaintext_methods,
+        cov.own_virtualized_percent_of_own(),
+        cov.own_plaintext_percent_of_own(),
         cov.protected_percent_of_total(),
         cov.protected_percent_of_selected(),
         cov.extracted_percent_of_total(),
@@ -2691,6 +2780,15 @@ mod tests {
         assert_eq!(cov.skipped_methods, 0);
         assert_eq!(cov.not_selected_methods, 0);
         assert_eq!(cov.protected_percent_of_total(), 100.0);
+        // Three buckets: no framework code in the fixture, both
+        // own methods virtualized, none left plaintext.
+        assert_eq!(cov.framework_methods, 0);
+        assert_eq!(cov.own_methods, 2);
+        assert_eq!(cov.own_virtualized_methods, 2);
+        assert_eq!(cov.own_plaintext_methods, 0);
+        assert_eq!(cov.own_virtualized_percent_of_own(), 100.0);
+        assert!(coverage_summary(&report).contains("own virtualized 2/2"));
+        assert!(report_json(&report).contains("\"own_plaintext_methods\": 0"));
         assert_eq!(cov.per_dex.len(), 1);
         assert_eq!(cov.per_dex[0].dex_entry, "classes.dex");
         assert!(coverage_summary(&report).contains("virtualized 2/2"));
