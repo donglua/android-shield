@@ -79,11 +79,13 @@ Status verify_vmp_method(const VmpIsaTable& isa, const VmpPools& pools,
 
     // Pass 1: decode and validate operands.
     std::size_t pc = 0;
+    std::uint8_t last_op = 0;
     while (pc < code_len) {
         insn_starts[pc] = 1;
         const std::uint8_t* c = code + pc;
         const std::size_t avail = code_len - pc;
         const std::uint8_t op = isa.decode(c[0]);
+        last_op = op;
         using namespace shld::opcode;
         auto need = [&](std::size_t len) noexcept { return avail >= len; };
 
@@ -363,6 +365,21 @@ Status verify_vmp_method(const VmpIsaTable& isa, const VmpPools& pools,
     }
     if (pc != code_len) {
         return Status::kInvalidSection;
+    }
+    // The unchecked dispatch loop does not re-check pc_ < code_len
+    // on fall-through, so the final instruction cannot fall off the
+    // end of the bytecode.
+    switch (last_op) {
+        case shld::opcode::RETURN_VOID:
+        case shld::opcode::RETURN_32:
+        case shld::opcode::RETURN_64:
+        case shld::opcode::RETURN_OBJ:
+        case shld::opcode::GOTO:
+        case shld::opcode::SWITCH:
+        case shld::opcode::THROW:
+            break;
+        default:
+            return Status::kInvalidSection;
     }
 
     // Pass 2: control-flow targets and try table.

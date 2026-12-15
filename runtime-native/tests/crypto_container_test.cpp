@@ -568,6 +568,15 @@ int test_load_vmp_program_static_verifier() {
           shield::Status::kInvalidSection);
     CHECK(load(switch_code(3, 5), program) == shield::Status::kOk);
     CHECK(program.methods.methods[0].verified);
+
+    // Non-terminating final instruction cannot fall through on the
+    // unchecked loop: reject NOP and trailing IF_I32Z at end of code.
+    const std::vector<std::uint8_t> trailing_nop = {shld::opcode::NOP};
+    CHECK(load(trailing_nop, program) == shield::Status::kInvalidSection);
+    const std::vector<std::uint8_t> trailing_if = {
+        shld::opcode::CONST_32, 0, 1, 0, 0, 0,
+        shld::opcode::IF_I32Z, 0, shld::branch_condition::EQ, 0, 0, 0, 0};
+    CHECK(load(trailing_if, program) == shield::Status::kInvalidSection);
     return 0;
 }
 
