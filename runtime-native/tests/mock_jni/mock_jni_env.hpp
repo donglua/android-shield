@@ -54,6 +54,9 @@ struct MockJniState {
     std::atomic<std::size_t> live_local_refs{0};
     std::atomic<std::size_t> total_local_refs_created{0};
     std::atomic<std::size_t> total_local_refs_deleted{0};
+    std::atomic<std::size_t> live_global_refs{0};
+    std::atomic<std::size_t> total_global_refs_created{0};
+    std::atomic<std::size_t> total_global_refs_deleted{0};
     std::mutex mutex;
     bool has_exception = false;
     std::string exception_class;
@@ -320,11 +323,22 @@ inline jobject new_global_ref(JNIEnv* /*env*/, jobject obj) {
             std::lock_guard<std::mutex> lock(global_ref_registry_mutex());
             global_ref_registry()[obj].push_back(std::move(owned_copy));
         }
+        ++st->live_global_refs;
+        ++st->total_global_refs_created;
     }
     return obj;
 }
 
 inline void delete_global_ref(JNIEnv* /*env*/, jobject global_ref) {
+    if (global_ref == nullptr) {
+        return;
+    }
+    if (auto* st = mock_state_slot()) {
+        if (st->live_global_refs.load() > 0) {
+            --st->live_global_refs;
+        }
+        ++st->total_global_refs_deleted;
+    }
     std::lock_guard<std::mutex> lock(global_ref_registry_mutex());
     auto& registry = global_ref_registry();
     const auto it = registry.find(global_ref);

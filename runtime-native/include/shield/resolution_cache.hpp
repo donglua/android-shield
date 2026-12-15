@@ -135,6 +135,12 @@ ResolutionHandle resolve_super_method_cached(JNIEnv* env,
 // loader teardown and tests.
 void clear_resolution_cache(JNIEnv* env) noexcept;
 
+// Defer deletion of a JNI global reference until a thread with a
+// live JNIEnv drains the process-wide retire queue (used when
+// thread-local caches tear down without a JNIEnv).
+void retire_global_ref(jobject ref) noexcept;
+void drain_retired_global_refs(JNIEnv* env) noexcept;
+
 struct ResolutionCacheStats {
     std::size_t entries = 0;
     std::size_t hits = 0;

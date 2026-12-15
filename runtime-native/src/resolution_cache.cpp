@@ -114,6 +114,7 @@ RetireQueue& retire_queue() noexcept {
     static RetireQueue* queue = new RetireQueue();
     return *queue;
 }
+}  // namespace
 
 void retire_global_ref(jobject ref) noexcept {
     if (ref == nullptr) {
@@ -127,7 +128,7 @@ void retire_global_ref(jobject ref) noexcept {
     retire_pending.store(true, std::memory_order_release);
 }
 
-void drain_retired(JNIEnv* env) noexcept {
+void drain_retired_global_refs(JNIEnv* env) noexcept {
     if (env == nullptr ||
         !retire_pending.load(std::memory_order_acquire)) {
         return;
@@ -144,6 +145,12 @@ void drain_retired(JNIEnv* env) noexcept {
             env->DeleteGlobalRef(ref);
         }
     }
+}
+
+namespace {
+
+void drain_retired(JNIEnv* env) noexcept {
+    drain_retired_global_refs(env);
 }
 
 }  // namespace

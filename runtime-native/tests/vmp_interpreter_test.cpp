@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -3715,6 +3716,73 @@ int test_vmp_dispatch_cross_frame_exception() {
     return 0;
 }
 
+int test_pic_multi_site_no_thrash_and_worker_thread_retire() {
+    shield::testing::MockJniHarness jni;
+    DispatchFixture fx;
+    const std::uint32_t base = fx.add_type("Lx/PicBase;");
+    const std::uint32_t impl = fx.add_type("Lx/PicImpl;");
+    // Four distinct polymorphic dispatch slices (0..3) in one loop.
+    for (int i = 0; i < 4; ++i) {
+        fx.add_slice(0, false, {{base, 0}, {impl, 1}});
+        fx.add_pool_method(base, "m", "()I", 0, static_cast<std::uint32_t>(i + 1));
+    }
+    fx.add_method(2, 1, 0, base, code_const_return(1));
+    fx.add_method(2, 1, 0, impl, code_const_return(2));
+    // Method 2: calls all 4 distinct call sites in sequence on v2 (this).
+    std::vector<std::uint8_t> caller;
+    push_const32(caller, 0, 0);
+    for (std::uint32_t pool_idx = 0; pool_idx < 4; ++pool_idx) {
+        caller.push_back(shld::opcode::INVOKE_VIRTUAL);
+        push_u32_le(caller, pool_idx);
+        caller.push_back(1);
+        caller.push_back(2);
+        caller.push_back(shld::opcode::MOVE_RESULT_32);
+        caller.push_back(1);
+        caller.push_back(shld::opcode::ADD_I32);
+        caller.insert(caller.end(), {0, 0, 1});
+    }
+    caller.push_back(shld::opcode::RETURN_32);
+    caller.push_back(0);
+    fx.add_method(3, 1, 0, base, caller);
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    const std::uint64_t no_scalars[4] = {0, 0, 0, 0};
+    jobject receiver = jni.make_typed_object("x/PicImpl", 5);
+
+    // Warm-up populates 4 distinct sets in the 32x2 thread-local PIC.
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 2, receiver, no_scalars,
+                                  nullptr, nullptr, res) == shield::Status::kOk);
+    CHECK(res.i32_value == 8);
+    const std::size_t g_before = jni.state.total_global_refs_created;
+    const std::size_t find_before = jni.state.find_class_calls;
+    for (int iter = 0; iter < 10; ++iter) {
+        CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 2, receiver,
+                                      no_scalars, nullptr, nullptr, res) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 8);
+    }
+    CHECK(jni.state.total_global_refs_created == g_before);
+    CHECK(jni.state.find_class_calls == find_before);
+
+    // Worker thread caches PIC entries and exits -> ~ThreadPicTable
+    // retires its global refs, drained by the next main-thread miss.
+    std::thread worker([&]() {
+        shield::ExecuteResult wres;
+        interp.execute_jni_fast(&jni.env, fx.prog, 2, receiver, no_scalars,
+                                nullptr, nullptr, wres);
+    });
+    worker.join();
+    const std::size_t deleted_before_drain = jni.state.total_global_refs_deleted;
+    // Trigger a PIC miss on a fresh receiver class so drain_retired_global_refs runs.
+    jobject dyn = jni.make_typed_object("x/PicDynamic", 3);
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 2, dyn, no_scalars,
+                                  nullptr, nullptr, res) == shield::Status::kOk);
+    CHECK(jni.state.total_global_refs_deleted > deleted_before_drain);
+    return 0;
+}
+
 int test_vmp_dispatch_recursion_depth_guard() {
     shield::testing::MockJniHarness jni;
     DispatchFixture fx;
@@ -3846,6 +3914,9 @@ int main() {
         return 1;
     }
     if (test_vmp_dispatch_recursion_depth_guard() != 0) {
+        return 1;
+    }
+    if (test_pic_multi_site_no_thrash_and_worker_thread_retire() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";

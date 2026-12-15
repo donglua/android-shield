@@ -2396,29 +2396,61 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
     return Flow::kContinue;
 }
 
-// Two-slot polymorphic inline cache for invoke-virtual /
-// invoke-interface direct dispatch, per thread. A slot maps an
-// exact receiver class (held by global reference) to a target
-// VMP method id, or to kPicJniFallback when the receiver class
-// has no protected override (non-virtualized override, dynamic
-// proxy, dynamically loaded subclass): the fallback is cached
-// too, so steady state pays only GetObjectClass + IsSameObject
-// before the ordinary JNI call. Slots are keyed by program id,
-// dispatch slice index, and class-loader generation; eviction
-// deletes the global reference so a stale loader is not pinned.
+// 32-set x 2-way thread-local polymorphic inline cache for
+// invoke-virtual / invoke-interface direct dispatch. Each slot
+// maps (program_id, dispatch_idx, loader_gen, recv_cls) to a
+// target VMP method id or kPicJniFallback. Evicted or stale
+// global refs are deleted immediately when env is live; on thread
+// exit the destructor pushes remaining global refs onto the
+// process-wide retire queue so short-lived worker threads never
+// leak class refs.
 constexpr std::uint32_t kPicJniFallback = 0xfffffffeu;
 
 struct PicSlot {
     std::uint64_t program_id = 0;
-    std::uint32_t dispatch_idx = 0;
+    std::uint32_t dispatch_key = 0;
+    std::uint32_t extra_key = 0;
     std::uint64_t loader_gen = 0;
     jclass cls = nullptr;
     std::uint32_t target_vmp_id = kPicJniFallback;
     bool valid = false;
 };
 
-thread_local PicSlot g_pic_slots[2];
-thread_local std::size_t g_pic_victim = 0;
+struct ThreadPicTable {
+    static constexpr std::size_t kSets = 32;
+    static constexpr std::size_t kWays = 2;
+
+    PicSlot sets[kSets][kWays];
+    std::uint8_t victims[kSets] = {};
+
+    ~ThreadPicTable() {
+        for (auto& set : sets) {
+            for (PicSlot& slot : set) {
+                if (slot.cls != nullptr) {
+                    runtime::retire_global_ref(slot.cls);
+                    slot.cls = nullptr;
+                }
+                slot.valid = false;
+            }
+        }
+    }
+
+    static std::size_t set_index(std::uint64_t program_id,
+                                 std::uint32_t dispatch_key,
+                                 std::uint32_t extra_key) noexcept {
+        std::uint64_t h =
+            program_id ^
+            (static_cast<std::uint64_t>(dispatch_key) * 0x9e3779b97f4a7c15ull) ^
+            (static_cast<std::uint64_t>(extra_key) * 0xbf58476d1ce4e5b9ull);
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+        return static_cast<std::size_t>((h ^ (h >> 27)) & (kSets - 1));
+    }
+};
+
+ThreadPicTable& thread_pic_table() noexcept {
+    static thread_local ThreadPicTable table;
+    return table;
+}
 
 bool Runner::invoke_vmp_direct(std::uint8_t op,
                                const container::PoolMethodEntry& method,
@@ -2483,11 +2515,25 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
                 if (jni_failed(flow)) return true;
                 return false;
             }
+            ThreadPicTable& pic = thread_pic_table();
+            const std::size_t set_idx = ThreadPicTable::set_index(
+                program_.program_id, dispatch_idx, 0);
+            PicSlot* set = pic.sets[set_idx];
             bool resolved = false;
-            for (PicSlot& slot : g_pic_slots) {
-                if (slot.valid && slot.program_id == program_.program_id &&
-                    slot.dispatch_idx == dispatch_idx &&
-                    slot.loader_gen == loader_gen &&
+            for (std::size_t w = 0; w < ThreadPicTable::kWays; ++w) {
+                PicSlot& slot = set[w];
+                if (!slot.valid) continue;
+                if (slot.loader_gen != loader_gen) {
+                    if (slot.cls != nullptr) {
+                        env_->DeleteGlobalRef(slot.cls);
+                        slot.cls = nullptr;
+                    }
+                    slot.valid = false;
+                    continue;
+                }
+                if (slot.program_id == program_.program_id &&
+                    slot.dispatch_key == dispatch_idx &&
+                    slot.extra_key == 0 &&
                     env_->IsSameObject(recv_cls, slot.cls) == JNI_TRUE) {
                     target_id = slot.target_vmp_id;
                     resolved = true;
@@ -2495,6 +2541,7 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
                 }
             }
             if (!resolved) {
+                runtime::drain_retired_global_refs(env_);
                 target_id = kPicJniFallback;
                 for (std::uint32_t i = 0; i < slice.entry_len; ++i) {
                     const container::DispatchEntry& entry =
@@ -2517,12 +2564,15 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
                         break;
                     }
                 }
-                PicSlot& victim = g_pic_slots[g_pic_victim++ & 1u];
+                const std::uint8_t way =
+                    pic.victims[set_idx]++ & (ThreadPicTable::kWays - 1);
+                PicSlot& victim = set[way];
                 if (victim.cls != nullptr) {
                     env_->DeleteGlobalRef(victim.cls);
                 }
                 victim.program_id = program_.program_id;
-                victim.dispatch_idx = dispatch_idx;
+                victim.dispatch_key = dispatch_idx;
+                victim.extra_key = 0;
                 victim.loader_gen = loader_gen;
                 victim.cls = static_cast<jclass>(env_->NewGlobalRef(recv_cls));
                 victim.target_vmp_id = target_id;
