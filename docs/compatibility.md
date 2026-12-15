@@ -37,7 +37,8 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
 | 类别 | 兼容状态 | 边界说明与处理建议 |
 | :--- | :--- | :--- |
 | **Kotlin 特性（协程、inline、data class）** | 完全支持 | 作用于最终 DEX 层，兼容协程状态机及各类合成方法 |
-| **AndroidX / Jetpack Compose UI** | 系统强制排除，不虚拟化 | `androidx.*` 全部包（含 `androidx.compose.*`）与业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解与 `ComposableSingletons` 合成类识别）内置强制排除，与 `scope` 及规则来源无关，显式 `include` 也不覆盖。restartable 函数与 slot table 状态读写留在明文 DEX；`report.json` 的 `coverage.androidx_excluded_methods` 记录命中规则但被 AndroidX 排除的方法数，`coverage.compose_excluded_methods` 记录业务 `@Composable` 的对应计数。`scope: core` 下其余 UI 组件（`Activity`/`Fragment`/`View`/`Dialog`/`Adapter`/`ViewHolder`/`ViewBinding`/`Application` 及其内部类）与生成代码（含 Dagger/Hilt/`*$serializer`）另由跨 DEX 继承树自动排除并计入 `auto_excluded_methods`（显式 `@VmpProtect` 注解可穿透）；需保护 UI 可切 `--scope app` |
+| **AndroidX / Jetpack Compose UI** | 系统强制排除，不虚拟化 | `androidx.*` 全部包（含 `androidx.compose.*`）与业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解与 `ComposableSingletons` 合成类识别）内置强制排除，与 `scope` 及规则来源无关，显式 `include` 也不覆盖。restartable 函数与 slot table 状态读写留在明文 DEX；`report.json` 的 `coverage.androidx_excluded_methods` 记录命中规则但被 AndroidX 排除的方法数，`coverage.compose_excluded_methods` 记录业务 `@Composable` 的对应计数。`scope: core` 下其余 UI 组件（`Activity`/`Fragment`/`View`/`Dialog`/`Adapter`/`ViewHolder`/`ViewBinding`/`Application` 及其内部类）与生成代码（含 Dagger/Hilt/`*$serializer`）另由跨 DEX 继承树自动排除并计入 `auto_excluded_methods`（显式 `@VmpProtect` 注解可穿透）；需保护 UI 可切 `--scope app`，但 UI 热路径强制排除（下一行）在所有 `scope` 下生效、不可切回 |
+| **UI 热路径（measure/layout/draw、分页与列表绑定、生命周期入口）** | 系统强制排除，不虚拟化 | 与 `scope` 及规则来源无关，显式 `include` 与注解打标均不覆盖：ConstraintLayout solver 内部类被 R8 改名后按 `androidx.constraintlayout.*` 种子的有界引用闭包（深度上限 8，只进已定义类）整类排除并计入 framework 桶；pager/recycler adapter、ViewHolder、LayoutManager、ItemDecoration、`CoordinatorLayout$Behavior` 与 binding 生成类整类排除；`View`/`Fragment`/`Activity` 子类仅框架入口签名（measure/layout/draw/scroll/触摸/attach、生命周期）排除，类内其余业务方法仍可虚拟化。`report.json` 的 `coverage.hotpath_excluded_methods` 记录命中规则但被此排除的方法数（未选中数的子集；solver 部分同时在 framework 桶，UI 入口部分在自有明文桶） |
 | **Flutter 框架与插件** | 系统强制排除，不虚拟化 | `io.flutter.*` 全部包（embedding、plugin-common 通道编解码、PlatformView/纹理、`io.flutter.plugins.*` 注册类）与任意包下实现 `FlutterPlugin`、`ActivityAware`、`MethodChannel$MethodCallHandler`、`PlatformViewFactory` 的类（第三方插件、宿主通道 handler，含经子接口/插件基类传递与 `$*` 内部类）内置强制排除，与 `scope` 及规则来源无关，显式 `include` 也不覆盖；按跨 MultiDex 继承闭包识别，结合 `--r8-mapping` 原名。框架热路径（每帧 VSYNC、PlatformView 合成、文本输入、无障碍桥、通道编解码）与引擎回调留在明文 DEX；`report.json` 的 `coverage.flutter_excluded_methods` 记录命中规则但被此排除的方法数。Dart 业务代码在 AOT 产物中、不在 DEX 内，不在此列 |
 | **R8 / ProGuard 混淆产物** | 完全支持 | 传入 `--r8-mapping` 可将 `include/exclude` 中的原始类/方法名解析为混淆后符号；若使用 `rules.annotations`，R8 需保留注解类与 `-keepattributes RuntimeVisibleAnnotations`；同时注意为目标受保护方法保留防内联规则，避免被 R8 直接内联进调用方导致方法消失 |
 | **反射与注解框架（Retrofit、Room、Dagger、Gson）** | 完全支持 | 原类名、方法签名、修饰符与运行时注解均保留在 DEX 中，外部反射与注解读取无感知 |
@@ -166,13 +167,14 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `androidx_excluded_methods` | 命中规则（且未被用户 `exclude`）但被内置 AndroidX（`androidx.*`）排除的方法数（`not_selected_methods` 的子集） |
 | `compose_excluded_methods` | 命中规则（且未被用户 `exclude`）但被内置 Compose 排除的业务 `@Composable` 方法数（`not_selected_methods` 的子集；`androidx.*` 包内计入上一项） |
 | `flutter_excluded_methods` | 命中规则（且未被用户 `exclude`）但被内置 Flutter 排除（`io.flutter.*` 及 Flutter 插件入口接口实现类）的方法数（`not_selected_methods` 的子集） |
+| `hotpath_excluded_methods` | 命中规则（且未被用户 `exclude`）但被内置 UI 热路径排除（ConstraintLayout solver 引用闭包、adapter 整类、View/Fragment/Activity 入口签名）的方法数（`not_selected_methods` 的子集） |
 | `auto_excluded_methods` | `scope: core` 下被跨 DEX UI 继承树或生成代码自动排除的方法数（`not_selected_methods` 的子集） |
 | `per_dex[]` | 按 DEX 条目拆分的同一组计数，定位某个 DEX 覆盖异常时看这个 |
 
 判断顺序：先看三桶——框架排除多少、自有虚拟化占自有代码多少、自有明文还剩多少（`own_plaintext_methods`）；整包占比被框架体积灌水，不作保护面判据。`dexEncrypt` 开启后自有明文应只剩主 DEX 未虚拟化部分；偏低时看
 `selected_methods` 是否过小（规则太窄或 `auto_excluded_methods` 较多，可按需切 `--scope app`/`all`）还是 `skipped_methods` 过大（规则
 选到了不可虚拟化代码），再按 `skip_reasons` 的 Top 原因决定收窄规则、
-接受明文还是等待对应指令支持。`androidx_excluded_methods`、`compose_excluded_methods`、`flutter_excluded_methods` 与 `auto_excluded_methods` 单独列出是为了
+接受明文还是等待对应指令支持。`androidx_excluded_methods`、`compose_excluded_methods`、`flutter_excluded_methods`、`hotpath_excluded_methods` 与 `auto_excluded_methods` 单独列出是为了
 区分「规则没选」与「内置排除」。
 
 批量样本评估用 `scripts/sample-matrix.sh <样本目录> --keystore ...`：对

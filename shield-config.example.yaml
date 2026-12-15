@@ -8,13 +8,13 @@
 #
 # 保护范围（vmp.scope）：
 #   core — 默认：保护 manifest 应用包（及下方 include/annotations），
-#          自动排除运行时、AndroidX、Compose、UI 组件（跨 DEX 继承树）与生成代码
+#          自动排除运行时、AndroidX、Compose、Flutter、UI 热路径、UI 组件（跨 DEX 继承树）与生成代码
 #          （R/BR/BuildConfig/DataBinding/Dagger/Hilt/*$serializer）
-#   app  — 本包全量：保护应用包全部代码（含 UI），仅强制排除运行时、AndroidX 与 Compose
+#   app  — 本包全量：保护应用包全部代码（含 UI），仅强制排除运行时、AndroidX、Compose、Flutter 与 UI 热路径
 #   all  — 全量 / 自定义：include 与 annotations 均为空时选中整 APK（*）；
 #          填写了 include 或 annotations 时仅保护所写规则
 #
-# 优先级：系统强制排除（com.shield.rt.* + androidx.* + Compose + Flutter）> exclude（CLI --exclude 追加）
+# 优先级：系统强制排除（com.shield.rt.* + androidx.* + Compose + Flutter + UI 热路径）> exclude（CLI --exclude 追加）
 #         > core 自动排除（annotations 打标可绕过）> scope 基线 ∪ include ∪ annotations
 # 规则语法：类名通配[#方法名通配[(参数描述符)返回值描述符]]，见 docs/architecture.md §5
 

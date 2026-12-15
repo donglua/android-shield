@@ -106,7 +106,8 @@ android-shield/
 （`androidx.*`，显式 `include` 也不覆盖）、Jetpack Compose 与 Flutter
 （`io.flutter.*` 及实现 `FlutterPlugin` / `ActivityAware` /
 `MethodChannel$MethodCallHandler` / `PlatformViewFactory` 的插件与宿主
-handler 类），并在 `core` 下自动通过**跨 MultiDex 类继承树**排除 UI 组件
+handler 类）与 UI 热路径（ConstraintLayout solver 引用闭包、adapter 整类、
+View/Fragment/Activity 框架入口签名，所有 `scope` 下生效），并在 `core` 下自动通过**跨 MultiDex 类继承树**排除 UI 组件
 （`Activity`、`Fragment`、`View`、`Dialog`、`Adapter`、`ViewHolder`、
 `ViewBinding`、`Application` 及其内部类）及生成代码（`*.R`、`*.BR`、
 `*.BuildConfig`、`*.databinding.*`、Dagger/Hilt/`*$serializer`）。
