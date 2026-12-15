@@ -36,6 +36,7 @@ add_library(shield_runtime STATIC
     src/container/shld_container.cpp
     src/inflate.cpp
     src/root_key.cpp
+    src/frame_arena.cpp
     src/resolution_cache.cpp
     src/runtime_state.cpp
     src/vmp_interpreter.cpp

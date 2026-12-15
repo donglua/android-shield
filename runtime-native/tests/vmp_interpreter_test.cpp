@@ -1,3 +1,4 @@
+#include <shield/frame_arena.hpp>
 #include <shield/runtime_state.hpp>
 #include <shield/vmp_interpreter.hpp>
 
@@ -2934,7 +2935,56 @@ int test_float_double_bit_patterns() {
     return 0;
 }
 
+
+int test_frame_arena_stability_and_ref_slots() {
+    auto& arena = shield::runtime::VmpFrameArena::thread_local_instance();
+    const auto cp0 = arena.checkpoint();
+    shield::VReg* parent_regs = arena.alloc_regs(16);
+    CHECK(parent_regs != nullptr);
+    parent_regs[3].set_i32(0x12345678);
+    CHECK(parent_regs[3].ref_slot == 0xFFFFu);
+
+    // Force allocation past one 4096-slot chunk; the parent
+    // slice must not move (chunks are never reallocated).
+    std::vector<shield::VReg*> nested;
+    for (int i = 0; i < 300; ++i) {
+        shield::VReg* slice = arena.alloc_regs(32);
+        CHECK(slice != nullptr);
+        slice[0].set_i32(i);
+        nested.push_back(slice);
+    }
+    CHECK(parent_regs[3].as_i32() == 0x12345678);
+    CHECK(nested[299][0].as_i32() == 299);
+
+    shield::runtime::RefSlot* refs = arena.alloc_refs(8);
+    CHECK(refs != nullptr);
+    CHECK(refs[0].local_ref == nullptr);
+    CHECK(refs[0].pin_count == 0);
+    CHECK(refs[0].array_len == -1);
+    CHECK(refs[0].array_elem_kind == 0xFFu);
+    refs[0].pin_count = 2;
+    refs[0].array_len = 42;
+    CHECK(refs[0].array_len == 42);
+
+    // An oversize request gets a dedicated chunk and still
+    // leaves earlier slices untouched.
+    shield::VReg* big = arena.alloc_regs(8192);
+    CHECK(big != nullptr);
+    big[8191].set_i32(7);
+    CHECK(parent_regs[3].as_i32() == 0x12345678);
+
+    arena.restore(cp0);
+    shield::VReg* reused = arena.alloc_regs(16);
+    CHECK(reused == parent_regs);
+    CHECK(reused[3].as_i32() == 0);  // slices are zero-initialized
+    arena.restore(cp0);
+    return 0;
+}
+
 int main() {
+    if (test_frame_arena_stability_and_ref_slots() != 0) {
+        return 1;
+    }
     if (test_wrapping_arithmetic_and_conditions() != 0) {
         return 1;
     }

@@ -16,6 +16,11 @@ struct VReg {
     bool is_ref = false;
     jobject ref_handle = nullptr;
     std::uint32_t alias_id = 0;
+    // Index into the frame RefSlot table owning ref_handle, or
+    // 0xFFFF for scalars, null, and uninitialized-String slots.
+    // MOVE_OBJ shares the source slot (pin_count++) instead of
+    // minting a JNI local reference per move.
+    std::uint16_t ref_slot = 0xFFFFu;
 
     std::int32_t as_i32() const noexcept {
         return static_cast<std::int32_t>(static_cast<std::uint32_t>(raw & 0xffffffffull));
@@ -31,6 +36,7 @@ struct VReg {
         is_ref = false;
         ref_handle = nullptr;
         alias_id = 0;
+        ref_slot = 0xFFFFu;
     }
 
     void set_u32(std::uint32_t value) noexcept {
@@ -39,14 +45,17 @@ struct VReg {
         is_ref = false;
         ref_handle = nullptr;
         alias_id = 0;
+        ref_slot = 0xFFFFu;
     }
 
-    void set_ref(jobject handle, std::uint32_t alias = 0) noexcept {
+    void set_ref(jobject handle, std::uint32_t alias = 0,
+                 std::uint16_t slot = 0xFFFFu) noexcept {
         raw = 0;
         kind = shld::value_kind::OBJ;
         is_ref = true;
         ref_handle = handle;
         alias_id = alias;
+        ref_slot = slot;
     }
 
     std::int64_t as_i64() const noexcept { return static_cast<std::int64_t>(raw); }
@@ -57,8 +66,15 @@ struct VReg {
         is_ref = false;
         ref_handle = nullptr;
         alias_id = 0;
+        ref_slot = 0xFFFFu;
     }
 };
+
+// Maximum active VMP frames per thread, across both direct
+// nesting and VMP -> Java -> VMP re-entry. The frame that would
+// exceed the limit raises java/lang/StackOverflowError instead
+// of exhausting the native thread stack.
+inline constexpr std::uint32_t kMaxVmpCallDepth = 128;
 
 struct ExecuteResult {
     Status status = Status::kOk;
