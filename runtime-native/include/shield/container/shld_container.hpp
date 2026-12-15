@@ -147,6 +147,10 @@ struct MethodMeta {
     std::uint8_t ret_kind = 0;
     std::uint8_t param_count = 0;
     std::uint16_t reserved = 0;
+    // Runtime-only: set by load-time bytecode verification
+    // (verify_vmp_method). Not part of the 32-byte wire record;
+    // licenses the interpreter's unchecked dispatch loop.
+    bool verified = false;
 
     bool is_static() const noexcept {
         return (flags & 0x0001u) != 0;

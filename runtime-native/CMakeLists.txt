@@ -40,6 +40,7 @@ add_library(shield_runtime STATIC
     src/resolution_cache.cpp
     src/runtime_state.cpp
     src/vmp_interpreter.cpp
+    src/vmp_verifier.cpp
 )
 target_include_directories(shield_runtime PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

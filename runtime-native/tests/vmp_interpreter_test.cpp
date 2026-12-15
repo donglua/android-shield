@@ -1,5 +1,6 @@
 #include <shield/frame_arena.hpp>
 #include <shield/runtime_state.hpp>
+#include <shield/vmp_verifier.hpp>
 #include <shield/vmp_interpreter.hpp>
 
 #include <cstring>
@@ -3156,6 +3157,84 @@ int test_ref_slot_array_cache_and_depth_guard() {
     return 0;
 }
 
+
+int test_verified_switch_binary_search_and_computed_goto() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    // switch (v2) over 32 ascending keys i*3 -> return 1000+i;
+    // default -> return -1. v2 is the parameter, v1 scratch.
+    std::vector<std::uint8_t> code;
+    std::vector<std::size_t> opcode_positions;
+    opcode_positions.push_back(code.size());
+    code.push_back(shld::opcode::SWITCH);
+    code.push_back(2);
+    push_u32_le(code, 32);
+    const std::size_t switch_size = 10 + 32 * 8;
+    for (int i = 0; i < 32; ++i) {
+        push_i32_le(code, i * 3);
+        push_i32_le(code, static_cast<std::int32_t>(switch_size + i * 8));
+    }
+    push_i32_le(code, static_cast<std::int32_t>(switch_size + 32 * 8));
+    for (int i = 0; i < 32; ++i) {
+        opcode_positions.push_back(code.size());
+        push_const32(code, 1, 1000 + i);
+        opcode_positions.push_back(code.size());
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(1);
+    }
+    opcode_positions.push_back(code.size());
+    push_const32(code, 1, -1);
+    opcode_positions.push_back(code.size());
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(1);
+
+    const struct { std::int32_t key; std::int32_t expected; } cases[] = {
+        {0, 1000}, {45, 1015}, {93, 1031}, {46, -1}, {-5, -1}, {94, -1},
+    };
+    // Identity ISA, verified: binary search + computed goto.
+    {
+        auto prog = make_single_method_program(3, 1, code, false);
+        CHECK(shield::container::verify_vmp_method(
+                  prog.isa, prog.pools, prog.methods,
+                  prog.methods.methods[0]) == shield::Status::kOk);
+        CHECK(prog.methods.methods[0].verified);
+        for (const auto& c : cases) {
+            CHECK(interp.execute(prog, 0, &c.key, 1, res) ==
+                  shield::Status::kOk);
+            CHECK(res.i32_value == c.expected);
+        }
+        // Checked path (linear search) agrees on every case.
+        prog.methods.methods[0].verified = false;
+        for (const auto& c : cases) {
+            CHECK(interp.execute(prog, 0, &c.key, 1, res) ==
+                  shield::Status::kOk);
+            CHECK(res.i32_value == c.expected);
+        }
+    }
+    // Permuted wire opcodes, verified: the dispatch table maps
+    // wire bytes straight to handlers.
+    {
+        auto prog = make_single_method_program(3, 1, code, false);
+        for (std::size_t i = 0; i < 256; ++i) {
+            prog.isa.decode_table[(i + 37u) & 0xffu] =
+                static_cast<std::uint8_t>(i);
+        }
+        for (const std::size_t pos : opcode_positions) {
+            prog.methods.code_blob[pos] = static_cast<std::uint8_t>(
+                (prog.methods.code_blob[pos] + 37u) & 0xffu);
+        }
+        CHECK(shield::container::verify_vmp_method(
+                  prog.isa, prog.pools, prog.methods,
+                  prog.methods.methods[0]) == shield::Status::kOk);
+        for (const auto& c : cases) {
+            CHECK(interp.execute(prog, 0, &c.key, 1, res) ==
+                  shield::Status::kOk);
+            CHECK(res.i32_value == c.expected);
+        }
+    }
+    return 0;
+}
+
 int test_frame_arena_stability_and_ref_slots() {
     auto& arena = shield::runtime::VmpFrameArena::thread_local_instance();
     const auto cp0 = arena.checkpoint();
@@ -3206,6 +3285,9 @@ int main() {
         return 1;
     }
     if (test_ref_slot_array_cache_and_depth_guard() != 0) {
+        return 1;
+    }
+    if (test_verified_switch_binary_search_and_computed_goto() != 0) {
         return 1;
     }
     if (test_wrapping_arithmetic_and_conditions() != 0) {

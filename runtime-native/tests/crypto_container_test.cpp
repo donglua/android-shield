@@ -473,6 +473,104 @@ int test_compressed_vmp_sections() {
     return 0;
 }
 
+
+// Minimal VMP section set (identity ISA, empty pools, one
+// method) for load-time verifier tests.
+std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>
+verifier_sections(const std::vector<std::uint8_t>& code) {
+    std::vector<std::uint8_t> isa(256);
+    for (std::size_t i = 0; i < isa.size(); ++i) {
+        isa[i] = static_cast<std::uint8_t>(i);
+    }
+    std::vector<std::uint8_t> pools(48, 0);
+    for (std::size_t at : {16u, 20u, 24u, 28u, 32u, 40u}) {
+        pools[at] = 48;
+    }
+    std::vector<std::uint8_t> methods(64 + code.size(), 0);
+    auto put32 = [&methods](std::size_t at, std::uint32_t v) {
+        write_u32_le(methods, at, v);
+    };
+    put32(0, 1);                                   // method_count
+    put32(4, 32);                                  // dir_off
+    put32(8, 64);                                  // param_kinds_off
+    put32(12, 0);                                  // param_kinds_len
+    put32(16, 64);                                 // code_blob_off
+    put32(20, static_cast<std::uint32_t>(code.size()));
+    put32(24, 64 + static_cast<std::uint32_t>(code.size()));
+    put32(28, 0);                                  // try_entry_count
+    // MethodMeta at 32: declaring 0, code_off 0, code_len,
+    // try_start 0, param_kinds_rel 0, regs 2, ins 0, tries 0,
+    // flags static, ret INT, params 0.
+    put32(32 + 8, static_cast<std::uint32_t>(code.size()));
+    write_u16_le(methods, 32 + 20, 2);
+    write_u16_le(methods, 32 + 26, 0x0001);
+    methods[32 + 28] = shld::value_kind::INT;
+    std::memcpy(methods.data() + 64, code.data(), code.size());
+    return {{shld::section::VMP_ISA, isa},
+            {shld::section::VMP_POOLS, pools},
+            {shld::section::VMP_METHODS, methods}};
+}
+
+int test_load_vmp_program_static_verifier() {
+    const std::array<std::uint8_t, 32> key{0x55};
+    auto load = [&](const std::vector<std::uint8_t>& code,
+                    shield::container::VmpProgram& program) {
+        const auto container = build_container(key, verifier_sections(code));
+        shield::container::ShldContainer parsed;
+        if (shield::container::parse_and_decrypt_shld(
+                container.data(), container.size(), key, parsed) !=
+            shield::Status::kOk) {
+            return shield::Status::kMalformedContainer;
+        }
+        return shield::container::load_vmp_program(parsed, program);
+    };
+    shield::container::VmpProgram program;
+
+    // Valid: const 42; return.
+    const std::vector<std::uint8_t> valid = {
+        shld::opcode::CONST_32, 0, 42, 0, 0, 0,
+        shld::opcode::RETURN_32, 0};
+    CHECK(load(valid, program) == shield::Status::kOk);
+    CHECK(program.methods.methods[0].verified);
+
+    // Unaligned branch target (into the GOTO operand bytes).
+    const std::vector<std::uint8_t> unaligned = {
+        shld::opcode::GOTO, 1, 0, 0, 0,
+        shld::opcode::RETURN_32, 0};
+    CHECK(load(unaligned, program) == shield::Status::kInvalidSection);
+
+    // Out-of-bounds register operand.
+    const std::vector<std::uint8_t> bad_reg = {
+        shld::opcode::RETURN_32, 9};
+    CHECK(load(bad_reg, program) == shield::Status::kInvalidSection);
+
+    // SWITCH with descending keys cannot binary-search: reject.
+    // Layout: switch v0, 2 cases, default -> return at 26.
+    auto switch_code = [](std::int32_t k0, std::int32_t k1) {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::SWITCH);
+        code.push_back(0);
+        auto push32 = [&code](std::int32_t v) {
+            for (int i = 0; i < 4; ++i) {
+                code.push_back(
+                    static_cast<std::uint8_t>((v >> (8 * i)) & 0xff));
+            }
+        };
+        push32(2);
+        push32(k0); push32(26);
+        push32(k1); push32(26);
+        push32(26);  // default
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        return code;
+    };
+    CHECK(load(switch_code(5, 3), program) ==
+          shield::Status::kInvalidSection);
+    CHECK(load(switch_code(3, 5), program) == shield::Status::kOk);
+    CHECK(program.methods.methods[0].verified);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -489,6 +587,9 @@ int main() {
         return 1;
     }
     if (test_compressed_vmp_sections() != 0) {
+        return 1;
+    }
+    if (test_load_vmp_program_static_verifier() != 0) {
         return 1;
     }
     std::cout << "crypto_container_test passed\n";

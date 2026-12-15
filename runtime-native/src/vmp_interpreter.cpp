@@ -558,7 +558,7 @@ public:
                                       Status::kJniException);
             return result_.status;
         }
-        return run_checked();
+        return meta_.verified ? run_verified() : run_checked();
     }
 
     Status run_checked() noexcept {
@@ -582,6 +582,427 @@ public:
             }
         }
         return fail(Status::kMissingReturn);
+    }
+
+    // Unchecked dispatch loop for load-time verified methods.
+    // The permuted wire opcode indexes a 256-entry table of
+    // handler labels directly (computed goto), so the hot path
+    // pays no decode-table lookup, bounds checks, or switch
+    // dispatch per instruction; the wire code stays permuted in
+    // memory. Scalar/control handlers are inlined here; complex
+    // operations (object/array/field/invoke/monitor) delegate
+    // to step(), whose cost is dominated by JNI anyway.
+    // The dispatch table depends only on the ISA permutation,
+    // so it is cached thread-locally keyed by the decode table
+    // contents; nested execution of a different program falls
+    // back to a heap table rather than mutating the cache under
+    // an active outer frame.
+    Status run_verified() noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        struct WireDispatchCache {
+            std::uint8_t isa[256] = {};
+            const void* dispatch[256] = {};
+            bool valid = false;
+            int users = 0;
+        };
+        static thread_local WireDispatchCache cache;
+        const bool cache_match =
+            cache.valid &&
+            std::memcmp(cache.isa, program_.isa.decode_table.data(),
+                        256) == 0;
+        const bool use_cache = cache_match || cache.users == 0;
+        std::unique_ptr<const void*[]> local_dispatch;
+        const void** wire_dispatch = nullptr;
+        if (use_cache) {
+            wire_dispatch = cache.dispatch;
+            ++cache.users;
+        } else {
+            local_dispatch.reset(new const void*[256]);
+            wire_dispatch = local_dispatch.get();
+        }
+        struct CacheGuard {
+            WireDispatchCache& cache;
+            bool active;
+            ~CacheGuard() {
+                if (active) --cache.users;
+            }
+        } guard{cache, use_cache};
+
+        if (!cache_match) {
+            using namespace shld::opcode;
+            const void* binop_labels[] = {
+                &&L_binop_32, &&L_binop_33, &&L_binop_34, &&L_binop_35,
+                &&L_binop_36, &&L_binop_37, &&L_binop_38, &&L_binop_39,
+                &&L_binop_40, &&L_binop_41, &&L_binop_42, &&L_binop_43,
+                &&L_binop_44, &&L_binop_45, &&L_binop_46, &&L_binop_47,
+                &&L_binop_48, &&L_binop_49, &&L_binop_50, &&L_binop_51,
+                &&L_binop_52, &&L_binop_53, &&L_binop_54, &&L_binop_55,
+                &&L_binop_56, &&L_binop_57, &&L_binop_58, &&L_binop_59,
+                &&L_binop_60, &&L_binop_61, &&L_binop_62, &&L_binop_63,
+            };
+            for (int wire = 0; wire < 256; ++wire) {
+                const std::uint8_t op =
+                    program_.isa.decode_table[wire];
+                const void* label = &&L_invalid;
+                if (op >= ADD_I32 && op <= REM_F64) {
+                    label = binop_labels[op - ADD_I32];
+                } else {
+                    switch (op) {
+                        case NOP: label = &&L_nop; break;
+                        case MOVE_32: label = &&L_move_32; break;
+                        case MOVE_64: label = &&L_move_64; break;
+                        case MOVE_OBJ: label = &&L_move_obj; break;
+                        case CONST_32: label = &&L_const_32; break;
+                        case CONST_64: label = &&L_const_64; break;
+                        case CONST_NULL: label = &&L_const_null; break;
+                        case RETURN_VOID: label = &&L_return_void; break;
+                        case RETURN_32: label = &&L_return_32; break;
+                        case RETURN_64: label = &&L_return_64; break;
+                        case RETURN_OBJ: label = &&L_return_obj; break;
+                        case GOTO: label = &&L_goto; break;
+                        case IF_I32: label = &&L_if_i32; break;
+                        case IF_OBJ: label = &&L_if_obj; break;
+                        case IF_I32Z: label = &&L_if_i32z; break;
+                        case IF_OBJZ: label = &&L_if_objz; break;
+                        case SWITCH: label = &&L_switch; break;
+                        case THROW: label = &&L_throw; break;
+                        case MOVE_EXC: label = &&L_move_exc; break;
+                        case CMP_WIDE: label = &&L_cmp_wide; break;
+                        case UNARY_OP: label = &&L_unary; break;
+                        case CAST_NUM: label = &&L_cast; break;
+                        case BIN_I32_IMM: label = &&L_bin_imm; break;
+                        case MOVE_RESULT_32: label = &&L_move_result_32; break;
+                        case MOVE_RESULT_64: label = &&L_move_result_64; break;
+                        case MOVE_RESULT_OBJ: label = &&L_move_result_obj; break;
+                        case CONST_STR:
+                        case CONST_CLASS:
+                        case NEW_INSTANCE:
+                        case NEW_OBJECT:
+                        case CHECK_CAST:
+                        case INSTANCE_OF:
+                        case NEW_ARRAY:
+                        case ARRAY_LEN:
+                        case AGET:
+                        case APUT:
+                        case FILL_ARRAY:
+                        case FILLED_NEW_ARRAY:
+                        case IGET:
+                        case IPUT:
+                        case SGET:
+                        case SPUT:
+                        case INVOKE_VIRTUAL:
+                        case INVOKE_DIRECT:
+                        case INVOKE_STATIC:
+                        case INVOKE_INTERFACE:
+                        case INVOKE_SUPER:
+                        case MONITOR_ENTER:
+                        case MONITOR_EXIT:
+                            label = &&L_slow;
+                            break;
+                        default: label = &&L_invalid; break;
+                    }
+                }
+                wire_dispatch[wire] = label;
+            }
+            if (use_cache) {
+                std::memcpy(cache.isa,
+                            program_.isa.decode_table.data(), 256);
+                cache.valid = true;
+            }
+        }
+
+        const std::uint8_t* c = code_ + pc_;
+#define VMP_DISPATCH()                                                     \
+    do {                                                                   \
+        if (result_.steps_executed >= max_steps_) {                        \
+            start_pc_ = pc_;                                               \
+            current_op_ = program_.isa.decode(code_[pc_]);                 \
+            fail_flow(Status::kStepLimitExceeded);                         \
+            return result_.status;                                         \
+        }                                                                  \
+        ++result_.steps_executed;                                          \
+        start_pc_ = pc_;                                                   \
+        c = code_ + pc_;                                                   \
+        goto* wire_dispatch[code_[pc_]];                                   \
+    } while (0)
+#define VMP_ROUTE(flow_expr)                                               \
+    do {                                                                   \
+        const Flow routed = (flow_expr);                                   \
+        if (routed == Flow::kContinue) {                                   \
+            VMP_DISPATCH();                                                \
+        }                                                                  \
+        return result_.status;                                             \
+    } while (0)
+
+        VMP_DISPATCH();
+
+    L_nop:
+        pc_ += 1;
+        VMP_DISPATCH();
+    L_move_32:
+        store_scalar(c[1], frame_.regs[c[2]].raw, shld::value_kind::INT);
+        pc_ += 3;
+        VMP_DISPATCH();
+    L_move_64:
+        store_scalar(c[1], frame_.regs[c[2]].raw, shld::value_kind::LONG);
+        pc_ += 3;
+        VMP_DISPATCH();
+    L_move_obj: {
+        const VReg& src_reg = frame_.regs[c[2]];
+        const std::uint16_t slot = src_reg.ref_slot;
+        const jobject ref = src_reg.ref_handle;
+        const std::uint32_t alias = src_reg.alias_id;
+        frame_.pin(slot);
+        frame_.release_reg(env_, frame_.regs[c[1]]);
+        frame_.regs[c[1]].set_ref(ref, alias, slot);
+        pc_ += 3;
+        VMP_DISPATCH();
+    }
+    L_const_32:
+        store_scalar(c[1],
+                     static_cast<std::uint64_t>(
+                         static_cast<std::int64_t>(read_i32_le(c + 2))),
+                     shld::value_kind::INT);
+        pc_ += 6;
+        VMP_DISPATCH();
+    L_const_64:
+        store_scalar(c[1], read_u64_le(c + 2), shld::value_kind::LONG);
+        pc_ += 10;
+        VMP_DISPATCH();
+    L_const_null:
+        store_ref(c[1], nullptr);
+        pc_ += 2;
+        VMP_DISPATCH();
+    L_return_void:
+        result_.status = Status::kOk;
+        result_.ret_kind = shld::value_kind::VOID;
+        return result_.status;
+    L_return_32: {
+        const VReg& reg = frame_.regs[c[1]];
+        result_.status = Status::kOk;
+        result_.ret_kind = shld::value_kind::INT;
+        result_.i32_value = reg.as_i32();
+        result_.i64_value =
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(reg.as_i32()));
+        return result_.status;
+    }
+    L_return_64: {
+        const VReg& reg = frame_.regs[c[1]];
+        result_.status = Status::kOk;
+        result_.ret_kind = shld::value_kind::LONG;
+        result_.i64_value = reg.raw;
+        result_.i32_value = reg.as_i32();
+        return result_.status;
+    }
+    L_return_obj:
+        result_.status = Status::kOk;
+        result_.ret_kind = shld::value_kind::OBJ;
+        result_.obj_value = take_return_ref(frame_.regs[c[1]]);
+        return result_.status;
+    L_goto:
+        pc_ = start_pc_ + static_cast<std::size_t>(
+                              static_cast<std::ptrdiff_t>(read_i32_le(c + 1)));
+        VMP_DISPATCH();
+    L_if_i32: {
+        bool taken = false;
+        eval_branch_condition(c[3], frame_.regs[c[1]].as_i32(),
+                              frame_.regs[c[2]].as_i32(), taken);
+        pc_ = taken ? start_pc_ + static_cast<std::size_t>(
+                                      static_cast<std::ptrdiff_t>(
+                                          read_i32_le(c + 4)))
+                    : pc_ + 8;
+        VMP_DISPATCH();
+    }
+    L_if_obj: {
+        jobject a = frame_.regs[c[1]].ref_handle;
+        jobject b = frame_.regs[c[2]].ref_handle;
+        const bool equal = env_ != nullptr
+                               ? env_->IsSameObject(a, b) == JNI_TRUE
+                               : a == b;
+        bool taken = false;
+        eval_branch_condition(c[3], equal ? 0 : 1, 0, taken);
+        pc_ = taken ? start_pc_ + static_cast<std::size_t>(
+                                      static_cast<std::ptrdiff_t>(
+                                          read_i32_le(c + 4)))
+                    : pc_ + 8;
+        VMP_DISPATCH();
+    }
+    L_if_i32z: {
+        bool taken = false;
+        eval_branch_condition(c[2], frame_.regs[c[1]].as_i32(), 0, taken);
+        pc_ = taken ? start_pc_ + static_cast<std::size_t>(
+                                      static_cast<std::ptrdiff_t>(
+                                          read_i32_le(c + 3)))
+                    : pc_ + 7;
+        VMP_DISPATCH();
+    }
+    L_if_objz: {
+        bool taken = false;
+        eval_branch_condition(
+            c[2], frame_.regs[c[1]].ref_handle != nullptr ? 1 : 0, 0,
+            taken);
+        pc_ = taken ? start_pc_ + static_cast<std::size_t>(
+                                      static_cast<std::ptrdiff_t>(
+                                          read_i32_le(c + 3)))
+                    : pc_ + 7;
+        VMP_DISPATCH();
+    }
+    L_switch: {
+        const std::uint32_t count = read_u32_le(c + 2);
+        const std::int32_t value = frame_.regs[c[1]].as_i32();
+        std::int32_t rel =
+            read_i32_le(c + 6 + static_cast<std::size_t>(count) * 8);
+        std::uint32_t lo = 0;
+        std::uint32_t hi = count;
+        while (lo < hi) {
+            const std::uint32_t mid = lo + (hi - lo) / 2;
+            const std::uint8_t* entry =
+                c + 6 + static_cast<std::size_t>(mid) * 8;
+            const std::int32_t key = read_i32_le(entry);
+            if (key == value) {
+                rel = read_i32_le(entry + 4);
+                break;
+            }
+            if (key < value) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        pc_ = start_pc_ +
+              static_cast<std::size_t>(static_cast<std::ptrdiff_t>(rel));
+        VMP_DISPATCH();
+    }
+    L_throw: {
+        current_op_ = shld::opcode::THROW;
+        const VReg& reg = frame_.regs[c[1]];
+        if (reg.ref_handle == nullptr) {
+            VMP_ROUTE(raise("java/lang/NullPointerException",
+                            Status::kJniException));
+        }
+        frame_.pin(reg.ref_slot);
+        VMP_ROUTE(route_exception(reg.ref_handle, reg.ref_slot,
+                                  Status::kJniException));
+    }
+    L_move_exc: {
+        jobject exc = frame_.exc_ref;
+        const std::uint16_t slot = frame_.exc_slot;
+        frame_.exc_ref = nullptr;
+        frame_.exc_slot = Frame::kNoSlot;
+        frame_.release_reg(env_, frame_.regs[c[1]]);
+        frame_.regs[c[1]].set_ref(exc, 0, slot);
+        pc_ += 2;
+        VMP_DISPATCH();
+    }
+    L_cmp_wide:
+        store_scalar(
+            c[1],
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                cmp_wide(c[4], frame_.regs[c[2]].raw,
+                         frame_.regs[c[3]].raw))),
+            shld::value_kind::INT);
+        pc_ += 5;
+        VMP_DISPATCH();
+    L_unary:
+        store_scalar(c[1],
+                     unary_op_full(false, c[3], frame_.regs[c[2]].raw),
+                     shld::value_kind::LONG);
+        pc_ += 4;
+        VMP_DISPATCH();
+    L_cast:
+        store_scalar(c[1],
+                     unary_op_full(true, c[3], frame_.regs[c[2]].raw),
+                     shld::value_kind::LONG);
+        pc_ += 4;
+        VMP_DISPATCH();
+    L_bin_imm: {
+        current_op_ = shld::opcode::BIN_I32_IMM;
+        const std::int32_t imm = read_i32_le(c + 3);
+        const std::int32_t a = frame_.regs[c[2]].as_i32();
+        const std::int32_t lhs = c[8] == 1 ? imm : a;
+        const std::int32_t rhs = c[8] == 1 ? a : imm;
+        std::int32_t r = 0;
+        if (!bin_i32(c[7], lhs, rhs, r)) {
+            VMP_ROUTE(raise("java/lang/ArithmeticException",
+                            Status::kArithmeticFault, "/ by zero"));
+        }
+        store_scalar(c[1],
+                     static_cast<std::uint64_t>(
+                         static_cast<std::int64_t>(r)),
+                     shld::value_kind::INT);
+        pc_ += 9;
+        VMP_DISPATCH();
+    }
+    L_move_result_32:
+    L_move_result_64: {
+        if (!frame_.has_pending) {
+            current_op_ = program_.isa.decode(code_[pc_]);
+            fail_flow(Status::kInvalidOpcode);
+            return result_.status;
+        }
+        store_scalar(c[1], frame_.pending_raw, frame_.pending_kind);
+        frame_.has_pending = false;
+        pc_ += 2;
+        VMP_DISPATCH();
+    }
+    L_move_result_obj: {
+        if (!frame_.has_pending) {
+            current_op_ = shld::opcode::MOVE_RESULT_OBJ;
+            fail_flow(Status::kInvalidOpcode);
+            return result_.status;
+        }
+        jobject ref = frame_.pending_ref;
+        const std::uint16_t slot = frame_.pending_slot;
+        frame_.pending_ref = nullptr;
+        frame_.pending_slot = Frame::kNoSlot;
+        frame_.release_reg(env_, frame_.regs[c[1]]);
+        frame_.regs[c[1]].set_ref(ref, 0, slot);
+        frame_.has_pending = false;
+        pc_ += 2;
+        VMP_DISPATCH();
+    }
+#define VMP_BINOP_LABEL(num)                                               \
+    L_binop_##num: {                                                       \
+        current_op_ = num;                                                 \
+        std::uint64_t r = 0;                                              \
+        if (!bin_op_full(num, frame_.regs[c[2]].raw,                       \
+                         frame_.regs[c[3]].raw, r)) {                      \
+            VMP_ROUTE(raise("java/lang/ArithmeticException",               \
+                            Status::kArithmeticFault, "/ by zero"));       \
+        }                                                                  \
+        store_scalar(c[1], r, shld::value_kind::LONG);                     \
+        pc_ += 4;                                                          \
+        VMP_DISPATCH();                                                    \
+    }
+        VMP_BINOP_LABEL(32) VMP_BINOP_LABEL(33) VMP_BINOP_LABEL(34)
+        VMP_BINOP_LABEL(35) VMP_BINOP_LABEL(36) VMP_BINOP_LABEL(37)
+        VMP_BINOP_LABEL(38) VMP_BINOP_LABEL(39) VMP_BINOP_LABEL(40)
+        VMP_BINOP_LABEL(41) VMP_BINOP_LABEL(42) VMP_BINOP_LABEL(43)
+        VMP_BINOP_LABEL(44) VMP_BINOP_LABEL(45) VMP_BINOP_LABEL(46)
+        VMP_BINOP_LABEL(47) VMP_BINOP_LABEL(48) VMP_BINOP_LABEL(49)
+        VMP_BINOP_LABEL(50) VMP_BINOP_LABEL(51) VMP_BINOP_LABEL(52)
+        VMP_BINOP_LABEL(53) VMP_BINOP_LABEL(54) VMP_BINOP_LABEL(55)
+        VMP_BINOP_LABEL(56) VMP_BINOP_LABEL(57) VMP_BINOP_LABEL(58)
+        VMP_BINOP_LABEL(59) VMP_BINOP_LABEL(60) VMP_BINOP_LABEL(61)
+        VMP_BINOP_LABEL(62) VMP_BINOP_LABEL(63)
+#undef VMP_BINOP_LABEL
+    L_slow: {
+        current_op_ = program_.isa.decode(code_[pc_]);
+        const Flow flow = step(current_op_);
+        if (flow == Flow::kContinue) {
+            VMP_DISPATCH();
+        }
+        return result_.status;
+    }
+    L_invalid:
+        current_op_ = program_.isa.decode(code_[pc_]);
+        fail_flow(Status::kInvalidOpcode);
+        return result_.status;
+#undef VMP_ROUTE
+#undef VMP_DISPATCH
+#else
+        return run_checked();
+#endif
     }
 
 private:
@@ -1075,11 +1496,33 @@ Flow Runner::step(std::uint8_t op) noexcept {
             }
             const std::int32_t value = frame_.regs[c[1]].as_i32();
             std::int32_t rel = read_i32_le(c + 6 + static_cast<std::size_t>(count) * 8);
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const std::uint8_t* entry = c + 6 + static_cast<std::size_t>(i) * 8;
-                if (read_i32_le(entry) == value) {
-                    rel = read_i32_le(entry + 4);
-                    break;
+            if (meta_.verified) {
+                // Keys are strictly ascending (load-time
+                // verified): binary search.
+                std::uint32_t lo = 0;
+                std::uint32_t hi = count;
+                while (lo < hi) {
+                    const std::uint32_t mid = lo + (hi - lo) / 2;
+                    const std::uint8_t* entry =
+                        c + 6 + static_cast<std::size_t>(mid) * 8;
+                    const std::int32_t key = read_i32_le(entry);
+                    if (key == value) {
+                        rel = read_i32_le(entry + 4);
+                        break;
+                    }
+                    if (key < value) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            } else {
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const std::uint8_t* entry = c + 6 + static_cast<std::size_t>(i) * 8;
+                    if (read_i32_le(entry) == value) {
+                        rel = read_i32_le(entry + 4);
+                        break;
+                    }
                 }
             }
             return jump(rel);

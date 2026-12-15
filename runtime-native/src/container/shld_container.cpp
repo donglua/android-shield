@@ -1,6 +1,7 @@
 #include <shield/container/shld_container.hpp>
 
 #include <shield/inflate.hpp>
+#include <shield/vmp_verifier.hpp>
 
 #include <cstring>
 
@@ -467,6 +468,15 @@ Status load_vmp_program(const ShldContainer& container, VmpProgram& out) noexcep
     status = parse_methods_section(methods_plain, out.methods);
     if (status != Status::kOk) {
         return status;
+    }
+    // Static bytecode verification: every method must prove its
+    // operands and control-flow targets in bounds before the
+    // interpreter may run it on the unchecked dispatch path.
+    for (MethodMeta& meta : out.methods.methods) {
+        status = verify_vmp_method(out.isa, out.pools, out.methods, meta);
+        if (status != Status::kOk) {
+            return status;
+        }
     }
     return Status::kOk;
 }
