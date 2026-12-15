@@ -189,7 +189,7 @@ Nonce 与密钥派生约定：
 规则来源由 `rules_source`（`default` / `config` / `cli`）记录，保护档位由
 `vmp.scope`（`core` / `app` / `all`）决定：
 
-| `scope` | 入选范围 | 自动排除（UI 继承树 + 生成代码） | 系统强制排除（`com.shield.rt.*` + `androidx.*` + Compose） |
+| `scope` | 入选范围 | 自动排除（UI 继承树 + 生成代码） | 系统强制排除（`com.shield.rt.*` + `androidx.*` + Compose + Flutter） |
 | :--- | :--- | :---: | :---: |
 | **`core`**（无配置时 CLI 默认） | `<manifest包名>.*` ∪ `include` ∪ `annotations` | ✅ 开启 | ✅ 不可关闭 |
 | **`app`** | `<manifest包名>.*` ∪ `include` ∪ `annotations` | ❌ 关闭 | ✅ 不可关闭 |
@@ -210,6 +210,7 @@ Nonce 与密钥派生约定：
    - 运行时桥接包 `com.shield.rt.*`
    - AndroidX：`androidx.*` 全部包（含 Compose 包），与 Compose 同级强制排除，显式 `include` 也不覆盖；命中规则但被此排除的方法计入 `coverage.androidx_excluded_methods`。
    - Jetpack Compose：业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons` 合成类识别），命中规则但被此排除的方法计入 `coverage.compose_excluded_methods`（`androidx.*` 包内方法计入上一项，不重复计数）。
+   - Flutter：`io.flutter.*` 全部包（含 embedding、plugin-common 通道编解码、PlatformView/纹理与 `io.flutter.plugins.*` 注册类），以及任意包下实现 Flutter 插件入口接口（`FlutterPlugin`、`ActivityAware`、`MethodChannel$MethodCallHandler`、`PlatformViewFactory`，含经子接口/插件基类传递与 `$*` 内部类）的类——第三方插件与宿主通道 handler 不在 `io.flutter.*` 下，按跨 MultiDex 继承闭包识别（结合 `--r8-mapping` 原名）；显式 `include` 也不覆盖，命中规则但被此排除的方法计入 `coverage.flutter_excluded_methods`。Dart 业务代码在 AOT 产物中、不在 DEX 内，不受此排除影响。
 2. **用户显式 `exclude`**：永远优先于 `include` 与 `annotations`；规则之间无先后顺序。
 3. **`scope: core` 自动排除**（命中规则但被此排除的方法计入 `coverage.auto_excluded_methods`；被 `annotations` 如 `@VmpProtect` 显式打标的方法可穿透此层）：
    - **跨 MultiDex UI 继承树**：扫描全部 `classes*.dex` 的 `superclass` / `interfaces` 传递闭包（结合 `--r8-mapping`），自动识别继承/实现自 `Activity`、`Fragment`、`View`、`Dialog`、`PopupWindow`、`Adapter`、`RecyclerView$Adapter` / `ViewHolder` / `ItemDecoration` / `LayoutManager`、`PagerAdapter`、`ViewBinding`、`ViewDataBinding`、`Application` 的类及其 `$*` 内部类/匿名类。不依赖包名启发式，抗 R8 混淆且兼容多模块。

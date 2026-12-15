@@ -86,7 +86,7 @@ crates/shield-dex/src/
 - **注解匹配**：若配置 `rules.annotations`，解析 `annotations_directory_item` 中的方法级与类级 `RuntimeVisibleAnnotations`（类级注解默认覆盖该类下全部非合成成员方法）。
 - **集合求值**：`(annotations ∪ include) \ exclude`。
 - **保护档位（`vmp.scope`）**：支持 `core`（默认：`<manifest包名>.*` ∪ `include` ∪ `annotations`，并启用跨 DEX UI 继承树与生成代码自动排除）、`app`（同基线但关闭自动排除）与 `all`（`include` 与 `annotations` 均为空时选 `*`，有规则时只选规则本身）。无配置文件且传入 `--include`（未传 `--scope`）时自动切为 `all`；`--exclude` 始终为追加语义。
-- **系统强制排除（不可关闭）**：运行时桥接包 `com.shield.rt.*`、AndroidX（`androidx.*` 全部包，显式 `include` 也不覆盖）与 Jetpack Compose（含 `Landroidx/compose/runtime/Composer;` 参数或 `@Composable` 注解的业务方法、`ComposableSingletons` 合成类）内置强制排除，无需写入 YAML；命中且未被用户 `exclude` 的 AndroidX 方法记入 `coverage.androidx_excluded_methods`，业务 Compose 方法记入 `coverage.compose_excluded_methods`。
+- **系统强制排除（不可关闭）**：运行时桥接包 `com.shield.rt.*`、AndroidX（`androidx.*` 全部包，显式 `include` 也不覆盖）、Jetpack Compose（含 `Landroidx/compose/runtime/Composer;` 参数或 `@Composable` 注解的业务方法、`ComposableSingletons` 合成类）与 Flutter（`io.flutter.*` 全部包，及任意包下实现 `FlutterPlugin`、`ActivityAware`、`MethodChannel$MethodCallHandler`、`PlatformViewFactory` 的类，按跨 MultiDex 继承闭包与 R8 原名识别）内置强制排除，无需写入 YAML；命中且未被用户 `exclude` 的 AndroidX 方法记入 `coverage.androidx_excluded_methods`，业务 Compose 方法记入 `coverage.compose_excluded_methods`，Flutter 方法记入 `coverage.flutter_excluded_methods`。
 - **`core` 自动排除（`AutoExcludeIndex`）**：跨全 APK MultiDex 构建类继承闭包（结合 `--r8-mapping`），自动排除 `Activity`/`Fragment`/`View`/`Dialog`/`PopupWindow`/`Adapter`/`RecyclerView$*`/`PagerAdapter`/`ViewBinding`/`ViewDataBinding`/`Application` 及其 `$*` 内部类，并排除全包 `*.R`/`*.R$*`/`*.BR`/`*.BuildConfig`/`*.databinding.*` 与 Dagger/Hilt/`*$serializer` 胶水生成类（显式注解选中 `via_annotation` 可穿透此层）；被此排除的方法记入 `coverage.auto_excluded_methods`。
 - protect 控制台打印 `rules_source`、`scope`、生效 include/exclude 清单与 coverage；用户规则命中 0 个方法或 `core`/`app` manifest 包名未命中任何类时，在控制台与 `report.json` 输出告警。
 
@@ -362,7 +362,7 @@ return-object v0
 1 -> com.example.risk.Engine#eval(II)Z | dex=classes2.dex | vmp_bytes=92 | tries=0
 ```
 
-`report.json` 记录各 DEX 槽位增量、受保护方法数与每个被跳过方法的精确 `skip_reason` 与定位详情，供 CI 审计与告警。其中 `coverage` 字段给出虚拟化覆盖率：总定义方法数、规则选中数、已虚拟化数及占总数/选中数的百分比、跳过数、未选中数（规则排除或不在范围内，保持明文 DEX）、AndroidX 排除数（`androidx_excluded_methods`）、Compose 排除数（`compose_excluded_methods`）与 `core` 自动排除数（`auto_excluded_methods`，三者均为未选中数的子集），以及按 DEX 分项与跳过原因计数（降序，含最多 5 个定位示例签名）。`protect` 控制台只打印一行 coverage 摘要（计数与 Top 跳过原因），被跳过方法签名只写 `report.json`。
+`report.json` 记录各 DEX 槽位增量、受保护方法数与每个被跳过方法的精确 `skip_reason` 与定位详情，供 CI 审计与告警。其中 `coverage` 字段给出虚拟化覆盖率：总定义方法数、规则选中数、已虚拟化数及占总数/选中数的百分比、跳过数、未选中数（规则排除或不在范围内，保持明文 DEX）、AndroidX 排除数（`androidx_excluded_methods`）、Compose 排除数（`compose_excluded_methods`）、Flutter 排除数（`flutter_excluded_methods`）与 `core` 自动排除数（`auto_excluded_methods`，均为未选中数的子集），以及按 DEX 分项与跳过原因计数（降序，含最多 5 个定位示例签名）。`protect` 控制台只打印一行 coverage 摘要（计数与 Top 跳过原因），被跳过方法签名只写 `report.json`。
 
 ### 8.2 五级自动化验证门禁
 

@@ -103,7 +103,10 @@ android-shield/
 
 配置文件可选。无 `--config` 时默认 `scope` 为 `core`：按 APK manifest
 包名选中应用包，内置强制排除运行时包（`com.shield.rt.*`）、AndroidX
-（`androidx.*`，显式 `include` 也不覆盖）与 Jetpack Compose，并在 `core` 下自动通过**跨 MultiDex 类继承树**排除 UI 组件
+（`androidx.*`，显式 `include` 也不覆盖）、Jetpack Compose 与 Flutter
+（`io.flutter.*` 及实现 `FlutterPlugin` / `ActivityAware` /
+`MethodChannel$MethodCallHandler` / `PlatformViewFactory` 的插件与宿主
+handler 类），并在 `core` 下自动通过**跨 MultiDex 类继承树**排除 UI 组件
 （`Activity`、`Fragment`、`View`、`Dialog`、`Adapter`、`ViewHolder`、
 `ViewBinding`、`Application` 及其内部类）及生成代码（`*.R`、`*.BR`、
 `*.BuildConfig`、`*.databinding.*`、Dagger/Hilt/`*$serializer`）。
