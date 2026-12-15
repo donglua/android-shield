@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -346,6 +347,84 @@ int test_fast_and_array_jni_entries(shield::testing::MockJniHarness& jni) {
     return 0;
 }
 
+
+// VMP -> VMP direct dispatch through the JNI entry: the child
+// frame runs inside the interpreter, so no Call*MethodA traffic
+// and no unhandled_exception escape to the entry result.
+int test_vmp_dispatch_through_jni_entry(
+    shield::testing::MockJniHarness& jni) {
+    shield::container::VmpProgram prog;
+    for (std::size_t i = 0; i < 256; ++i) {
+        prog.isa.decode_table[i] = static_cast<std::uint8_t>(i);
+    }
+    const char* strings[] = {"Lx/Entry;", "x/Entry", "leaf", "()I"};
+    std::vector<std::uint8_t> blob;
+    for (const char* text : strings) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+    }
+    prog.pools.header.str_blob_off = 48;
+    prog.pools.plaintext.assign(48, 0);
+    prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(),
+                                blob.end());
+    prog.pools.header.param_kinds_off =
+        static_cast<std::uint32_t>(prog.pools.plaintext.size());
+    prog.pools.types.push_back({0, 1});
+    shield::container::PoolMethodEntry pool_method;
+    pool_method.owner_type_idx = 0;
+    pool_method.name_str_idx = 2;
+    pool_method.desc_str_idx = 3;
+    pool_method.flags = 0x0001;
+    pool_method.ret_kind = shld::value_kind::INT;
+    pool_method.dispatch_idx_plus_1 = 1;
+    prog.pools.methods.push_back(pool_method);
+    shield::container::DispatchSlice slice;
+    slice.exact_owner_vmp_id = 1;
+    prog.dispatch.slices.push_back(slice);
+    prog.clinit_done_size = 1;
+    prog.clinit_done = std::make_unique<std::atomic<std::uint8_t>[]>(1);
+    prog.clinit_done[0].store(0);
+
+    std::vector<std::uint8_t> caller = {
+        shld::opcode::INVOKE_STATIC, 0, 0, 0, 0, 0,
+        shld::opcode::MOVE_RESULT_32, 0,
+        shld::opcode::RETURN_32, 0};
+    std::vector<std::uint8_t> leaf = {shld::opcode::CONST_32, 0, 17, 0, 0, 0,
+                                      shld::opcode::RETURN_32, 0};
+    shield::container::MethodMeta caller_meta;
+    caller_meta.code_len = static_cast<std::uint32_t>(caller.size());
+    caller_meta.registers_size = 1;
+    caller_meta.flags = 0x0001;
+    caller_meta.ret_kind = shld::value_kind::INT;
+    shield::container::MethodMeta leaf_meta;
+    leaf_meta.code_off = caller_meta.code_len;
+    leaf_meta.code_len = static_cast<std::uint32_t>(leaf.size());
+    leaf_meta.registers_size = 1;
+    leaf_meta.flags = 0x0001;
+    leaf_meta.ret_kind = shld::value_kind::INT;
+    prog.methods.method_count = 2;
+    prog.methods.code_blob = caller;
+    prog.methods.code_blob.insert(prog.methods.code_blob.end(), leaf.begin(),
+                                  leaf.end());
+    prog.methods.methods = {caller_meta, leaf_meta};
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    const std::uint64_t no_scalars[4] = {0, 0, 0, 0};
+    const std::size_t call_int_before = jni.state.call_int_method_calls;
+    CHECK(interp.execute_jni_fast(&jni.env, prog, 0, nullptr, no_scalars,
+                                  nullptr, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 17);
+    CHECK(res.unhandled_exception == nullptr);
+    CHECK(jni.state.call_int_method_calls == call_int_before);
+    CHECK(jni.env.ExceptionCheck() == JNI_FALSE);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -357,6 +436,7 @@ int main() {
     CHECK(jni.vm.GetEnv(&raw_env, JNI_VERSION_1_6) == JNI_OK);
     CHECK(raw_env == &jni.env);
     if (test_fast_and_array_jni_entries(jni) != 0) return 1;
+    if (test_vmp_dispatch_through_jni_entry(jni) != 0) return 1;
 
     const auto prog = make_jni_test_program();
     shield::VmpInterpreter interp;

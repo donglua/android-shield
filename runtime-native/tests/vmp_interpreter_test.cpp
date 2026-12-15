@@ -9,6 +9,9 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -3280,6 +3283,477 @@ int test_frame_arena_stability_and_ref_slots() {
     return 0;
 }
 
+
+// ---- VMP -> VMP direct dispatch fixtures ----
+// Hand-built programs with identity ISA, a small pool, and a
+// dispatch table, mirroring what the host emitter produces.
+struct DispatchFixture {
+    shield::container::VmpProgram prog;
+    std::vector<std::uint8_t> blob;
+    std::vector<std::uint8_t> pool_param_kinds;
+
+    DispatchFixture() {
+        for (std::size_t i = 0; i < 256; ++i) {
+            prog.isa.decode_table[i] = static_cast<std::uint8_t>(i);
+        }
+    }
+
+    std::uint32_t add_string(const char* text) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+        return static_cast<std::uint32_t>(prog.pools.strings.size() - 1);
+    }
+
+    std::uint32_t add_type(const char* descriptor) {
+        std::string findclass = descriptor;
+        if (findclass.size() > 2 && findclass.front() == 'L' &&
+            findclass.back() == ';') {
+            findclass = findclass.substr(1, findclass.size() - 2);
+        }
+        shield::container::PoolTypeEntry entry;
+        entry.desc_str_idx = add_string(descriptor);
+        entry.findclass_str_idx = add_string(findclass.c_str());
+        prog.pools.types.push_back(entry);
+        return static_cast<std::uint32_t>(prog.pools.types.size() - 1);
+    }
+
+    std::uint32_t add_pool_method(std::uint32_t owner, const char* name,
+                                  const char* desc, std::uint16_t flags,
+                                  std::uint32_t dispatch_idx_plus_1) {
+        shield::container::PoolMethodEntry method;
+        method.owner_type_idx = owner;
+        method.name_str_idx = add_string(name);
+        method.desc_str_idx = add_string(desc);
+        method.param_kinds_rel_off =
+            static_cast<std::uint32_t>(pool_param_kinds.size());
+        method.flags = flags;
+        method.ret_kind = shld::value_kind::INT;
+        method.param_count = 0;
+        method.dispatch_idx_plus_1 = dispatch_idx_plus_1;
+        prog.pools.methods.push_back(method);
+        return static_cast<std::uint32_t>(prog.pools.methods.size() - 1);
+    }
+
+    std::uint32_t add_method(std::uint16_t regs, std::uint16_t ins,
+                             std::uint16_t flags,
+                             std::uint32_t declaring_class_idx,
+                             const std::vector<std::uint8_t>& code,
+                             const std::vector<shield::container::TryEntry>&
+                                 tries = {}) {
+        shield::container::MethodMeta meta;
+        meta.declaring_class_idx = declaring_class_idx;
+        meta.code_off =
+            static_cast<std::uint32_t>(prog.methods.code_blob.size());
+        meta.code_len = static_cast<std::uint32_t>(code.size());
+        meta.try_start_idx =
+            static_cast<std::uint32_t>(prog.methods.tries.size());
+        meta.try_count = static_cast<std::uint16_t>(tries.size());
+        meta.registers_size = regs;
+        meta.ins_size = ins;
+        meta.flags = flags;
+        meta.ret_kind = shld::value_kind::INT;
+        meta.param_count = 0;
+        prog.methods.tries.insert(prog.methods.tries.end(), tries.begin(),
+                                  tries.end());
+        prog.methods.code_blob.insert(prog.methods.code_blob.end(),
+                                      code.begin(), code.end());
+        prog.methods.methods.push_back(meta);
+        prog.methods.method_count =
+            static_cast<std::uint32_t>(prog.methods.methods.size());
+        return prog.methods.method_count - 1;
+    }
+
+    void add_slice(std::uint32_t exact, bool monomorphic_final,
+                   const std::vector<std::pair<std::uint32_t, std::uint32_t>>&
+                       entries) {
+        shield::container::DispatchSlice slice;
+        slice.exact_owner_vmp_id = exact;
+        slice.entries_start =
+            static_cast<std::uint32_t>(prog.dispatch.entries.size());
+        slice.entry_len = static_cast<std::uint16_t>(entries.size());
+        slice.flags = monomorphic_final
+                          ? shield::container::DispatchSlice::
+                                kDispatchMonomorphicFinal
+                          : 0;
+        for (const auto& entry : entries) {
+            prog.dispatch.entries.push_back({entry.first, entry.second});
+        }
+        prog.dispatch.slices.push_back(slice);
+    }
+
+    void finish() {
+        prog.pools.header.str_blob_off = 48;
+        prog.pools.plaintext.assign(48, 0);
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(),
+                                    blob.end());
+        prog.pools.header.param_kinds_off =
+            static_cast<std::uint32_t>(prog.pools.plaintext.size());
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(),
+                                    pool_param_kinds.begin(),
+                                    pool_param_kinds.end());
+        prog.clinit_done_size = prog.pools.types.size();
+        prog.clinit_done =
+            std::make_unique<std::atomic<std::uint8_t>[]>(prog.clinit_done_size);
+        for (std::size_t i = 0; i < prog.clinit_done_size; ++i) {
+            prog.clinit_done[i].store(0);
+        }
+    }
+};
+
+std::vector<std::uint8_t> code_const_return(std::int32_t value) {
+    std::vector<std::uint8_t> code;
+    push_const32(code, 0, value);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+    return code;
+}
+
+std::vector<std::uint8_t> code_invoke_return(std::uint8_t op,
+                                             std::uint32_t pool_idx,
+                                             std::uint8_t receiver_reg,
+                                             bool has_receiver) {
+    std::vector<std::uint8_t> code;
+    code.push_back(op);
+    push_u32_le(code, pool_idx);
+    code.push_back(has_receiver ? 1 : 0);
+    if (has_receiver) {
+        code.push_back(receiver_reg);
+    }
+    code.push_back(shld::opcode::MOVE_RESULT_32);
+    code.push_back(0);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+    return code;
+}
+
+int test_vmp_dispatch_static_clinit_once() {
+    shield::testing::MockJniHarness jni;
+    DispatchFixture fx;
+    const std::uint32_t cls = fx.add_type("Lx/Clinit;");
+    fx.add_slice(1, false, {});
+    fx.add_pool_method(cls, "boot", "()I", 0x0001, 1);
+    fx.add_method(2, 0, 0x0001, cls,
+                  code_invoke_return(shld::opcode::INVOKE_STATIC, 0, 0,
+                                     false));
+    fx.add_method(1, 0, 0x0001, cls, code_const_return(42));
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(fx.prog, 0, nullptr, 0, res, &jni.env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 42);
+    CHECK(jni.state.get_static_method_id_calls == 1);
+    const std::size_t find_after_first = jni.state.find_class_calls;
+    CHECK(interp.execute(fx.prog, 0, nullptr, 0, res, &jni.env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 42);
+    // Second call: clinit bitmap set, zero JNI resolution.
+    CHECK(jni.state.get_static_method_id_calls == 1);
+    CHECK(jni.state.find_class_calls == find_after_first);
+    CHECK(jni.state.call_int_method_calls == 0);
+    return 0;
+}
+
+int test_vmp_dispatch_super_and_virtual_share_pool_entry() {
+    shield::testing::MockJniHarness jni;
+    DispatchFixture fx;
+    const std::uint32_t base = fx.add_type("Lx/Base;");
+    const std::uint32_t sub = fx.add_type("Lx/SubVirt;");
+    // exact = Base.m (0); SubVirt receivers dispatch to 1.
+    fx.add_slice(0, false, {{base, 0}, {sub, 1}});
+    // Pool flags deliberately claim static+ctor+interface: the
+    // interpreter must dispatch by opcode, never by these bits.
+    fx.add_pool_method(base, "m", "()I", 0x0007, 1);
+    fx.add_method(2, 1, 0, base, code_const_return(10));  // Base.m
+    std::vector<std::uint8_t> sub_code;
+    sub_code.push_back(shld::opcode::INVOKE_SUPER);
+    push_u32_le(sub_code, 0);
+    sub_code.push_back(1);
+    sub_code.push_back(2);  // receiver v2 (regs 3, ins 1)
+    sub_code.push_back(shld::opcode::MOVE_RESULT_32);
+    sub_code.push_back(0);
+    push_const32(sub_code, 1, 1);
+    sub_code.push_back(shld::opcode::ADD_I32);
+    sub_code.insert(sub_code.end(), {0, 0, 1});
+    sub_code.push_back(shld::opcode::RETURN_32);
+    sub_code.push_back(0);
+    fx.add_method(3, 1, 0, sub, sub_code);  // SubVirt.m = super + 1
+    fx.add_method(2, 1, 0, sub,
+                  code_invoke_return(shld::opcode::INVOKE_VIRTUAL, 0, 1,
+                                     true));  // caller virtual
+    fx.add_method(2, 1, 0, sub,
+                  code_invoke_return(shld::opcode::INVOKE_SUPER, 0, 1,
+                                     true));  // caller super
+    fx.add_method(2, 1, 0, sub,
+                  code_invoke_return(shld::opcode::INVOKE_DIRECT, 0, 1,
+                                     true));  // caller direct
+    fx.finish();
+
+    jobject receiver = jni.make_typed_object("x/SubVirt", 99);
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    const std::uint64_t no_scalars[4] = {0, 0, 0, 0};
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 2, receiver, no_scalars,
+                                  nullptr, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 11);  // virtual -> SubVirt.m -> super + 1
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 3, receiver, no_scalars,
+                                  nullptr, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 10);  // super -> Base.m, same pool entry
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 4, receiver, no_scalars,
+                                  nullptr, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 10);  // direct -> exact owner
+    CHECK(jni.state.call_int_method_calls == 0);
+    return 0;
+}
+
+int test_vmp_dispatch_plain_and_dynamic_receivers_fall_back() {
+    shield::testing::MockJniHarness jni;
+    DispatchFixture fx;
+    const std::uint32_t base = fx.add_type("Lx/Base;");
+    const std::uint32_t sub_virt = fx.add_type("Lx/SubVirt;");
+    fx.add_type("Lx/SubPlain;");
+    fx.add_type("Lx/SubDynamic;");
+    // SubPlain (non-virtualized override) is absent on purpose.
+    fx.add_slice(0, false, {{base, 0}, {sub_virt, 1}});
+    fx.add_pool_method(base, "m", "()I", 0, 1);
+    fx.add_method(2, 1, 0, base, code_const_return(10));
+    fx.add_method(2, 1, 0, sub_virt, code_const_return(11));
+    fx.add_method(2, 1, 0, base,
+                  code_invoke_return(shld::opcode::INVOKE_VIRTUAL, 0, 1,
+                                     true));
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    const std::uint64_t no_scalars[4] = {0, 0, 0, 0};
+    auto call = [&](jobject receiver) {
+        return interp.execute_jni_fast(&jni.env, fx.prog, 2, receiver,
+                                       no_scalars, nullptr, nullptr, res);
+    };
+    CHECK(call(jni.make_typed_object("x/SubVirt", 99)) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 11);
+    CHECK(jni.state.call_int_method_calls == 0);
+
+    jobject plain = jni.make_typed_object("x/SubPlain", 77);
+    CHECK(call(plain) == shield::Status::kOk);
+    CHECK(res.i32_value == 77);  // JNI fallback result
+    CHECK(jni.state.call_int_method_calls == 1);
+    const std::size_t find_after_plain = jni.state.find_class_calls;
+    const std::size_t get_after_plain = jni.state.get_method_id_calls;
+    CHECK(call(plain) == shield::Status::kOk);
+    CHECK(res.i32_value == 77);
+    CHECK(jni.state.call_int_method_calls == 2);
+    // PIC caches the fallback: no re-resolution on the repeat.
+    CHECK(jni.state.find_class_calls == find_after_plain);
+    CHECK(jni.state.get_method_id_calls == get_after_plain);
+
+    CHECK(call(jni.make_typed_object("x/SubDynamic", 88)) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 88);
+    CHECK(jni.state.call_int_method_calls == 3);
+    return 0;
+}
+
+int test_vmp_dispatch_interface_and_synchronized() {
+    shield::testing::MockJniHarness jni;
+    DispatchFixture fx;
+    const std::uint32_t iface = fx.add_type("Lx/I;");
+    const std::uint32_t impl = fx.add_type("Lx/ImplA;");
+    const std::uint32_t base = fx.add_type("Lx/Base;");
+    // Slice 0: interface owner, no exact target.
+    fx.add_slice(shield::container::DispatchSlice::kNoVmpMethod, false,
+                 {{impl, 0}});
+    // Slice 1: synchronized instance method, monomorphic.
+    fx.add_slice(2, true, {});
+    // Slice 2: synchronized static method.
+    fx.add_slice(3, false, {});
+    fx.add_pool_method(iface, "work", "()I", 0x0004, 1);
+    fx.add_pool_method(base, "sync", "()I", 0, 2);
+    fx.add_pool_method(base, "syncStatic", "()I", 0x0001, 3);
+    fx.add_method(2, 1, 0, impl, code_const_return(33));       // ImplA.work
+    fx.add_method(2, 1, 0, iface,
+                  code_invoke_return(shld::opcode::INVOKE_INTERFACE, 0, 1,
+                                     true));                   // caller
+    fx.add_method(2, 1, 0x0004, base, code_const_return(5));   // sync
+    fx.add_method(1, 0, 0x0001 | 0x0004, base,
+                  code_const_return(6));                       // syncStatic
+    fx.add_method(2, 1, 0, base,
+                  code_invoke_return(shld::opcode::INVOKE_VIRTUAL, 1, 1,
+                                     true));                   // sync caller
+    fx.add_method(2, 0, 0x0001, base,
+                  code_invoke_return(shld::opcode::INVOKE_STATIC, 2, 0,
+                                     false));                  // static caller
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    const std::uint64_t no_scalars[4] = {0, 0, 0, 0};
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 1,
+                                  jni.make_typed_object("x/ImplA", 44),
+                                  no_scalars, nullptr, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 33);
+    CHECK(jni.state.call_int_method_calls == 0);
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 1,
+                                  jni.make_typed_object("x/ImplB", 44),
+                                  no_scalars, nullptr, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 44);  // unknown implementation: JNI
+    CHECK(jni.state.call_int_method_calls == 1);
+
+    jobject receiver = jni.make_typed_object("x/Base", 0);
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 4, receiver, no_scalars,
+                                  nullptr, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 5);
+    CHECK(jni.state.monitor_enter_objects.size() == 1);
+    CHECK(jni.state.monitor_enter_objects[0] == receiver);
+    CHECK(jni.state.monitor_exit_objects.size() == 1);
+    CHECK(jni.state.monitor_depths[receiver] == 0);
+
+    CHECK(interp.execute(fx.prog, 5, nullptr, 0, res, &jni.env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 6);
+    CHECK(jni.state.monitor_enter_objects.size() == 2);
+    CHECK(jni.state.monitor_exit_objects.size() == 2);
+    for (const auto& depth : jni.state.monitor_depths) {
+        CHECK(depth.second == 0);
+    }
+    return 0;
+}
+
+int test_vmp_dispatch_synchronized_throwing_balances_monitor() {
+    shield::testing::MockJniHarness jni;
+    DispatchFixture fx;
+    const std::uint32_t base = fx.add_type("Lx/Base;");
+    fx.add_slice(0, true, {});
+    fx.add_pool_method(base, "sync", "()I", 0, 1);
+    std::vector<std::uint8_t> throwing = {shld::opcode::CONST_NULL, 0,
+                                          shld::opcode::THROW, 0};
+    fx.add_method(2, 1, 0x0004, base, throwing);
+    fx.add_method(2, 1, 0, base,
+                  code_invoke_return(shld::opcode::INVOKE_VIRTUAL, 0, 1,
+                                     true));
+    fx.finish();
+
+    jobject receiver = jni.make_typed_object("x/Base", 0);
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    const std::uint64_t no_scalars[4] = {0, 0, 0, 0};
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 1, receiver, no_scalars,
+                                  nullptr, nullptr, res) ==
+          shield::Status::kJniException);
+    CHECK(jni.state.last_thrown_class ==
+          "java/lang/NullPointerException");
+    CHECK(jni.state.monitor_enter_objects.size() == 1);
+    CHECK(jni.state.monitor_exit_objects.size() == 1);
+    CHECK(jni.state.monitor_depths[receiver] == 0);
+    return 0;
+}
+
+int test_vmp_dispatch_cross_frame_exception() {
+    shield::testing::MockJniHarness jni;
+    DispatchFixture fx;
+    const std::uint32_t base = fx.add_type("Lx/Base;");
+    const std::uint32_t npe =
+        fx.add_type("Ljava/lang/NullPointerException;");
+    fx.add_slice(1, false, {});
+    fx.add_pool_method(base, "boom", "()I", 0x0001, 1);
+    // Caller with a typed try around the direct call.
+    std::vector<std::uint8_t> caller;
+    caller.push_back(shld::opcode::INVOKE_STATIC);
+    push_u32_le(caller, 0);
+    caller.push_back(0);  // argc; invoke spans pc 0..6
+    caller.push_back(shld::opcode::MOVE_RESULT_32);
+    caller.push_back(0);
+    push_const32(caller, 0, 1);
+    caller.push_back(shld::opcode::RETURN_32);
+    caller.push_back(0);
+    const std::uint32_t handler_pc =
+        static_cast<std::uint32_t>(caller.size());
+    caller.push_back(shld::opcode::MOVE_EXC);
+    caller.push_back(1);
+    push_const32(caller, 0, 7);
+    caller.push_back(shld::opcode::RETURN_32);
+    caller.push_back(0);
+    shield::container::TryEntry try_entry;
+    try_entry.start_pc = 0;
+    try_entry.end_pc = 6;
+    try_entry.handler_pc = handler_pc;
+    try_entry.catch_type_idx = npe;
+    fx.add_method(2, 0, 0x0001, base, caller, {try_entry});
+    std::vector<std::uint8_t> throwing = {shld::opcode::CONST_NULL, 0,
+                                          shld::opcode::THROW, 0};
+    fx.add_method(1, 0, 0x0001, base, throwing);
+    fx.add_method(2, 0, 0x0001, base,
+                  code_invoke_return(shld::opcode::INVOKE_STATIC, 0, 0,
+                                     false));
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(fx.prog, 0, nullptr, 0, res, &jni.env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 7);
+    // Caught in the parent frame: nothing reached env->Throw().
+    CHECK(jni.state.last_thrown == nullptr);
+    CHECK(!jni.state.has_exception);
+
+    // Uncaught: the outermost frame throws to Java exactly once.
+    CHECK(interp.execute(fx.prog, 2, nullptr, 0, res, &jni.env) ==
+          shield::Status::kJniException);
+    CHECK(jni.state.last_thrown_class ==
+          "java/lang/NullPointerException");
+    return 0;
+}
+
+int test_vmp_dispatch_recursion_depth_guard() {
+    shield::testing::MockJniHarness jni;
+    DispatchFixture fx;
+    const std::uint32_t base = fx.add_type("Lx/Base;");
+    const std::uint32_t soe = fx.add_type("Ljava/lang/StackOverflowError;");
+    fx.add_slice(0, false, {});
+    fx.add_pool_method(base, "recurse", "()I", 0x0001, 1);
+    std::vector<std::uint8_t> code;
+    code.push_back(shld::opcode::INVOKE_STATIC);
+    push_u32_le(code, 0);
+    code.push_back(0);  // invoke spans pc 0..6
+    code.push_back(shld::opcode::MOVE_RESULT_32);
+    code.push_back(0);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+    const std::uint32_t handler_pc = static_cast<std::uint32_t>(code.size());
+    code.push_back(shld::opcode::MOVE_EXC);
+    code.push_back(1);
+    push_const32(code, 0, 99);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+    shield::container::TryEntry try_entry;
+    try_entry.start_pc = 0;
+    try_entry.end_pc = 6;
+    try_entry.handler_pc = handler_pc;
+    try_entry.catch_type_idx = soe;
+    fx.add_method(2, 0, 0x0001, base, code, {try_entry});
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(fx.prog, 0, nullptr, 0, res, &jni.env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 99);
+    CHECK(jni.state.last_thrown == nullptr);
+    CHECK(jni.state.call_int_method_calls == 0);
+    return 0;
+}
+
 int main() {
     if (test_frame_arena_stability_and_ref_slots() != 0) {
         return 1;
@@ -3351,6 +3825,27 @@ int main() {
         return 1;
     }
     if (test_float_double_bit_patterns() != 0) {
+        return 1;
+    }
+    if (test_vmp_dispatch_static_clinit_once() != 0) {
+        return 1;
+    }
+    if (test_vmp_dispatch_super_and_virtual_share_pool_entry() != 0) {
+        return 1;
+    }
+    if (test_vmp_dispatch_plain_and_dynamic_receivers_fall_back() != 0) {
+        return 1;
+    }
+    if (test_vmp_dispatch_interface_and_synchronized() != 0) {
+        return 1;
+    }
+    if (test_vmp_dispatch_synchronized_throwing_balances_monitor() != 0) {
+        return 1;
+    }
+    if (test_vmp_dispatch_cross_frame_exception() != 0) {
+        return 1;
+    }
+    if (test_vmp_dispatch_recursion_depth_guard() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";

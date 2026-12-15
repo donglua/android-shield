@@ -85,6 +85,11 @@ struct ExecuteResult {
     // Object return: a JNI local reference owned by the caller,
     // who must DeleteLocalRef it. Null for null / non-object returns.
     jobject obj_value = nullptr;
+    // Uncaught exception from a nested VMP -> VMP frame: an
+    // owned local reference the parent frame routes through its
+    // own try table instead of round-tripping env->Throw().
+    // Null for outermost frames, which throw to Java directly.
+    jthrowable unhandled_exception = nullptr;
     std::size_t steps_executed = 0;
     // Fault diagnostics for kInvalidOpcode and friends: canonical
     // opcode and VMP pc of the faulting instruction, plus the

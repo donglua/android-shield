@@ -77,6 +77,7 @@ struct MockJniState {
     std::atomic<std::size_t> get_object_array_element_calls{0};
     std::atomic<std::size_t> get_long_array_region_calls{0};
     std::atomic<std::size_t> call_object_method_calls{0};
+    std::atomic<std::size_t> call_int_method_calls{0};
     std::atomic<std::size_t> get_object_class_calls{0};
     std::atomic<std::size_t> is_same_object_calls{0};
     std::vector<std::string> registered_method_names;
@@ -131,9 +132,12 @@ inline _jthrowable* dummy_throwable() noexcept {
 
 namespace detail {
 
-inline jclass find_class(JNIEnv* /*env*/, const char* name) {
+inline jclass find_class_counted(JNIEnv* /*env*/, const char* name,
+                                 bool count_call) {
     auto* st = mock_state_slot();
-    ++st->find_class_calls;
+    if (count_call) {
+        ++st->find_class_calls;
+    }
     std::lock_guard<std::mutex> lock(st->mutex);
     const std::string key = name != nullptr ? name : "";
     const auto it = st->class_by_name.find(key);
@@ -149,6 +153,10 @@ inline jclass find_class(JNIEnv* /*env*/, const char* name) {
     ++st->live_local_refs;
     ++st->total_local_refs_created;
     return ptr;
+}
+
+inline jclass find_class(JNIEnv* env, const char* name) {
+    return find_class_counted(env, name, true);
 }
 
 inline jclass get_superclass(JNIEnv* /*env*/, jclass clazz) {
@@ -382,11 +390,17 @@ inline jmethodID get_method_id(JNIEnv* /*env*/, jclass clazz, const char* name, 
 }
 
 inline jint call_int_method_a(JNIEnv* /*env*/, jobject obj, jmethodID method_id, const jvalue* /*args*/) {
-    if (method_id != int_value_method_id() || obj == nullptr) {
+    ++mock_state_slot()->call_int_method_calls;
+    if (obj == nullptr) {
         mock_state_slot()->has_exception = true;
         return 0;
     }
+    // Integer.intValue() and ordinary virtual int methods both
+    // answer with the receiver's modelled value, so tests can
+    // distinguish a JNI fallback result from a direct-dispatch
+    // result by the value they plant in the receiver.
     auto* int_obj = static_cast<MockIntObject*>(obj);
+    (void)method_id;
     return int_obj->value;
 }
 
@@ -523,9 +537,18 @@ public:
             }
             return JNI_TRUE;
         };
-        jni_table.GetObjectClass = [](JNIEnv* env, jobject) -> jclass {
+        jni_table.GetObjectClass = [](JNIEnv* env, jobject obj) -> jclass {
             ++mock_state_slot()->get_object_class_calls;
-            return detail::find_class(env, "java/lang/Object");
+            auto* st = mock_state_slot();
+            std::string name = "java/lang/Object";
+            if (obj != nullptr) {
+                std::lock_guard<std::mutex> lock(st->mutex);
+                const auto it = st->object_class_names.find(obj);
+                if (it != st->object_class_names.end()) {
+                    name = it->second;
+                }
+            }
+            return detail::find_class_counted(env, name.c_str(), false);
         };
         jni_table.AllocObject = [](JNIEnv*, jclass) -> jobject { return detail::make_owned_object(); };
         jni_table.NewObjectA = [](JNIEnv*, jclass clazz, jmethodID, const jvalue*) -> jobject {
@@ -872,6 +895,16 @@ public:
     jobject make_int(jint value) {
         auto obj = std::make_shared<MockIntObject>(value);
         jobject ptr = obj.get();
+        state.owned_objects.push_back(std::move(obj));
+        return ptr;
+    }
+
+    // Object whose exact runtime class GetObjectClass reports
+    // as `class_name` (FindClass name form, e.g. "x/SubVirt").
+    jobject make_typed_object(const char* class_name, jint value = 0) {
+        auto obj = std::make_shared<MockIntObject>(value);
+        jobject ptr = obj.get();
+        state.object_class_names[ptr] = class_name;
         state.owned_objects.push_back(std::move(obj));
         return ptr;
     }

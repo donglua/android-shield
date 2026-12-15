@@ -231,7 +231,17 @@ struct VmpDispatchTable {
     std::vector<DispatchEntry> entries;
 };
 
+// Process-unique program identity, assigned at construction.
+// The interpreter's inline cache keys entries by it so a stale
+// entry can never match a different program that happens to
+// reuse a freed address.
+inline std::uint64_t next_vmp_program_id() noexcept {
+    static std::atomic<std::uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
 struct VmpProgram {
+    std::uint64_t program_id = next_vmp_program_id();
     VmpIsaTable isa;
     VmpPools pools;
     VmpMethodsTable methods;

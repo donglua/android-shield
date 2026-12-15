@@ -263,6 +263,35 @@ std::uint64_t unary_op_full(bool is_cast, std::uint8_t sub, std::uint64_t a) noe
     }
 }
 
+// Normalize a raw scalar slot to its declared value kind. The
+// stub packs narrow integers sign-extended (char zero-extended)
+// and float raw bits sign-extended through int-to-long, so entry
+// re-derives the canonical register pattern from the low bits;
+// the same normalization on the return channel makes the jlong
+// result exact for every scalar return kind before the stub
+// re-narrows it.
+std::uint64_t normalize_scalar(std::uint64_t raw, std::uint8_t kind) noexcept {
+    switch (kind) {
+        case shld::value_kind::BOOL:
+            return raw & 1u;
+        case shld::value_kind::BYTE:
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                static_cast<std::int8_t>(raw & 0xffu)));
+        case shld::value_kind::CHAR:
+            return raw & 0xffffu;
+        case shld::value_kind::SHORT:
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                static_cast<std::int16_t>(raw & 0xffffu)));
+        case shld::value_kind::INT:
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                static_cast<std::int32_t>(raw & 0xffffffffull)));
+        case shld::value_kind::FLOAT:
+            return raw & 0xffffffffull;
+        default:  // LONG / DOUBLE carry the full 64-bit pattern.
+            return raw;
+    }
+}
+
 enum class Flow { kContinue, kReturn, kFail };
 
 // Component value_kind of an array descriptor ("[I" -> INT,
@@ -480,6 +509,22 @@ struct Frame {
         free_head = slot;
     }
 
+    // Detach a slot without deleting its reference: ownership
+    // of the local reference transfers to the caller (nested
+    // exception propagation). The slot returns to the free list.
+    void detach_slot(std::uint16_t slot) noexcept {
+        if (slot == kNoSlot) return;
+        runtime::RefSlot& entry = refs[slot];
+        entry.local_ref = nullptr;
+        entry.pin_count = 0;
+        entry.borrowed = false;
+        entry.array_elem_kind = 0xFFu;
+        entry.array_len = free_head == kNoSlot
+                              ? -1
+                              : static_cast<std::int32_t>(free_head);
+        free_head = slot;
+    }
+
     void release_reg(JNIEnv* env, VReg& reg) noexcept {
         unpin(env, reg.ref_slot);
         reg.is_ref = false;
@@ -520,9 +565,10 @@ public:
            Frame& frame,
            JNIEnv* env,
            std::size_t max_steps,
-           ExecuteResult& result) noexcept
+           ExecuteResult& result,
+           bool nested = false) noexcept
         : program_(program), meta_(meta), frame_(frame), env_(env),
-          max_steps_(max_steps), result_(result) {
+          max_steps_(max_steps), result_(result), nested_(nested) {
         code_ = program.methods.code_blob.data() + meta.code_off;
         code_len_ = meta.code_len;
         frame_.has_uninit_flow =
@@ -536,10 +582,12 @@ public:
     }
 
     Status run() noexcept {
+        result_.status = Status::kOk;
         result_.ret_kind = shld::value_kind::VOID;
         result_.i32_value = 0;
         result_.i64_value = 0;
         result_.obj_value = nullptr;
+        result_.unhandled_exception = nullptr;
         result_.steps_executed = 0;
         result_.fault_opcode = -1;
         result_.fault_pc = 0;
@@ -553,10 +601,14 @@ public:
         current_op_ = program_.isa.decode(code_[0]);
         if (depth_ > kMaxVmpCallDepth) {
             // Catchable by an outer try/catch, like a Java
-            // StackOverflowError from deep recursion.
-            route_exception_for_raise("java/lang/StackOverflowError",
-                                      Status::kJniException);
-            return result_.status;
+            // StackOverflowError from deep recursion. When this
+            // frame's own try table catches it, execution
+            // continues at the handler instead of returning.
+            const Flow flow = raise("java/lang/StackOverflowError",
+                                    Status::kJniException);
+            if (flow != Flow::kContinue) {
+                return result_.status;
+            }
         }
         return meta_.verified ? run_verified() : run_checked();
     }
@@ -1078,6 +1130,24 @@ private:
             }
         }
         if (env_ != nullptr && throwable != nullptr) {
+            if (nested_) {
+                // Hand the throwable to the parent frame as an
+                // owned local reference: transfer an exclusively
+                // owned slot as-is, otherwise mint one reference
+                // for the parent and drop this frame's pin.
+                jobject owned = throwable;
+                if (slot != Frame::kNoSlot &&
+                    frame_.refs[slot].pin_count == 1 &&
+                    !frame_.refs[slot].borrowed) {
+                    frame_.detach_slot(slot);
+                } else {
+                    owned = env_->NewLocalRef(throwable);
+                    frame_.unpin(env_, slot);
+                }
+                result_.unhandled_exception =
+                    static_cast<jthrowable>(owned);
+                return fail_flow(fault_status);
+            }
             env_->Throw(static_cast<jthrowable>(throwable));
             frame_.unpin(env_, slot);
             return fail_flow(Status::kJniException);
@@ -1109,12 +1179,6 @@ private:
         return route_exception(thrown, slot, fault_status);
     }
 
-    // raise() variant for run() entry, where the outcome is
-    // recorded in result_ instead of returned as a Flow.
-    void route_exception_for_raise(const char* class_name,
-                                   Status fault_status) noexcept {
-        raise(class_name, fault_status);
-    }
 
     // After a JNI call: true when an exception is pending and has
     // been routed (flow holds the outcome).
@@ -1340,6 +1404,18 @@ private:
     Flow step(std::uint8_t op) noexcept;
 
     Flow do_invoke(std::uint8_t op) noexcept;
+    // VMP -> VMP direct dispatch. Returns true when the call
+    // was handled (direct child frame, or an exception routed
+    // through this frame's try table) with the outcome in
+    // `flow`; false means fall through to the JNI call path.
+    // The call shape comes from `op` alone, never from
+    // PoolMethodEntry::flags.
+    bool invoke_vmp_direct(std::uint8_t op,
+                           const container::PoolMethodEntry& method,
+                           const container::DispatchSlice& slice,
+                           const std::uint8_t* argv, std::size_t argc,
+                           const std::uint8_t* kinds, jobject receiver,
+                           Flow& flow) noexcept;
     Flow do_field(std::uint8_t op) noexcept;
     Flow do_array(std::uint8_t op) noexcept;
     Flow do_object(std::uint8_t op) noexcept;
@@ -1356,6 +1432,10 @@ private:
     std::size_t start_pc_ = 0;
     std::uint8_t current_op_ = 0;
     std::uint32_t depth_ = 0;
+    // True for VMP -> VMP child frames: uncaught exceptions
+    // return through ExecuteResult::unhandled_exception for the
+    // parent frame to route, never through env->Throw().
+    bool nested_ = false;
     struct LocalSlot {
         std::uint64_t key = ~std::uint64_t{0};
         runtime::ResolutionHandle handle;
@@ -2316,6 +2396,324 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
     return Flow::kContinue;
 }
 
+// Two-slot polymorphic inline cache for invoke-virtual /
+// invoke-interface direct dispatch, per thread. A slot maps an
+// exact receiver class (held by global reference) to a target
+// VMP method id, or to kPicJniFallback when the receiver class
+// has no protected override (non-virtualized override, dynamic
+// proxy, dynamically loaded subclass): the fallback is cached
+// too, so steady state pays only GetObjectClass + IsSameObject
+// before the ordinary JNI call. Slots are keyed by program id,
+// dispatch slice index, and class-loader generation; eviction
+// deletes the global reference so a stale loader is not pinned.
+constexpr std::uint32_t kPicJniFallback = 0xfffffffeu;
+
+struct PicSlot {
+    std::uint64_t program_id = 0;
+    std::uint32_t dispatch_idx = 0;
+    std::uint64_t loader_gen = 0;
+    jclass cls = nullptr;
+    std::uint32_t target_vmp_id = kPicJniFallback;
+    bool valid = false;
+};
+
+thread_local PicSlot g_pic_slots[2];
+thread_local std::size_t g_pic_victim = 0;
+
+bool Runner::invoke_vmp_direct(std::uint8_t op,
+                               const container::PoolMethodEntry& method,
+                               const container::DispatchSlice& slice,
+                               const std::uint8_t* argv, std::size_t argc,
+                               const std::uint8_t* kinds, jobject receiver,
+                               Flow& flow) noexcept {
+    using namespace shld::opcode;
+    // Constructors allocate through the JNI path (including
+    // the delayed-String flow); they are never direct targets.
+    const char* method_name = program_.pools.string_at(method.name_str_idx);
+    if (method_name != nullptr && std::strcmp(method_name, "<init>") == 0) {
+        return false;
+    }
+    if (op != INVOKE_STATIC && receiver == nullptr) {
+        return false;
+    }
+    // Validate the argument register file before touching it;
+    // malformed calls fall through to the JNI path, which
+    // reports the same faults as before.
+    {
+        std::size_t expected_argc = op == INVOKE_STATIC ? 0 : 1;
+        for (std::uint8_t i = 0; i < method.param_count; ++i) {
+            expected_argc += (kinds[i] == shld::value_kind::LONG ||
+                              kinds[i] == shld::value_kind::DOUBLE)
+                                 ? 2
+                                 : 1;
+        }
+        if (argc != expected_argc) {
+            return false;
+        }
+        for (std::size_t i = 0; i < argc; ++i) {
+            if (argv[i] >= frame_.reg_count) {
+                return false;
+            }
+        }
+    }
+    const std::uint32_t dispatch_idx = method.dispatch_idx_plus_1 - 1;
+    std::uint32_t target_id = container::DispatchSlice::kNoVmpMethod;
+
+    if (op == INVOKE_STATIC || op == INVOKE_DIRECT || op == INVOKE_SUPER) {
+        // Exact target: the receiver's runtime class does not
+        // participate, so a pool entry shared between
+        // invoke-super and invoke-virtual cannot cross-wire.
+        target_id = slice.exact_owner_vmp_id;
+        if (target_id == container::DispatchSlice::kNoVmpMethod) {
+            return false;
+        }
+    } else {
+        // INVOKE_VIRTUAL / INVOKE_INTERFACE; receiver was
+        // null-checked by do_invoke.
+        if ((slice.flags &
+             container::DispatchSlice::kDispatchMonomorphicFinal) != 0 &&
+            slice.exact_owner_vmp_id !=
+                container::DispatchSlice::kNoVmpMethod) {
+            target_id = slice.exact_owner_vmp_id;
+        } else {
+            const std::uint64_t loader_gen =
+                runtime::app_class_loader_generation();
+            jclass recv_cls = env_->GetObjectClass(receiver);
+            if (recv_cls == nullptr) {
+                if (jni_failed(flow)) return true;
+                return false;
+            }
+            bool resolved = false;
+            for (PicSlot& slot : g_pic_slots) {
+                if (slot.valid && slot.program_id == program_.program_id &&
+                    slot.dispatch_idx == dispatch_idx &&
+                    slot.loader_gen == loader_gen &&
+                    env_->IsSameObject(recv_cls, slot.cls) == JNI_TRUE) {
+                    target_id = slot.target_vmp_id;
+                    resolved = true;
+                    break;
+                }
+            }
+            if (!resolved) {
+                target_id = kPicJniFallback;
+                for (std::uint32_t i = 0; i < slice.entry_len; ++i) {
+                    const container::DispatchEntry& entry =
+                        program_.dispatch
+                            .entries[slice.entries_start + i];
+                    const runtime::ResolutionHandle& entry_cls =
+                        resolve_class(entry.receiver_type_idx);
+                    const bool match =
+                        entry_cls &&
+                        env_->IsSameObject(recv_cls, entry_cls.cls()) ==
+                            JNI_TRUE;
+                    if (env_->ExceptionCheck() == JNI_TRUE) {
+                        // An entry class that cannot load cannot
+                        // be the receiver's class; clear and keep
+                        // scanning rather than poisoning the call.
+                        env_->ExceptionClear();
+                    }
+                    if (match) {
+                        target_id = entry.target_vmp_id;
+                        break;
+                    }
+                }
+                PicSlot& victim = g_pic_slots[g_pic_victim++ & 1u];
+                if (victim.cls != nullptr) {
+                    env_->DeleteGlobalRef(victim.cls);
+                }
+                victim.program_id = program_.program_id;
+                victim.dispatch_idx = dispatch_idx;
+                victim.loader_gen = loader_gen;
+                victim.cls = static_cast<jclass>(env_->NewGlobalRef(recv_cls));
+                victim.target_vmp_id = target_id;
+                victim.valid = victim.cls != nullptr;
+            }
+            env_->DeleteLocalRef(recv_cls);
+            if (target_id == kPicJniFallback) {
+                return false;
+            }
+        }
+    }
+
+    const container::MethodMeta* target =
+        program_.methods.find_method(target_id);
+    if (target == nullptr || target->param_count != method.param_count ||
+        target->ret_kind != method.ret_kind ||
+        target->is_static() != (op == INVOKE_STATIC) ||
+        target->registers_size > container::kMaxVmpRegisters ||
+        target->ins_size > target->registers_size ||
+        target->param_kinds_rel_off + target->param_count >
+            program_.methods.param_kinds.size()) {
+        // Inconsistent table: the JNI path follows the pool
+        // signature, which is the Java-visible contract.
+        return false;
+    }
+    {
+        std::size_t required = target->is_static() ? 0 : 1;
+        for (std::uint8_t i = 0; i < target->param_count; ++i) {
+            const std::uint8_t kind =
+                program_.methods
+                    .param_kinds[target->param_kinds_rel_off + i];
+            if (kind != kinds[i]) {
+                return false;
+            }
+            required += (kind == shld::value_kind::LONG ||
+                         kind == shld::value_kind::DOUBLE)
+                            ? 2
+                            : 1;
+        }
+        if (required > target->ins_size) {
+            return false;
+        }
+    }
+
+    if (op == INVOKE_STATIC) {
+        // First direct static call initializes the declaring
+        // class through JNI resolution (GetStaticMethodID runs
+        // <clinit>); the bitmap then makes later calls JNI-free.
+        // A failed initialization leaves the bit clear so the
+        // next call retries and rethrows, as ART would.
+        const std::uint32_t class_idx = target->declaring_class_idx;
+        const bool initialized =
+            program_.clinit_done != nullptr &&
+            class_idx < program_.clinit_done_size &&
+            program_.clinit_done[class_idx].load(
+                std::memory_order_acquire) != 0;
+        if (!initialized) {
+            const runtime::ResolutionHandle resolved =
+                runtime::resolve_method_cached(
+                    env_, true, type_findclass_name(class_idx),
+                    program_.pools.string_at(method.name_str_idx),
+                    program_.pools.string_at(method.desc_str_idx));
+            if (!resolved) {
+                if (jni_failed(flow)) return true;
+                return false;
+            }
+            if (program_.clinit_done != nullptr &&
+                class_idx < program_.clinit_done_size) {
+                program_.clinit_done[class_idx].store(
+                    1, std::memory_order_release);
+            }
+        }
+    }
+
+    // Build the child frame in the arena: scalars copy raw,
+    // references borrow the parent frame's handles (with array
+    // metadata), so steady-state direct calls pay no JNI at all.
+    Frame child_frame;
+    child_frame.init(target->registers_size);
+    std::size_t reg_idx = target->registers_size - target->ins_size;
+    std::uint16_t receiver_slot = Frame::kNoSlot;
+    if (!target->is_static()) {
+        child_frame.store_ref(env_, static_cast<std::uint8_t>(reg_idx),
+                              receiver, 0, /*borrowed=*/true);
+        receiver_slot = child_frame.regs[reg_idx].ref_slot;
+        ++reg_idx;
+    }
+    std::size_t slot = target->is_static() ? 0 : 1;
+    for (std::uint8_t i = 0; i < target->param_count; ++i) {
+        const std::uint8_t kind = kinds[i];
+        const VReg& arg = frame_.regs[argv[slot]];
+        if (kind == shld::value_kind::OBJ) {
+            std::int32_t array_len = -1;
+            std::uint8_t array_elem_kind = 0xffu;
+            if (arg.ref_slot != Frame::kNoSlot) {
+                array_len = frame_.refs[arg.ref_slot].array_len;
+                array_elem_kind = frame_.refs[arg.ref_slot].array_elem_kind;
+            }
+            child_frame.store_ref(env_, static_cast<std::uint8_t>(reg_idx),
+                                  arg.ref_handle, 0, /*borrowed=*/true,
+                                  array_len, array_elem_kind);
+            ++slot;
+            ++reg_idx;
+        } else {
+            child_frame.regs[reg_idx].set_raw(
+                normalize_scalar(arg.raw, kind), kind);
+            const bool wide = kind == shld::value_kind::LONG ||
+                              kind == shld::value_kind::DOUBLE;
+            slot += wide ? 2 : 1;
+            reg_idx += wide ? 2 : 1;
+        }
+    }
+
+    ExecuteResult child_result;
+    Status child_status;
+    {
+        Runner child(program_, *target, child_frame, env_, max_steps_,
+                     child_result, /*nested=*/true);
+        if (target->is_synchronized()) {
+            // The stub ART would lock around is bypassed, so the
+            // child frame takes the monitor itself; frame finish
+            // releases it on every exit path.
+            jobject lock_obj = receiver;
+            std::uint16_t lock_slot = receiver_slot;
+            if (target->is_static()) {
+                const runtime::ResolutionHandle& cls =
+                    resolve_class(target->declaring_class_idx);
+                lock_obj = cls ? cls.cls() : nullptr;
+                if (lock_obj != nullptr) {
+                    lock_slot = child_frame.acquire_slot(
+                        env_, lock_obj, /*borrowed=*/true);
+                }
+            }
+            if (lock_obj == nullptr) {
+                if (jni_failed(flow)) return true;
+                flow = fail_flow(Status::kInvalidOpcode);
+                return true;
+            }
+            if (env_->MonitorEnter(lock_obj) != 0) {
+                if (lock_slot != Frame::kNoSlot &&
+                    target->is_static()) {
+                    child_frame.unpin(env_, lock_slot);
+                }
+                if (jni_failed(flow)) return true;
+                flow = fail_flow(Status::kJniException);
+                return true;
+            }
+            if (lock_slot != Frame::kNoSlot) {
+                if (!target->is_static()) {
+                    child_frame.pin(lock_slot);
+                }
+                child_frame.monitors.push_back(lock_slot);
+            }
+        }
+        child_status = child.run();
+    }
+
+    if (child_status == Status::kOk) {
+        if (method.ret_kind == shld::value_kind::OBJ) {
+            set_pending_ref(child_result.obj_value);
+        } else if (method.ret_kind == shld::value_kind::VOID) {
+            set_pending_scalar(0, shld::value_kind::VOID);
+        } else {
+            set_pending_scalar(
+                normalize_scalar(child_result.i64_value, method.ret_kind),
+                method.ret_kind);
+        }
+        pc_ += 6 + argc;
+        flow = Flow::kContinue;
+        return true;
+    }
+    if (child_result.unhandled_exception != nullptr) {
+        jobject exc = child_result.unhandled_exception;
+        const std::uint16_t exc_slot =
+            frame_.acquire_slot(env_, exc, /*borrowed=*/false);
+        flow = route_exception(exc, exc_slot, Status::kJniException);
+        return true;
+    }
+    if (jni_failed(flow)) {
+        return true;
+    }
+    flow = fail_flow(child_status);
+    if (child_result.fault_opcode >= 0) {
+        result_.fault_opcode = child_result.fault_opcode;
+        result_.fault_pc = child_result.fault_pc;
+        result_.fault_register = child_result.fault_register;
+        result_.fault_frame_size = child_result.fault_frame_size;
+    }
+    return true;
+}
+
 Flow Runner::do_invoke(std::uint8_t op) noexcept {
     using namespace shld::opcode;
     const std::uint8_t* c = code_ + pc_;
@@ -2344,6 +2742,20 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
             return raise("java/lang/NullPointerException", Status::kJniException);
         }
     }
+    // VMP -> VMP direct dispatch when the pool reference has a
+    // dispatch slice; a false return falls through to JNI.
+    if (method->dispatch_idx_plus_1 > 0 &&
+        method->dispatch_idx_plus_1 <= program_.dispatch.slices.size()) {
+        Flow direct_flow;
+        if (invoke_vmp_direct(
+                op, *method,
+                program_.dispatch
+                    .slices[method->dispatch_idx_plus_1 - 1],
+                argv, argc, kinds, receiver, direct_flow)) {
+            return direct_flow;
+        }
+    }
+
     ArgBuffer args;
     args.prepare(method->param_count);
     if (!build_args(argv, argc, is_static ? 0 : 1, kinds, method->param_count,
@@ -2756,34 +3168,6 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
 
 namespace {
 
-// Normalize a raw scalar slot to its declared value kind. The
-// stub packs narrow integers sign-extended (char zero-extended)
-// and float raw bits sign-extended through int-to-long, so entry
-// re-derives the canonical register pattern from the low bits;
-// the same normalization on the return channel makes the jlong
-// result exact for every scalar return kind before the stub
-// re-narrows it.
-std::uint64_t normalize_scalar(std::uint64_t raw, std::uint8_t kind) noexcept {
-    switch (kind) {
-        case shld::value_kind::BOOL:
-            return raw & 1u;
-        case shld::value_kind::BYTE:
-            return static_cast<std::uint64_t>(static_cast<std::int64_t>(
-                static_cast<std::int8_t>(raw & 0xffu)));
-        case shld::value_kind::CHAR:
-            return raw & 0xffffu;
-        case shld::value_kind::SHORT:
-            return static_cast<std::uint64_t>(static_cast<std::int64_t>(
-                static_cast<std::int16_t>(raw & 0xffffu)));
-        case shld::value_kind::INT:
-            return static_cast<std::uint64_t>(static_cast<std::int64_t>(
-                static_cast<std::int32_t>(raw & 0xffffffffull)));
-        case shld::value_kind::FLOAT:
-            return raw & 0xffffffffull;
-        default:  // LONG / DOUBLE carry the full 64-bit pattern.
-            return raw;
-    }
-}
 
 struct EntryArgs {
     // Register entry: scalar slots plus two borrowed references.
