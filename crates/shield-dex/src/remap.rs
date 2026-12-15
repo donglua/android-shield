@@ -151,140 +151,88 @@ fn shorty(return_descriptor: &str, parameters: &[String]) -> String {
     out
 }
 
-/// Symbol additions for the §6.1 bridge contract: the ten `exec*`
-/// entry points on `bridge_descriptor`, `Object[]`, and the eight
-/// boxing `valueOf` methods.
+/// Symbol additions for the full §6.1 bridge contract: the nine
+/// `exec*` entry points on `bridge_descriptor`, the four
+/// `Float`/`Double` bit conversions, and the five contract types
+/// (13 methods + 5 types).
 pub fn bridge_symbol_additions(bridge_descriptor: &str) -> SymbolAdditions {
-    bridge_symbol_additions_for(
+    additions_for_needs(bridge_descriptor, &crate::stub::BridgeNeeds::full())
+}
+
+/// Symbol additions for only the bridge symbols a DEX's stubs
+/// actually reference, selected per method signature
+/// (`return_descriptors[i]` pairs with `method_params[i]`; the
+/// tier depends on each method's own scalar/reference counts, so
+/// aggregate descriptor sets cannot select correctly). Injecting
+/// the full contract into a DEX near the 64K table limit can
+/// overflow `method_ids`/`proto_ids`/`type_ids` for symbols no
+/// stub uses; existing references are deduplicated by
+/// [`remap_dex`] either way.
+pub fn bridge_symbol_additions_for_signatures(
+    bridge_descriptor: &str,
+    return_descriptors: &[&str],
+    method_params: &[&[&str]],
+) -> SymbolAdditions {
+    additions_for_needs(
         bridge_descriptor,
-        &[
-            "V",
-            "Z",
-            "B",
-            "C",
-            "S",
-            "I",
-            "J",
-            "F",
-            "D",
-            "Ljava/lang/Object;",
-        ],
-        &["Z", "B", "C", "S", "I", "J", "F", "D"],
+        &crate::stub::BridgeNeeds::for_signatures(return_descriptors, method_params),
     )
 }
 
-/// Symbol additions for only the bridge entry points a DEX's stubs
-/// actually reference: `exec*` variants for `return_descriptors`
-/// (reference returns collapse to `execObject`) and boxing
-/// `valueOf` methods for the primitive `parameter_descriptors`.
-/// Injecting the full contract into a DEX near the 64K table limit
-/// can overflow `method_ids`/`proto_ids`/`type_ids` for symbols no
-/// stub uses; existing references are deduplicated by
-/// [`remap_dex`] either way.
-pub fn bridge_symbol_additions_for(
+fn additions_for_needs(
     bridge_descriptor: &str,
-    return_descriptors: &[&str],
-    parameter_descriptors: &[&str],
+    needs: &crate::stub::BridgeNeeds,
 ) -> SymbolAdditions {
-    let exec = [
-        ("execVoid", "V"),
-        ("execBoolean", "Z"),
-        ("execByte", "B"),
-        ("execChar", "C"),
-        ("execShort", "S"),
-        ("execInt", "I"),
-        ("execLong", "J"),
-        ("execFloat", "F"),
-        ("execDouble", "D"),
-        ("execObject", "Ljava/lang/Object;"),
-    ];
-    let boxing = [
-        ("Ljava/lang/Boolean;", "Z"),
-        ("Ljava/lang/Byte;", "B"),
-        ("Ljava/lang/Character;", "C"),
-        ("Ljava/lang/Short;", "S"),
-        ("Ljava/lang/Integer;", "I"),
-        ("Ljava/lang/Long;", "J"),
-        ("Ljava/lang/Float;", "F"),
-        ("Ljava/lang/Double;", "D"),
-    ];
-    let exec_params = vec![
-        "I".to_string(),
-        "Ljava/lang/Object;".to_string(),
-        "[Ljava/lang/Object;".to_string(),
-    ];
-    let mut additions = SymbolAdditions {
-        types: vec!["[Ljava/lang/Object;".to_string()],
+    SymbolAdditions {
+        types: needs.types(bridge_descriptor),
+        methods: needs
+            .methods(bridge_descriptor)
+            .into_iter()
+            .map(|spec| MethodSpec {
+                class_descriptor: spec.class_descriptor,
+                name: spec.name.to_string(),
+                proto: ProtoSpec {
+                    return_descriptor: spec.return_descriptor.to_string(),
+                    parameter_descriptors: spec
+                        .parameter_descriptors
+                        .iter()
+                        .map(|d| d.to_string())
+                        .collect(),
+                },
+            })
+            .collect(),
         ..Default::default()
-    };
-    for (name, ret) in exec {
-        let needed = if ret == "Ljava/lang/Object;" {
-            return_descriptors
-                .iter()
-                .any(|d| d.starts_with('L') || d.starts_with('['))
-        } else {
-            return_descriptors.contains(&ret)
-        };
-        if !needed {
-            continue;
-        }
-        additions.methods.push(MethodSpec {
-            class_descriptor: bridge_descriptor.to_string(),
-            name: name.to_string(),
-            proto: ProtoSpec {
-                return_descriptor: ret.to_string(),
-                parameter_descriptors: exec_params.clone(),
-            },
-        });
     }
-    for (class, prim) in boxing {
-        if !parameter_descriptors.contains(&prim) {
-            continue;
-        }
-        additions.methods.push(MethodSpec {
-            class_descriptor: class.to_string(),
-            name: "valueOf".to_string(),
-            proto: ProtoSpec {
-                return_descriptor: class.to_string(),
-                parameter_descriptors: vec![prim.to_string()],
-            },
-        });
-    }
-    additions
 }
 
 /// Resolve the stub bridge indices in a remapped DEX. Returns `None`
 /// when any contract symbol is absent.
 pub fn bridge_symbols(dex: &DexFile, bridge_descriptor: &str) -> Option<BridgeSymbols> {
-    bridge_symbols_for(
-        dex,
-        bridge_descriptor,
-        &[
-            "V",
-            "Z",
-            "B",
-            "C",
-            "S",
-            "I",
-            "J",
-            "F",
-            "D",
-            "Ljava/lang/Object;",
-        ],
-        &["Z", "B", "C", "S", "I", "J", "F", "D"],
-    )
+    symbols_for_needs(dex, bridge_descriptor, &crate::stub::BridgeNeeds::full())
 }
 
-/// Like [`bridge_symbols`], but only the entry points selected by
-/// `return_descriptors` / `parameter_descriptors` (same selection
-/// as [`bridge_symbol_additions_for`]) must be present; unselected
-/// slots are left as 0 and must not be referenced by generated
-/// stubs, which only use the selected entry points.
-pub fn bridge_symbols_for(
+/// Like [`bridge_symbols`], but only the symbols selected by the
+/// method signatures (same selection as
+/// [`bridge_symbol_additions_for_signatures`]) must be present;
+/// unselected slots are left as 0 and must not be referenced by
+/// generated stubs, which only use the selected symbols.
+pub fn bridge_symbols_for_signatures(
     dex: &DexFile,
     bridge_descriptor: &str,
     return_descriptors: &[&str],
-    parameter_descriptors: &[&str],
+    method_params: &[&[&str]],
+) -> Option<BridgeSymbols> {
+    symbols_for_needs(
+        dex,
+        bridge_descriptor,
+        &crate::stub::BridgeNeeds::for_signatures(return_descriptors, method_params),
+    )
+}
+
+fn symbols_for_needs(
+    dex: &DexFile,
+    bridge_descriptor: &str,
+    needs: &crate::stub::BridgeNeeds,
 ) -> Option<BridgeSymbols> {
     let type_index = |descriptor: &str| {
         dex.types
@@ -314,53 +262,51 @@ pub fn bridge_symbols_for(
             })
             .map(|i| i as u32)
     };
-    let exec_params = ["I", "Ljava/lang/Object;", "[Ljava/lang/Object;"];
-    let exec = [
-        ("execVoid", "V"),
-        ("execBoolean", "Z"),
-        ("execByte", "B"),
-        ("execChar", "C"),
-        ("execShort", "S"),
-        ("execInt", "I"),
-        ("execLong", "J"),
-        ("execFloat", "F"),
-        ("execDouble", "D"),
-        ("execObject", "Ljava/lang/Object;"),
-    ];
-    let boxing = [
-        ("Ljava/lang/Boolean;", "Z"),
-        ("Ljava/lang/Byte;", "B"),
-        ("Ljava/lang/Character;", "C"),
-        ("Ljava/lang/Short;", "S"),
-        ("Ljava/lang/Integer;", "I"),
-        ("Ljava/lang/Long;", "J"),
-        ("Ljava/lang/Float;", "F"),
-        ("Ljava/lang/Double;", "D"),
-    ];
-    let mut exec_methods = [0u32; 10];
-    for (slot, (name, ret)) in exec_methods.iter_mut().zip(exec) {
-        let needed = if ret == "Ljava/lang/Object;" {
-            return_descriptors
-                .iter()
-                .any(|d| d.starts_with('L') || d.starts_with('['))
-        } else {
-            return_descriptors.contains(&ret)
+    // Resolve through the same contract table the injection used,
+    // so selection and resolution cannot drift.
+    let mut symbols = BridgeSymbols {
+        long_array_type: 0,
+        object_array_type: 0,
+        exec0_methods: [0; 3],
+        exec_fast_methods: [0; 3],
+        exec_arr_methods: [0; 3],
+        float_to_raw_int_bits: 0,
+        int_bits_to_float: 0,
+        double_to_raw_long_bits: 0,
+        long_bits_to_double: 0,
+    };
+    if needs.long_array {
+        symbols.long_array_type = type_index("[J")?;
+    }
+    if needs.object_array {
+        symbols.object_array_type = type_index("[Ljava/lang/Object;")?;
+    }
+    for spec in needs.methods(bridge_descriptor) {
+        let index = method_index(
+            &spec.class_descriptor,
+            spec.name,
+            spec.return_descriptor,
+            &spec.parameter_descriptors,
+        )?;
+        let slot = match spec.name {
+            "exec0V" => &mut symbols.exec0_methods[0],
+            "exec0J" => &mut symbols.exec0_methods[1],
+            "exec0L" => &mut symbols.exec0_methods[2],
+            "execFastV" => &mut symbols.exec_fast_methods[0],
+            "execFastJ" => &mut symbols.exec_fast_methods[1],
+            "execFastL" => &mut symbols.exec_fast_methods[2],
+            "execArrV" => &mut symbols.exec_arr_methods[0],
+            "execArrJ" => &mut symbols.exec_arr_methods[1],
+            "execArrL" => &mut symbols.exec_arr_methods[2],
+            "floatToRawIntBits" => &mut symbols.float_to_raw_int_bits,
+            "intBitsToFloat" => &mut symbols.int_bits_to_float,
+            "doubleToRawLongBits" => &mut symbols.double_to_raw_long_bits,
+            "longBitsToDouble" => &mut symbols.long_bits_to_double,
+            _ => return None,
         };
-        if needed {
-            *slot = method_index(bridge_descriptor, name, ret, &exec_params)?;
-        }
+        *slot = index;
     }
-    let mut boxing_methods = [0u32; 8];
-    for (slot, (class, prim)) in boxing_methods.iter_mut().zip(boxing) {
-        if parameter_descriptors.contains(&prim) {
-            *slot = method_index(class, "valueOf", class, &[prim])?;
-        }
-    }
-    Some(BridgeSymbols {
-        object_array_type: type_index("[Ljava/lang/Object;")?,
-        exec_methods,
-        boxing_methods,
-    })
+    Some(symbols)
 }
 
 struct Tables {
@@ -1601,7 +1547,8 @@ mod tests {
             vec![],
             vec![],
         );
-        let additions = bridge_symbol_additions_for("Lcom/shield/rt/VmpRuntime;", &["I"], &[]);
+        let additions =
+            bridge_symbol_additions_for_signatures("Lcom/shield/rt/VmpRuntime;", &["I"], &[&[]]);
         assert!(matches!(
             remap_dex(&dex, &additions).unwrap_err(),
             RemapError::DexIndexOverflow {
@@ -1631,25 +1578,36 @@ mod tests {
     #[test]
     fn selective_bridge_additions_only_inject_needed_entry_points() {
         let dex = fixture();
-        // int return + int parameter: execInt and Integer.valueOf only.
-        let additions = bridge_symbol_additions_for("Lcom/shield/rt/VmpRuntime;", &["I"], &["I"]);
-        assert_eq!(additions.methods.len(), 2);
+        // One tier-1 int method: execFastJ only, no conversions
+        // and no array types.
+        let additions =
+            bridge_symbol_additions_for_signatures("Lcom/shield/rt/VmpRuntime;", &["I"], &[&["I"]]);
+        assert_eq!(additions.methods.len(), 1);
+        assert_eq!(additions.types, vec!["Lcom/shield/rt/VmpRuntime;"]);
         let outcome = remap_dex(&dex, &additions).unwrap();
-        let symbols =
-            bridge_symbols_for(&outcome.dex, "Lcom/shield/rt/VmpRuntime;", &["I"], &["I"]).unwrap();
+        let symbols = bridge_symbols_for_signatures(
+            &outcome.dex,
+            "Lcom/shield/rt/VmpRuntime;",
+            &["I"],
+            &[&["I"]],
+        )
+        .unwrap();
         assert_eq!(
             outcome
                 .dex
-                .string(outcome.dex.methods[symbols.exec_methods[5] as usize].name_idx),
-            Some("execInt")
+                .string(outcome.dex.methods[symbols.exec_fast_methods[1] as usize].name_idx),
+            Some("execFastJ")
         );
-        // Full contract would add all 18 bridge/boxing methods.
-        assert_eq!(
-            bridge_symbol_additions("Lcom/shield/rt/VmpRuntime;")
-                .methods
-                .len(),
-            18
-        );
+        // Unselected tiers stay unresolved (slot 0) and absent.
+        assert!(outcome
+            .dex
+            .methods
+            .iter()
+            .all(|m| outcome.dex.string(m.name_idx) != Some("execArrJ")));
+        // Full contract is 13 methods + 5 types.
+        let full = bridge_symbol_additions("Lcom/shield/rt/VmpRuntime;");
+        assert_eq!(full.methods.len(), 13);
+        assert_eq!(full.types.len(), 5);
     }
 
     #[test]

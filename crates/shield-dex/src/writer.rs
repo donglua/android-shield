@@ -1104,8 +1104,9 @@ mod tests {
             .code
             .as_ref()
             .unwrap();
-        // Stub invokes execInt and returns its result.
-        assert!(code.insns.contains(&(symbols.exec_methods[5] as u16)));
+        // Stub invokes exec0J (parameterless int method) and
+        // returns its narrowed result.
+        assert!(code.insns.contains(&(symbols.exec0_methods[1] as u16)));
         assert_eq!(code.insns[code.insns.len() - 1], 0x000f);
         // Map list is present and sorted by offset.
         assert!(!reparsed.map_list.is_empty());

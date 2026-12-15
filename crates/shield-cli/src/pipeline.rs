@@ -37,12 +37,13 @@ use shield_dex::extractor::{
 };
 use shield_dex::model::DexFile;
 use shield_dex::remap::{
-    bridge_symbol_additions_for, bridge_symbols_for, remap_dex, remap_dex_dropping_strings,
-    remap_dex_reclaiming_strings, RemapError, RemapOutcome, SymbolAdditions,
+    bridge_symbol_additions_for_signatures, bridge_symbols_for_signatures, remap_dex,
+    remap_dex_dropping_strings, remap_dex_reclaiming_strings, RemapError, RemapOutcome,
+    SymbolAdditions,
 };
 use shield_dex::rules::{
     check_dex_features, check_eligibility, check_invoke_super_interface,
-    estimate_stub_additions_for, select_methods_with_options, AutoExcludeIndex,
+    estimate_stub_additions_for_signatures, select_methods_with_options, AutoExcludeIndex,
     FlutterExcludeIndex, IndexCapacity, R8Mapping, SelectedMethod, SkipReason,
 };
 use shield_dex::shld_emit::emit_sections;
@@ -57,7 +58,7 @@ const ACC_STATIC: u32 = 0x0008;
 /// Marker embedded in libshield.so (`kNativeAbiMarker` in
 /// `runtime-native/include/shield/vmp_interpreter.hpp`); bump
 /// both together when the payload/interpreter contract changes.
-const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-9";
+const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-10";
 
 /// Pipeline failure. Messages never contain passwords or key material.
 #[derive(Debug)]
@@ -639,23 +640,18 @@ fn derive_payload_key(salt: &[u8; 4]) -> [u8; 32] {
     sha256(&material)
 }
 
-/// Bridge entry points a set of selected methods' stubs reference:
-/// return descriptors (for `exec*` selection) and parameter
-/// descriptors (for boxing `valueOf` selection).
+/// Per-method signatures of a set of selected methods, for bridge
+/// symbol selection: return descriptors paired with each method's
+/// own parameter descriptors (the stub tier depends on each
+/// method's scalar/reference counts, so the pairing matters).
 fn stub_bridge_needs<'a>(
     methods: impl Iterator<Item = (&'a str, &'a str)>,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<Vec<String>>) {
     let mut returns: Vec<String> = Vec::new();
-    let mut params: Vec<String> = Vec::new();
+    let mut params: Vec<Vec<String>> = Vec::new();
     for (return_type, params_descriptor) in methods {
-        if !returns.iter().any(|d| d == return_type) {
-            returns.push(return_type.to_string());
-        }
-        for param in split_params(params_descriptor) {
-            if !params.contains(&param) {
-                params.push(param);
-            }
-        }
+        returns.push(return_type.to_string());
+        params.push(split_params(params_descriptor));
     }
     (returns, params)
 }
@@ -1053,10 +1049,19 @@ pub fn protect(
                             .map(|m| (m.return_type.as_str(), m.params.as_str())),
                     );
                     let return_refs: Vec<&str> = returns.iter().map(String::as_str).collect();
-                    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+                    let param_refs: Vec<Vec<&str>> = params
+                        .iter()
+                        .map(|ps| ps.iter().map(String::as_str).collect())
+                        .collect();
+                    let param_slices: Vec<&[&str]> =
+                        param_refs.iter().map(Vec::as_slice).collect();
                     let capacity = IndexCapacity::of(
                         dex,
-                        estimate_stub_additions_for(dex, &return_refs, &param_refs),
+                        estimate_stub_additions_for_signatures(
+                            dex,
+                            &return_refs,
+                            &param_slices,
+                        ),
                     );
                     if let Some(detail) = capacity.overflow_detail() {
                         report.warnings.push(format!(
@@ -1237,11 +1242,15 @@ pub fn protect(
                 )
             }));
             let return_refs: Vec<&str> = returns.iter().map(String::as_str).collect();
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            let additions = bridge_symbol_additions_for(
+            let param_refs: Vec<Vec<&str>> = params
+                .iter()
+                .map(|ps| ps.iter().map(String::as_str).collect())
+                .collect();
+            let param_slices: Vec<&[&str]> = param_refs.iter().map(Vec::as_slice).collect();
+            let additions = bridge_symbol_additions_for_signatures(
                 isa::bridge::CLASS_DESCRIPTOR,
                 &return_refs,
-                &param_refs,
+                &param_slices,
             );
             // On index overflow, retry once reclaiming the strings
             // only virtualized code references: stub replacement
@@ -1354,12 +1363,16 @@ pub fn protect(
                 )
             }));
             let return_refs: Vec<&str> = returns.iter().map(String::as_str).collect();
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            let symbols = bridge_symbols_for(
+            let param_refs: Vec<Vec<&str>> = params
+                .iter()
+                .map(|ps| ps.iter().map(String::as_str).collect())
+                .collect();
+            let param_slices: Vec<&[&str]> = param_refs.iter().map(Vec::as_slice).collect();
+            let symbols = bridge_symbols_for_signatures(
                 &dex,
                 isa::bridge::CLASS_DESCRIPTOR,
                 &return_refs,
-                &param_refs,
+                &param_slices,
             )
             .ok_or_else(|| {
                 message(format!(

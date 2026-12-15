@@ -1431,76 +1431,36 @@ impl IndexCapacity {
 }
 
 /// Estimate the ID-table additions stub injection needs in this DEX
-/// (§3, §6): the `VmpRuntime` bridge class and its ten `exec*`
-/// entry points, `Object`/`Object[]`, and the eight boxing
-/// `valueOf` methods. References the DEX already carries are not
-/// counted, so the estimate is exact for the fixed bridge contract
+/// (§3, §6): the full bridge contract of 13 methods (nine `exec*`
+/// entry points plus four `Float`/`Double` bit conversions) and
+/// its five contract types, with dependent primitive/`Object`
+/// types. References the DEX already carries are not counted, so
+/// the estimate is exact for the fixed bridge contract
 /// (randomized bridge class names in hardened mode change the
 /// strings, not the counts).
 pub fn estimate_stub_additions(dex: &DexFile) -> IndexAdditions {
-    estimate_stub_additions_for(
+    estimate_for_needs(dex, &crate::stub::BridgeNeeds::full())
+}
+
+/// Like [`estimate_stub_additions`], but only for the bridge
+/// symbols the selected methods' stubs reference, selected per
+/// method signature (`return_descriptors[i]` pairs with
+/// `method_params[i]`). Must stay in lockstep with
+/// `remap::bridge_symbol_additions_for_signatures`; both derive
+/// from the same `BridgeNeeds` contract table.
+pub fn estimate_stub_additions_for_signatures(
+    dex: &DexFile,
+    return_descriptors: &[&str],
+    method_params: &[&[&str]],
+) -> IndexAdditions {
+    estimate_for_needs(
         dex,
-        &[
-            "V",
-            "Z",
-            "B",
-            "C",
-            "S",
-            "I",
-            "J",
-            "F",
-            "D",
-            "Ljava/lang/Object;",
-        ],
-        &["Z", "B", "C", "S", "I", "J", "F", "D"],
+        &crate::stub::BridgeNeeds::for_signatures(return_descriptors, method_params),
     )
 }
 
-/// Like [`estimate_stub_additions`], but only for the bridge entry
-/// points the selected methods' stubs reference: `exec*` variants
-/// for `return_descriptors` and boxing `valueOf` for primitive
-/// `parameter_descriptors`. Must stay in lockstep with
-/// `remap::bridge_symbol_additions_for`.
-pub fn estimate_stub_additions_for(
-    dex: &DexFile,
-    return_descriptors: &[&str],
-    parameter_descriptors: &[&str],
-) -> IndexAdditions {
+fn estimate_for_needs(dex: &DexFile, needs: &crate::stub::BridgeNeeds) -> IndexAdditions {
     const BRIDGE: &str = "Lcom/shield/rt/VmpRuntime;";
-    let exec_returns = [
-        "V",
-        "Z",
-        "B",
-        "C",
-        "S",
-        "I",
-        "J",
-        "F",
-        "D",
-        "Ljava/lang/Object;",
-    ];
-    let exec_names = [
-        "execVoid",
-        "execBoolean",
-        "execByte",
-        "execChar",
-        "execShort",
-        "execInt",
-        "execLong",
-        "execFloat",
-        "execDouble",
-        "execObject",
-    ];
-    let boxing: [(&str, &str); 8] = [
-        ("Ljava/lang/Boolean;", "Z"),
-        ("Ljava/lang/Byte;", "B"),
-        ("Ljava/lang/Character;", "C"),
-        ("Ljava/lang/Short;", "S"),
-        ("Ljava/lang/Integer;", "I"),
-        ("Ljava/lang/Long;", "J"),
-        ("Ljava/lang/Float;", "F"),
-        ("Ljava/lang/Double;", "D"),
-    ];
 
     let existing_strings: std::collections::HashSet<&str> =
         dex.strings.iter().map(|s| s.value.as_str()).collect();
@@ -1551,49 +1511,32 @@ pub fn estimate_stub_additions_for(
         types.insert(descriptor.to_string());
         strings.insert(descriptor.to_string());
     };
-    let exec_params = vec![
-        "I".to_string(),
-        "Ljava/lang/Object;".to_string(),
-        "[Ljava/lang/Object;".to_string(),
-    ];
-    for (name, ret) in exec_names.iter().zip(exec_returns) {
-        let needed = if ret == "Ljava/lang/Object;" {
-            return_descriptors
-                .iter()
-                .any(|d| d.starts_with('L') || d.starts_with('['))
-        } else {
-            return_descriptors.contains(&ret)
-        };
-        if !needed {
-            continue;
-        }
-        require_type(BRIDGE, &mut needed_strings, &mut needed_types);
-        require_type(ret, &mut needed_strings, &mut needed_types);
-        for param in &exec_params {
+    for spec in needs.methods(BRIDGE) {
+        require_type(
+            &spec.class_descriptor,
+            &mut needed_strings,
+            &mut needed_types,
+        );
+        require_type(
+            spec.return_descriptor,
+            &mut needed_strings,
+            &mut needed_types,
+        );
+        for param in &spec.parameter_descriptors {
             require_type(param, &mut needed_strings, &mut needed_types);
         }
-        needed_strings.insert(name.to_string());
-        needed_protos.insert((ret.to_string(), exec_params.clone()));
+        needed_strings.insert(spec.name.to_string());
+        let params: Vec<String> = spec
+            .parameter_descriptors
+            .iter()
+            .map(|d| d.to_string())
+            .collect();
+        needed_protos.insert((spec.return_descriptor.to_string(), params.clone()));
         needed_methods.insert((
-            BRIDGE.to_string(),
-            name.to_string(),
-            ret.to_string(),
-            exec_params.clone(),
-        ));
-    }
-    for (class, prim) in boxing {
-        if !parameter_descriptors.contains(&prim) {
-            continue;
-        }
-        require_type(class, &mut needed_strings, &mut needed_types);
-        require_type(prim, &mut needed_strings, &mut needed_types);
-        needed_strings.insert("valueOf".to_string());
-        needed_protos.insert((class.to_string(), vec![prim.to_string()]));
-        needed_methods.insert((
-            class.to_string(),
-            "valueOf".to_string(),
-            class.to_string(),
-            vec![prim.to_string()],
+            spec.class_descriptor.clone(),
+            spec.name.to_string(),
+            spec.return_descriptor.to_string(),
+            params,
         ));
     }
     // Shorty strings for the new protos: first char of return and
@@ -2376,16 +2319,26 @@ com.example.Unrenamed -> com.example.Unrenamed:
     fn stub_additions_estimate_counts_only_missing() {
         let dex = fixture_dex();
         let additions = estimate_stub_additions(&dex);
-        // 10 exec + 8 valueOf methods, none present in the fixture.
-        assert_eq!(additions.methods, 18);
+        // 9 exec + 4 bit-conversion methods, none present in the
+        // fixture.
+        assert_eq!(additions.methods, 13);
         assert_eq!(additions.fields, 0);
-        // Types: bridge, Object, Object[], 8 boxing classes, and the
-        // primitives V Z B C S I J F D (20 distinct). The fixture
-        // already carries V and I.
-        assert_eq!(additions.types, 20 - 2);
-        // Protos: 10 exec shapes + 8 valueOf shapes, all distinct.
-        assert_eq!(additions.protos, 18);
-        assert!(additions.strings > additions.types);
+        // Types: the 5 contract types (bridge, [J, Object[],
+        // Float, Double) plus V, J, Object, I, F, D (11 distinct).
+        // The fixture already carries V and I.
+        assert_eq!(additions.types, 11 - 2);
+        // Protos: 9 exec shapes + 4 conversion shapes, all
+        // distinct and absent from the fixture.
+        assert_eq!(additions.protos, 13);
+        // Strings: 11 type descriptors + 13 method names + 13
+        // shorties, minus the fixture's existing V and I.
+        assert_eq!(additions.strings, 11 + 13 + 13 - 2);
+        // Selective estimate: one tier-1 int method needs only
+        // execFastJ (bridge/J/Object/I types, I already present).
+        let selective = estimate_stub_additions_for_signatures(&dex, &["I"], &[&["I"]]);
+        assert_eq!(selective.methods, 1);
+        assert_eq!(selective.protos, 1);
+        assert_eq!(selective.types, 3);
     }
 
     #[test]
