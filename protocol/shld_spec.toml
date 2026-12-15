@@ -25,6 +25,17 @@ auth_tag_size = 16
 vmp_isa = 0x0001
 vmp_pools = 0x0002
 vmp_methods = 0x0003
+# Optional VMP -> VMP dispatch table (closed-world class-tree
+# analysis at protect time). Plaintext layout: slice_count u32 |
+# slices_off u32 | entry_count u32 | entries_off u32, then
+# 16-byte DispatchSlice records (exact_owner_vmp_id u32,
+# entries_start u32, entry_len u16, flags u16, reserved u32) and
+# 8-byte DispatchEntry records (receiver_type_idx u32,
+# target_vmp_id u32), entries sorted by receiver_type_idx within
+# each slice. PoolMethodEntry offset 20..24 carries
+# dispatch_idx_plus_1 (0 = no dispatch slice). Same flags
+# contract as the other VMP sections (1 = DEFLATE envelope).
+vmp_dispatch = 0x0004
 # One section per extracted secondary DEX (classes2.dex and up),
 # in ascending original DEX index order. Plaintext layout:
 # dex_index u32 | raw_size u32 | compressed_size u32 | crc32 u32 |

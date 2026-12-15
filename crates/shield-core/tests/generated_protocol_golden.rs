@@ -29,6 +29,7 @@ fn generated_constants_match_golden() {
         ("SECTION.VMP_ISA", isa::section::VMP_ISA.to_string()),
         ("SECTION.VMP_POOLS", isa::section::VMP_POOLS.to_string()),
         ("SECTION.VMP_METHODS", isa::section::VMP_METHODS.to_string()),
+        ("SECTION.VMP_DISPATCH", isa::section::VMP_DISPATCH.to_string()),
         ("SECTION.DEX_ENCRYPTED", isa::section::DEX_ENCRYPTED.to_string()),
         ("BRIDGE.CLASS_NAME", isa::bridge::CLASS_NAME.to_string()),
         ("BRIDGE.CLASS_DESCRIPTOR", isa::bridge::CLASS_DESCRIPTOR.to_string()),

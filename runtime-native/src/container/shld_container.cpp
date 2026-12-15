@@ -4,6 +4,7 @@
 #include <shield/vmp_verifier.hpp>
 
 #include <cstring>
+#include <memory>
 
 namespace shield::container {
 namespace {
@@ -135,6 +136,7 @@ Status parse_pools_section(const DecryptedSection& section, VmpPools& out) noexc
         entry.flags = read_u16_le(e + 16);
         entry.ret_kind = e[18];
         entry.param_count = e[19];
+        entry.dispatch_idx_plus_1 = read_u32_le(e + 20);
         if (entry.owner_type_idx >= h.type_count || entry.name_str_idx >= h.string_count ||
             entry.desc_str_idx >= h.string_count ||
             !checked_range(entry.param_kinds_rel_off, entry.param_count, h.param_kinds_len)) {
@@ -258,6 +260,73 @@ Status section_bytes(const DecryptedSection& section,
         crc32(out.data(), out.size()) != expected_crc) {
         out.clear();
         return Status::kInvalidSection;
+    }
+    return Status::kOk;
+}
+
+// SEC_VMP_DISPATCH plaintext: slice_count | slices_off |
+// entry_count | entries_off (u32 each), then 16-byte slices and
+// 8-byte entries. Every index is validated against the pools
+// and methods tables, and entries must be strictly ascending by
+// receiver_type_idx inside each slice: the interpreter trusts
+// both for its binary search and PIC fill, so a malformed table
+// rejects the whole program instead of misdispatching.
+Status parse_dispatch_section(const std::vector<std::uint8_t>& bytes,
+                              const VmpPools& pools,
+                              const VmpMethodsTable& methods,
+                              VmpDispatchTable& out) noexcept {
+    if (bytes.size() < 16) {
+        return Status::kInvalidSection;
+    }
+    const std::uint8_t* p = bytes.data();
+    const std::uint32_t slice_count = read_u32_le(p + 0);
+    const std::uint32_t slices_off = read_u32_le(p + 4);
+    const std::uint32_t entry_count = read_u32_le(p + 8);
+    const std::uint32_t entries_off = read_u32_le(p + 12);
+    if (slices_off < 16 || entries_off < 16 ||
+        !checked_range(slices_off, static_cast<std::size_t>(slice_count) * 16u,
+                       bytes.size()) ||
+        !checked_range(entries_off, static_cast<std::size_t>(entry_count) * 8u,
+                       bytes.size())) {
+        return Status::kInvalidSection;
+    }
+    out.entries.clear();
+    out.entries.reserve(entry_count);
+    for (std::uint32_t i = 0; i < entry_count; ++i) {
+        const std::uint8_t* e = p + entries_off + static_cast<std::size_t>(i) * 8u;
+        DispatchEntry entry;
+        entry.receiver_type_idx = read_u32_le(e + 0);
+        entry.target_vmp_id = read_u32_le(e + 4);
+        if (entry.receiver_type_idx >= pools.types.size() ||
+            entry.target_vmp_id >= methods.methods.size()) {
+            return Status::kInvalidSection;
+        }
+        out.entries.push_back(entry);
+    }
+    out.slices.clear();
+    out.slices.reserve(slice_count);
+    for (std::uint32_t i = 0; i < slice_count; ++i) {
+        const std::uint8_t* e = p + slices_off + static_cast<std::size_t>(i) * 16u;
+        DispatchSlice slice;
+        slice.exact_owner_vmp_id = read_u32_le(e + 0);
+        slice.entries_start = read_u32_le(e + 4);
+        slice.entry_len = read_u16_le(e + 8);
+        slice.flags = read_u16_le(e + 10);
+        const std::uint32_t reserved = read_u32_le(e + 12);
+        if (reserved != 0 ||
+            (slice.flags & ~DispatchSlice::kDispatchMonomorphicFinal) != 0 ||
+            (slice.exact_owner_vmp_id != DispatchSlice::kNoVmpMethod &&
+             slice.exact_owner_vmp_id >= methods.methods.size()) ||
+            !checked_range(slice.entries_start, slice.entry_len, entry_count)) {
+            return Status::kInvalidSection;
+        }
+        for (std::uint32_t j = 1; j < slice.entry_len; ++j) {
+            if (out.entries[slice.entries_start + j - 1].receiver_type_idx >=
+                out.entries[slice.entries_start + j].receiver_type_idx) {
+                return Status::kInvalidSection;
+            }
+        }
+        out.slices.push_back(slice);
     }
     return Status::kOk;
 }
@@ -430,15 +499,21 @@ Status load_vmp_program(const ShldContainer& container, VmpProgram& out) noexcep
     const DecryptedSection* isa_sec = container.find_section(shld::section::VMP_ISA);
     const DecryptedSection* pools_sec = container.find_section(shld::section::VMP_POOLS);
     const DecryptedSection* methods_sec = container.find_section(shld::section::VMP_METHODS);
+    const DecryptedSection* dispatch_sec =
+        container.find_section(shld::section::VMP_DISPATCH);
     if (isa_sec == nullptr && pools_sec == nullptr && methods_sec == nullptr) {
         // DEX-extraction-only payload (dexEncrypt without any
         // virtualized method): the program stays empty and the
         // extracted DEX files carry the code.
-        return container.find_section(shld::section::DEX_ENCRYPTED) != nullptr
+        return dispatch_sec == nullptr &&
+                       container.find_section(shld::section::DEX_ENCRYPTED) !=
+                           nullptr
                    ? Status::kOk
                    : Status::kInvalidSection;
     }
     if (isa_sec == nullptr || pools_sec == nullptr || methods_sec == nullptr) {
+        // A dispatch table without the program it indexes into
+        // is malformed, not a DEX-extraction-only payload.
         return Status::kInvalidSection;
     }
 
@@ -468,6 +543,36 @@ Status load_vmp_program(const ShldContainer& container, VmpProgram& out) noexcep
     status = parse_methods_section(methods_plain, out.methods);
     if (status != Status::kOk) {
         return status;
+    }
+    out.dispatch = VmpDispatchTable{};
+    if (dispatch_sec != nullptr) {
+        std::vector<std::uint8_t> dispatch_plain;
+        status = section_bytes(*dispatch_sec, dispatch_plain);
+        if (status != Status::kOk) {
+            return status;
+        }
+        status = parse_dispatch_section(dispatch_plain, out.pools,
+                                        out.methods, out.dispatch);
+        if (status != Status::kOk) {
+            return status;
+        }
+    }
+    // Pool references into the dispatch table must resolve:
+    // dispatch_idx_plus_1 without the section (or past its end)
+    // would misdispatch at runtime, so reject at load.
+    for (const PoolMethodEntry& method : out.pools.methods) {
+        if (method.dispatch_idx_plus_1 > out.dispatch.slices.size()) {
+            return Status::kInvalidSection;
+        }
+    }
+    out.clinit_done_size = out.pools.types.size();
+    out.clinit_done =
+        out.clinit_done_size == 0
+            ? nullptr
+            : std::make_unique<std::atomic<std::uint8_t>[]>(
+                  out.clinit_done_size);
+    for (std::size_t i = 0; i < out.clinit_done_size; ++i) {
+        out.clinit_done[i].store(0, std::memory_order_relaxed);
     }
     // Static bytecode verification: every method must prove its
     // operands and control-flow targets in bounds before the

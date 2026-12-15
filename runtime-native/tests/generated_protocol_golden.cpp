@@ -41,6 +41,7 @@ int main() {
         {"SECTION.VMP_ISA", std::to_string(shld::section::VMP_ISA)},
         {"SECTION.VMP_POOLS", std::to_string(shld::section::VMP_POOLS)},
         {"SECTION.VMP_METHODS", std::to_string(shld::section::VMP_METHODS)},
+        {"SECTION.VMP_DISPATCH", std::to_string(shld::section::VMP_DISPATCH)},
         {"SECTION.DEX_ENCRYPTED", std::to_string(shld::section::DEX_ENCRYPTED)},
         {"BRIDGE.CLASS_NAME", std::string(shld::bridge::CLASS_NAME)},
         {"BRIDGE.CLASS_DESCRIPTOR", std::string(shld::bridge::CLASS_DESCRIPTOR)},

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include <shield/crypto/chacha20_poly1305.hpp>
@@ -91,6 +93,13 @@ struct PoolMethodEntry {
     std::uint16_t flags = 0;
     std::uint8_t ret_kind = 0;
     std::uint8_t param_count = 0;
+    // Wire offset 20..24 (formerly reserved): 0 when the call
+    // target is not a protected method, otherwise the
+    // VmpDispatchTable slice index plus one. Call-shape
+    // decisions must use the invoke opcode, never `flags`:
+    // one pool entry can serve invoke-super and invoke-virtual
+    // call sites alike.
+    std::uint32_t dispatch_idx_plus_1 = 0;
 
     bool is_static() const noexcept { return (flags & 0x0001u) != 0; }
     bool is_ctor() const noexcept { return (flags & 0x0002u) != 0; }
@@ -155,6 +164,12 @@ struct MethodMeta {
     bool is_static() const noexcept {
         return (flags & 0x0001u) != 0;
     }
+    // flags bit 2: the DEX method carries ACC_SYNCHRONIZED (or
+    // ACC_DECLARED_SYNCHRONIZED). Direct VMP -> VMP calls bypass
+    // the stub, so the child frame takes the monitor itself.
+    bool is_synchronized() const noexcept {
+        return (flags & 0x0004u) != 0;
+    }
 };
 
 struct TryEntry {
@@ -182,10 +197,54 @@ struct VmpMethodsTable {
     const MethodMeta* find_method(std::uint32_t method_id) const noexcept;
 };
 
+// One receiver-class mapping inside a DispatchSlice: instances
+// whose exact runtime class is pools.types[receiver_type_idx]
+// dispatch to target_vmp_id. Concrete subclasses that override
+// with a non-virtualized method are deliberately absent, so the
+// runtime falls back to JNI for them.
+struct DispatchEntry {
+    std::uint32_t receiver_type_idx = 0;
+    std::uint32_t target_vmp_id = 0;
+};
+
+// Dispatch facts for one pool method reference (SEC_VMP_DISPATCH,
+// 16-byte wire record). exact_owner_vmp_id is the protected
+// method the reference owner resolves to, or kNoVmpMethod when
+// that resolution lands on a non-virtualized method; it serves
+// invoke-static / invoke-direct / invoke-super exactly, and
+// invoke-virtual / invoke-interface only when
+// kDispatchMonomorphicFinal proves no override can intervene.
+// Otherwise the entries range maps known concrete receiver
+// classes to their protected overrides.
+struct DispatchSlice {
+    static constexpr std::uint32_t kNoVmpMethod = 0xffffffffu;
+    static constexpr std::uint16_t kDispatchMonomorphicFinal = 0x0001u;
+
+    std::uint32_t exact_owner_vmp_id = kNoVmpMethod;
+    std::uint32_t entries_start = 0;
+    std::uint16_t entry_len = 0;
+    std::uint16_t flags = 0;
+};
+
+struct VmpDispatchTable {
+    std::vector<DispatchSlice> slices;
+    std::vector<DispatchEntry> entries;
+};
+
 struct VmpProgram {
     VmpIsaTable isa;
     VmpPools pools;
     VmpMethodsTable methods;
+    // Empty when the payload carries no SEC_VMP_DISPATCH.
+    VmpDispatchTable dispatch;
+    // Per pool type index: 0 until a direct invoke-static has
+    // triggered class initialization through JNI resolution,
+    // then 1 for the life of the program. Sized to
+    // pools.types.size() by load_vmp_program; hand-built
+    // programs may leave it null (every static call then takes
+    // the resolution path, which is always correct).
+    std::unique_ptr<std::atomic<std::uint8_t>[]> clinit_done;
+    std::size_t clinit_done_size = 0;
 };
 
 // One decrypted secondary DEX from a DEX_ENCRYPTED section,

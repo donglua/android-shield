@@ -571,6 +571,164 @@ int test_load_vmp_program_static_verifier() {
     return 0;
 }
 
+// SEC_VMP_DISPATCH (0x0004) parsing: slice/entry records,
+// PoolMethodEntry.dispatch_idx_plus_1 at wire offset 20..24,
+// and rejection of every out-of-range or unordered table.
+std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>
+dispatch_sections(std::uint32_t dispatch_idx_plus_1, bool with_dispatch,
+                  std::uint32_t exact_owner, std::uint32_t entries_start,
+                  std::uint16_t entry_len,
+                  const std::vector<std::pair<std::uint32_t, std::uint32_t>>&
+                      entries) {
+    std::vector<std::uint8_t> isa(256);
+    for (std::size_t i = 0; i < isa.size(); ++i) {
+        isa[i] = static_cast<std::uint8_t>(i);
+    }
+    // Pools: 4 strings, 2 types, 0 fields, 1 method.
+    const char* strings[] = {"Lx/A;", "x/A", "m", "()I"};
+    std::vector<std::uint8_t> blob;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> string_entries;
+    for (const char* text : strings) {
+        string_entries.emplace_back(static_cast<std::uint32_t>(blob.size()),
+                                    static_cast<std::uint32_t>(std::strlen(text)));
+        blob.insert(blob.end(), text, text + std::strlen(text) + 1);
+    }
+    const std::uint32_t string_tbl = 48;
+    const std::uint32_t type_tbl = string_tbl + 4 * 8;
+    const std::uint32_t method_tbl = type_tbl + 2 * 8;
+    const std::uint32_t param_off = method_tbl + 24;
+    const std::uint32_t str_blob = param_off;
+    std::vector<std::uint8_t> pools(str_blob + blob.size(), 0);
+    auto p32 = [&pools](std::size_t at, std::uint32_t v) {
+        write_u32_le(pools, at, v);
+    };
+    p32(0, 4); p32(4, 2); p32(8, 0); p32(12, 1);
+    p32(16, string_tbl); p32(20, type_tbl); p32(24, method_tbl);
+    p32(28, method_tbl); p32(32, param_off); p32(36, 0);
+    p32(40, str_blob); p32(44, static_cast<std::uint32_t>(blob.size()));
+    for (std::size_t i = 0; i < string_entries.size(); ++i) {
+        p32(string_tbl + i * 8, string_entries[i].first);
+        p32(string_tbl + i * 8 + 4, string_entries[i].second);
+    }
+    p32(type_tbl, 0); p32(type_tbl + 4, 1);
+    p32(type_tbl + 8, 0); p32(type_tbl + 12, 1);
+    p32(method_tbl, 0);      // owner type 0
+    p32(method_tbl + 4, 2);  // name "m"
+    p32(method_tbl + 8, 3);  // desc "()I"
+    p32(method_tbl + 12, 0); // param_kinds_rel_off
+    pools[method_tbl + 18] = shld::value_kind::INT;
+    pools[method_tbl + 19] = 0;  // param_count
+    p32(method_tbl + 20, dispatch_idx_plus_1);
+    std::memcpy(pools.data() + str_blob, blob.data(), blob.size());
+
+    // Methods: two trivial static methods.
+    const std::vector<std::uint8_t> code = {
+        shld::opcode::CONST_32, 0, 42, 0, 0, 0,
+        shld::opcode::RETURN_32, 0};
+    std::vector<std::uint8_t> methods(112, 0);
+    auto m32 = [&methods](std::size_t at, std::uint32_t v) {
+        write_u32_le(methods, at, v);
+    };
+    m32(0, 2); m32(4, 32); m32(8, 96); m32(12, 0);
+    m32(16, 96); m32(20, 16); m32(24, 112); m32(28, 0);
+    for (int i = 0; i < 2; ++i) {
+        const std::size_t meta = 32 + i * 32;
+        m32(meta + 4, static_cast<std::uint32_t>(i * 8));  // code_off
+        m32(meta + 8, 8);                                  // code_len
+        write_u16_le(methods, meta + 20, 2);               // registers
+        write_u16_le(methods, meta + 26, 0x0001);          // static
+        methods[meta + 28] = shld::value_kind::INT;
+        std::memcpy(methods.data() + 96 + i * 8, code.data(), code.size());
+    }
+
+    std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>> out = {
+        {shld::section::VMP_ISA, isa},
+        {shld::section::VMP_POOLS, pools},
+        {shld::section::VMP_METHODS, methods}};
+    if (with_dispatch) {
+        std::vector<std::uint8_t> dispatch(32 + entries.size() * 8, 0);
+        auto d32 = [&dispatch](std::size_t at, std::uint32_t v) {
+            write_u32_le(dispatch, at, v);
+        };
+        d32(0, 1);   // slice_count
+        d32(4, 16);  // slices_off
+        d32(8, static_cast<std::uint32_t>(entries.size()));
+        d32(12, 32);  // entries_off
+        d32(16, exact_owner);
+        d32(20, entries_start);
+        write_u16_le(dispatch, 24, entry_len);
+        write_u16_le(dispatch, 26, 0x0001);  // monomorphic-final
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            d32(32 + i * 8, entries[i].first);
+            d32(32 + i * 8 + 4, entries[i].second);
+        }
+        out.emplace_back(shld::section::VMP_DISPATCH, dispatch);
+    }
+    return out;
+}
+
+int test_parse_vmp_dispatch_section() {
+    const std::array<std::uint8_t, 32> key{0x55};
+    auto load = [&](const std::vector<std::pair<std::uint16_t,
+                                                std::vector<std::uint8_t>>>&
+                        sections,
+                    shield::container::VmpProgram& program) {
+        const auto container = build_container(key, sections);
+        shield::container::ShldContainer parsed;
+        if (shield::container::parse_and_decrypt_shld(
+                container.data(), container.size(), key, parsed) !=
+            shield::Status::kOk) {
+            return shield::Status::kMalformedContainer;
+        }
+        return shield::container::load_vmp_program(parsed, program);
+    };
+    shield::container::VmpProgram program;
+
+    // Valid table: one slice, two ascending entries.
+    CHECK(load(dispatch_sections(1, true, 0, 0, 2, {{0, 0}, {1, 1}}),
+               program) == shield::Status::kOk);
+    CHECK(program.pools.methods[0].dispatch_idx_plus_1 == 1);
+    CHECK(program.dispatch.slices.size() == 1);
+    CHECK(program.dispatch.slices[0].exact_owner_vmp_id == 0);
+    CHECK(program.dispatch.slices[0].entry_len == 2);
+    CHECK((program.dispatch.slices[0].flags &
+           shield::container::DispatchSlice::kDispatchMonomorphicFinal) != 0);
+    CHECK(program.dispatch.entries.size() == 2);
+    CHECK(program.dispatch.entries[1].receiver_type_idx == 1);
+    CHECK(program.dispatch.entries[1].target_vmp_id == 1);
+    CHECK(program.clinit_done_size == program.pools.types.size());
+    CHECK(program.clinit_done[0].load() == 0);
+
+    // Backward compatible: no section, no pool reference.
+    CHECK(load(dispatch_sections(0, false, 0, 0, 0, {}), program) ==
+          shield::Status::kOk);
+    CHECK(program.dispatch.slices.empty());
+
+    // Pool reference without the section, or past its end.
+    CHECK(load(dispatch_sections(1, false, 0, 0, 0, {}), program) ==
+          shield::Status::kInvalidSection);
+    CHECK(load(dispatch_sections(2, true, 0, 0, 0, {}), program) ==
+          shield::Status::kInvalidSection);
+
+    // Entries range past the entry table.
+    CHECK(load(dispatch_sections(1, true, 0, 1, 2, {{0, 0}, {1, 1}}),
+               program) == shield::Status::kInvalidSection);
+    // Unordered receiver_type_idx inside the slice.
+    CHECK(load(dispatch_sections(1, true, 0, 0, 2, {{1, 1}, {0, 0}}),
+               program) == shield::Status::kInvalidSection);
+    // Exact owner / receiver / target out of range.
+    CHECK(load(dispatch_sections(1, true, 5, 0, 0, {}), program) ==
+          shield::Status::kInvalidSection);
+    CHECK(load(dispatch_sections(1, true, 0, 0, 1, {{9, 0}}), program) ==
+          shield::Status::kInvalidSection);
+    CHECK(load(dispatch_sections(1, true, 0, 0, 1, {{0, 9}}), program) ==
+          shield::Status::kInvalidSection);
+    // No exact owner is a legitimate slice (interface owner).
+    CHECK(load(dispatch_sections(1, true, 0xffffffffu, 0, 1, {{1, 1}}),
+               program) == shield::Status::kOk);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -590,6 +748,9 @@ int main() {
         return 1;
     }
     if (test_load_vmp_program_static_verifier() != 0) {
+        return 1;
+    }
+    if (test_parse_vmp_dispatch_section() != 0) {
         return 1;
     }
     std::cout << "crypto_container_test passed\n";

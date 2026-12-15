@@ -21,6 +21,7 @@ pub mod section {
     pub const VMP_ISA: u16 = 1;
     pub const VMP_POOLS: u16 = 2;
     pub const VMP_METHODS: u16 = 3;
+    pub const VMP_DISPATCH: u16 = 4;
     pub const DEX_ENCRYPTED: u16 = 256;
 }
 

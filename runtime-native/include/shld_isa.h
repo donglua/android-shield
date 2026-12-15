@@ -29,6 +29,7 @@ namespace section {
 inline constexpr std::uint16_t VMP_ISA = 1;
 inline constexpr std::uint16_t VMP_POOLS = 2;
 inline constexpr std::uint16_t VMP_METHODS = 3;
+inline constexpr std::uint16_t VMP_DISPATCH = 4;
 inline constexpr std::uint16_t DEX_ENCRYPTED = 256;
 }  // namespace section
 
