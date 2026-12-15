@@ -280,10 +280,15 @@ shield-cli protect \
   --mapping-out vmp-mapping.txt \
   --report report.json
 
-# 交互式补齐：stdin 为终端时，缺失的 input / keystore / 库口令与
-# 私钥口令（隐藏输入，私钥口令提前询问、留空同库口令）/ alias
-#（从 keystore 列出选择）逐项提示，dist/ 预编译产物
-# 提示确认；非终端不提示、缺参报错，--no-interactive 显式关闭。
+# 交互式补齐：stdin 为终端时，所有确认都在开跑前一次完成——
+# 缺失的 input / keystore / 库口令与私钥口令（隐藏输入，私钥口令
+# 提前询问、留空同库口令）/ alias（从 keystore 列出选择）逐项
+# 提示，dist/ 预编译产物自动探测，签名材料先验证解密，然后
+# 汇总清单（输入/输出/配置/scope/规则数/签名/bridge/native/
+# report/mapping，覆盖与自动探测均标注）只确认一次，确认后
+# 全程不再打断。--yes 跳过汇总确认，--no-bridge-dex /
+# --no-native-lib-dir 关闭自动探测；非终端不提示、缺参报错，
+# --no-interactive 显式关闭。
 shield-cli protect
 
 # 检查加固产物与载荷段信息

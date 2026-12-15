@@ -164,9 +164,14 @@ cargo run --release -p shield-cli -- protect \
 系统强制排除与 `core` 自动排除均已内置，配置文件只需写 `scope`
 及业务关心的少量 `annotations`/`include`/`exclude`。
 
-终端交互运行时，缺失的必填项会逐项提示输入（输入 APK、keystore、
-隐藏输入的库口令与私钥口令——私钥口令提前询问，留空表示与库口令
-相同——以及从 keystore 列出的 alias 中选择），`dist/` 下已有
-预编译产物时会提示确认使用；因此只运行 `shield-cli protect` 也可
-完成加固。非终端（CI/管道）不提示，缺参直接报错；`--no-interactive`
-可显式关闭提示。显式参数始终优先，交互只补缺失项。
+终端交互运行时，所有确认都在开跑前一次完成：缺失的必填项先逐项
+提示输入（输入 APK、keystore、隐藏输入的库口令与私钥口令——私钥
+口令提前询问，留空表示与库口令相同——以及从 keystore 列出的
+alias 中选择），`dist/` 下预编译产物自动探测，签名材料先验证
+解密，随后汇总成一张清单（输入/输出/配置/scope/规则数/签名/
+bridge/native/report/mapping，覆盖已有文件与自动探测项均有标注）
+只确认一次；确认后全程不再打断。因此只运行 `shield-cli protect`
+也可完成加固。`--yes` 跳过汇总确认，`--no-bridge-dex` /
+`--no-native-lib-dir` 关闭预编译产物自动探测。非终端（CI/管道）
+不提示，缺参直接报错；`--no-interactive` 可显式关闭提示。显式
+参数始终优先，交互只补缺失项。
