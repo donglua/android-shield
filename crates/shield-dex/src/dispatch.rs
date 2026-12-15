@@ -464,7 +464,7 @@ mod tests {
     /// parsed DEX.
     fn dex_with(classes: Vec<ClassSpec>) -> DexFile {
         let mut strings: Vec<String> = Vec::new();
-        let mut string_idx = |value: &str, strings: &mut Vec<String>| -> u32 {
+        let string_idx = |value: &str, strings: &mut Vec<String>| -> u32 {
             if let Some(pos) = strings.iter().position(|s| s == value) {
                 return pos as u32;
             }
@@ -472,7 +472,7 @@ mod tests {
             strings.len() as u32 - 1
         };
         let mut types: Vec<String> = Vec::new();
-        let mut type_idx =
+        let type_idx =
             |value: &str, strings: &mut Vec<String>, types: &mut Vec<String>| -> u32 {
                 string_idx(value, strings);
                 if let Some(pos) = types.iter().position(|t| t == value) {
