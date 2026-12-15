@@ -79,13 +79,19 @@ protect options:
                            (alias: --native-dir)
   --mapping-out <txt>      vmp-mapping.txt path (default: next to output)
   --report <json>          report.json path (default: next to output)
+  --no-bridge-dex          Do not auto-detect dist/bridge/vmp-bridge.dex
+  --no-native-lib-dir      Do not auto-detect dist/native prebuilts
+  --yes                    Skip the summary confirmation
   --no-interactive         Never prompt for missing values
 
-When stdin is a terminal, missing protect values (input, keystore,
-passwords, alias) are asked interactively, including the key
-password up front (empty answer: same as the keystore password);
-prebuilts under dist/ are
-offered for confirmation. Non-terminal stdin never prompts.
+When stdin is a terminal, everything is settled before the run:
+missing protect values (input, keystore, passwords, alias) are
+asked up front, including the key password (empty answer: same
+as the keystore password), prebuilts under dist/ are
+auto-detected, signing material is verified, and one summary
+checklist is shown for a single confirmation. After confirming,
+the run proceeds without further prompts. --yes skips the
+confirmation; non-terminal stdin never prompts.
 
 inspect options:
   --input <apk>            Input APK (required)
@@ -193,7 +199,15 @@ const KNOWN_OPTIONS: &[&str] = &[
 
 /// Parse `--name value` and boolean `--flag` options.
 fn parse_options(args: &[String]) -> Result<Options, String> {
-    const BOOLEAN: &[&str] = &["strict-16kb", "no-interactive", "init-config", "dex-encrypt"];
+    const BOOLEAN: &[&str] = &[
+        "strict-16kb",
+        "no-interactive",
+        "init-config",
+        "dex-encrypt",
+        "yes",
+        "no-bridge-dex",
+        "no-native-lib-dir",
+    ];
     let mut options: Options = HashMap::new();
     let mut i = 0;
     while i < args.len() {
@@ -494,6 +508,8 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
             alias: opt(options, "ks-key-alias"),
             bridge_dex: opt(options, "bridge-dex"),
             native_lib_dir: opt(options, "native-lib-dir"),
+            decline_bridge_dex: options.contains_key("no-bridge-dex"),
+            decline_native_lib_dir: options.contains_key("no-native-lib-dir"),
         };
         filled = prompt::fill_missing(
             &current,
@@ -546,10 +562,11 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         Some(path) => Some(R8Mapping::parse(&read_text(path)?).map_err(|e| e.to_string())?),
         None => None,
     };
-    // Interactive runs ask for the key password up front; if it
-    // was left empty (or mistyped) and decryption fails, ask once
-    // more with the reason instead of failing the whole run. The
-    // store password is cloned per attempt because loading
+    // Verify signing material before the summary confirmation:
+    // interactive runs ask for the key password up front, and if
+    // it was left empty (or mistyped) and decryption fails, ask
+    // again here -- still before confirmation, never mid-run.
+    // The store password is cloned per attempt because loading
     // zeroizes its copy.
     let mut signing_key = None;
     let mut last_error = String::new();
@@ -592,15 +609,83 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         password.fill(0);
     }
     let signing_key = signing_key.ok_or(last_error)?;
-    let bridge_dex = match opt(options, "bridge-dex").or(filled.bridge_dex.as_deref()) {
+    let bridge_dex_path = opt(options, "bridge-dex").or(filled.bridge_dex.as_deref());
+    let bridge_dex = match bridge_dex_path {
         Some(path) => Some(read_file(path)?),
         None => None,
     };
-    let native_libraries = match opt(options, "native-lib-dir").or(filled.native_lib_dir.as_deref())
-    {
+    let native_lib_dir = opt(options, "native-lib-dir").or(filled.native_lib_dir.as_deref());
+    let native_libraries = match native_lib_dir {
         Some(dir) => load_native_libraries(dir)?,
         None => Vec::new(),
     };
+    let report_path = opt(options, "report")
+        .map(str::to_string)
+        .unwrap_or_else(|| sibling_path(&output_path, "report.json"));
+    let mapping_path = opt(options, "mapping-out")
+        .map(str::to_string)
+        .unwrap_or_else(|| sibling_path(&output_path, "vmp-mapping.txt"));
+
+    // Fail fast on dexEncrypt prerequisites that would otherwise
+    // surface only inside the pipeline, after confirmation.
+    if config.dex_encrypt_enabled {
+        let has_secondary_dex = ApkWorkspace::load(&input)
+            .map(|workspace| {
+                workspace
+                    .dex_entry_names()
+                    .iter()
+                    .any(|name| name != "classes.dex")
+            })
+            .unwrap_or(false);
+        if has_secondary_dex && bridge_dex.is_none() {
+            return Err(
+                "dexEncrypt requires --bridge-dex (the bridge DEX carries the                  provider that decrypts the extracted DEX)"
+                    .to_string(),
+            );
+        }
+        if has_secondary_dex && native_libraries.is_empty() {
+            return Err(
+                "dexEncrypt requires --native-lib-dir (libshield.so decrypts                  the extracted DEX at startup)"
+                    .to_string(),
+            );
+        }
+    }
+
+    // Single confirmation gate: every value above is resolved and
+    // verified (including signing-key decryption), so after this
+    // point the run writes output without prompting again.
+    if interactive && !options.contains_key("yes") {
+        let summary = protect_summary_lines(&Summary {
+            input_path,
+            input_bytes: input.len(),
+            output_path: &output_path,
+            config_path: opt(options, "config"),
+            config: &config,
+            signing: signing_summary(
+                opt(options, "keystore").or(filled.keystore.as_deref()),
+                opt(options, "ks-key-alias").or(filled.alias.as_deref()),
+                opt(options, "cert"),
+                opt(options, "key"),
+            ),
+            bridge_dex: bridge_dex_path
+                .map(|path| (path, filled.bridge_dex.as_deref() == Some(path))),
+            native_lib_dir: native_lib_dir.map(|dir| {
+                (
+                    dir,
+                    filled.native_lib_dir.as_deref() == Some(dir),
+                    native_libraries
+                        .iter()
+                        .map(|(abi, _)| abi.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            }),
+            report_path: &report_path,
+            mapping_path: &mapping_path,
+        });
+        if !prompt::confirm_summary(&mut prompt::TerminalPrompter, &summary)? {
+            return Err("aborted at confirmation; nothing was written".to_string());
+        }
+    }
 
     let (signed, report) = protect(
         &input,
@@ -616,13 +701,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     .map_err(|e| e.to_string())?;
 
     write_file(&output_path, &signed)?;
-    let report_path = opt(options, "report")
-        .map(str::to_string)
-        .unwrap_or_else(|| sibling_path(&output_path, "report.json"));
     write_file(&report_path, report_json(&report).as_bytes())?;
-    let mapping_path = opt(options, "mapping-out")
-        .map(str::to_string)
-        .unwrap_or_else(|| sibling_path(&output_path, "vmp-mapping.txt"));
     write_file(&mapping_path, mapping_text(&report).as_bytes())?;
 
     let mut out = String::new();
@@ -635,6 +714,120 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     out.push_str(&size_summary(&report));
     out.push_str(&format!("wrote {output_path} ({} bytes)\n", signed.len()));
     Ok(out)
+}
+
+/// Resolved protect run, for the pre-run summary checklist.
+/// Passwords are never part of it.
+struct Summary<'a> {
+    input_path: &'a str,
+    input_bytes: usize,
+    output_path: &'a str,
+    config_path: Option<&'a str>,
+    config: &'a Config,
+    signing: String,
+    /// (path, auto-detected under `dist/`)
+    bridge_dex: Option<(&'a str, bool)>,
+    /// (dir, auto-detected under `dist/`, ABIs found)
+    native_lib_dir: Option<(&'a str, bool, Vec<&'a str>)>,
+    report_path: &'a str,
+    mapping_path: &'a str,
+}
+
+fn signing_summary(
+    keystore: Option<&str>,
+    alias: Option<&str>,
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> String {
+    if let Some(keystore) = keystore {
+        format!(
+            "keystore {keystore}, alias {} (passwords verified)",
+            alias.unwrap_or("auto")
+        )
+    } else if let (Some(cert), Some(key)) = (cert, key) {
+        format!("PEM cert {cert}, key {key} (verified)")
+    } else {
+        "none".to_string()
+    }
+}
+
+fn overwrite_note(path: &str) -> &'static str {
+    if std::path::Path::new(path).exists() {
+        " [overwrites existing file]"
+    } else {
+        ""
+    }
+}
+
+/// Checklist lines for the single pre-run confirmation: every
+/// input the run uses and every file it writes, with overwrites
+/// and auto-detected prebuilts marked.
+fn protect_summary_lines(summary: &Summary<'_>) -> Vec<String> {
+    let config = summary.config;
+    let scope = config.scope.map(|scope| scope.as_str()).unwrap_or("rules");
+    let bridge = match summary.bridge_dex {
+        Some((path, true)) => format!("{path} (auto-detected)"),
+        Some((path, false)) => path.to_string(),
+        None => "none".to_string(),
+    };
+    let native = match &summary.native_lib_dir {
+        Some((dir, auto, abis)) => format!(
+            "{dir}{} ({})",
+            if *auto { " (auto-detected)" } else { "" },
+            if abis.is_empty() {
+                "no libshield.so found".to_string()
+            } else {
+                abis.join(", ")
+            }
+        ),
+        None => "none".to_string(),
+    };
+    vec![
+        format!(
+            "input:    {} ({} bytes)",
+            summary.input_path, summary.input_bytes
+        ),
+        format!(
+            "output:   {}{}",
+            summary.output_path,
+            overwrite_note(summary.output_path)
+        ),
+        format!(
+            "config:   {}",
+            summary
+                .config_path
+                .unwrap_or("defaults (manifest package rules)")
+        ),
+        format!(
+            "scope:    {scope}, mode {}, optimize {}, dex-encrypt {}",
+            config.mode,
+            config.optimize.as_str(),
+            if config.dex_encrypt_enabled {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+        format!(
+            "rules:    include {}, exclude {}, annotations {}",
+            config.rules.include.len(),
+            config.rules.exclude.len(),
+            config.rules.annotations.len()
+        ),
+        format!("signing:  {}", summary.signing),
+        format!("bridge:   {bridge}"),
+        format!("native:   {native}"),
+        format!(
+            "report:   {}{}",
+            summary.report_path,
+            overwrite_note(summary.report_path)
+        ),
+        format!(
+            "mapping:  {}{}",
+            summary.mapping_path,
+            overwrite_note(summary.mapping_path)
+        ),
+    ]
 }
 
 /// Default output path: input path with `-protected` inserted
@@ -773,6 +966,49 @@ mod tests {
         let args = vec!["--store-password".to_string(), "env:STORE_PW".to_string()];
         let options = parse_options(&args).unwrap();
         assert_eq!(opt(&options, "ks-pass"), Some("env:STORE_PW"));
+    }
+
+    #[test]
+    fn confirmation_flags_parse_as_booleans() {
+        for flag in ["--yes", "--no-bridge-dex", "--no-native-lib-dir"] {
+            let options = parse_options(&[flag.to_string()]).unwrap();
+            assert!(
+                options.contains_key(flag.trim_start_matches("--")),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_lists_everything_without_passwords() {
+        let config = Config::default();
+        let lines = protect_summary_lines(&Summary {
+            input_path: "app.apk",
+            input_bytes: 42,
+            output_path: "app-protected.apk",
+            config_path: None,
+            config: &config,
+            signing: signing_summary(Some("release.p12"), Some("release"), None, None),
+            bridge_dex: Some((prompt::DEFAULT_BRIDGE_DEX, true)),
+            native_lib_dir: Some((prompt::DEFAULT_NATIVE_LIB_DIR, true, vec!["arm64-v8a"])),
+            report_path: "report.json",
+            mapping_path: "vmp-mapping.txt",
+        });
+        let text = lines.join("\n");
+        for expected in [
+            "input:    app.apk (42 bytes)",
+            "output:   app-protected.apk",
+            "scope:    core",
+            "optimize off",
+            "dex-encrypt off",
+            "signing:  keystore release.p12, alias release (passwords verified)",
+            "bridge:   dist/bridge/vmp-bridge.dex (auto-detected)",
+            "native:   dist/native (auto-detected) (arm64-v8a)",
+            "report:   report.json",
+            "mapping:  vmp-mapping.txt",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
     }
 
     #[test]

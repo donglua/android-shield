@@ -1,13 +1,15 @@
 //! Interactive completion of missing `protect` arguments.
 //!
-//! When stdin is a terminal, missing required values are asked for
-//! one by one instead of failing: input APK, keystore, keystore
-//! password and key password (hidden input; the key password is
-//! asked up front, empty means it equals the store password), and
-//! key alias (chosen from the aliases
-//! in the keystore when they can be listed). Prebuilt runtime
-//! artifacts under `dist/` are offered for confirmation when
-//! `--bridge-dex` / `--native-lib-dir` are absent.
+//! All interaction happens before the protection run starts:
+//! missing required values are asked for up front (input APK,
+//! keystore, keystore password and key password with hidden
+//! input -- the key password is asked up front, empty means it
+//! equals the store password -- and key alias, chosen from the
+//! aliases in the keystore when they can be listed), prebuilt
+//! runtime artifacts under `dist/` are auto-detected, and the
+//! caller then presents one summary checklist for a single
+//! confirmation (see [`confirm_summary`]). After that
+//! confirmation the run is never interrupted by a prompt.
 //!
 //! Non-terminal stdin (CI, pipes) never prompts: the caller keeps
 //! the existing missing-argument errors. Explicit options always
@@ -23,6 +25,11 @@ pub trait Prompter {
     fn ask(&mut self, label: &str) -> Result<String, String>;
     /// Ask a question without echoing the answer to the terminal.
     fn ask_secret(&mut self, label: &str) -> Result<Vec<u8>, String>;
+    /// Show informational text (the summary checklist) without
+    /// expecting an answer.
+    fn notify(&mut self, text: &str) {
+        eprintln!("{text}");
+    }
     /// Ask a yes/no question; empty answer means yes.
     fn confirm(&mut self, label: &str) -> Result<bool, String> {
         loop {
@@ -121,6 +128,10 @@ pub struct Current<'a> {
     pub alias: Option<&'a str>,
     pub bridge_dex: Option<&'a str>,
     pub native_lib_dir: Option<&'a str>,
+    /// `--no-bridge-dex`: do not auto-detect the prebuilt bridge.
+    pub decline_bridge_dex: bool,
+    /// `--no-native-lib-dir`: do not auto-detect prebuilt natives.
+    pub decline_native_lib_dir: bool,
 }
 
 /// Values obtained interactively; `None` means "not asked" (the
@@ -158,8 +169,9 @@ impl std::fmt::Debug for Filled {
     }
 }
 
-/// Default prebuilt locations offered when the corresponding
-/// option is absent.
+/// Default prebuilt locations auto-detected when the
+/// corresponding option is absent (listed in the summary
+/// checklist; `--no-bridge-dex` / `--no-native-lib-dir` opt out).
 pub const DEFAULT_BRIDGE_DEX: &str = "dist/bridge/vmp-bridge.dex";
 pub const DEFAULT_NATIVE_LIB_DIR: &str = "dist/native";
 
@@ -243,22 +255,33 @@ pub fn fill_missing(
         }
     }
 
-    if current.bridge_dex.is_none()
-        && probe(DEFAULT_BRIDGE_DEX)
-        && prompter.confirm(&format!("Use prebuilt bridge dex {DEFAULT_BRIDGE_DEX}?"))?
-    {
+    // Prebuilt runtime artifacts are auto-detected, not confirmed
+    // one by one: they appear in the summary checklist and the
+    // single confirmation covers them. Explicit opt-out flags
+    // (`--no-bridge-dex` / `--no-native-lib-dir`) disable this.
+    if current.bridge_dex.is_none() && !current.decline_bridge_dex && probe(DEFAULT_BRIDGE_DEX) {
         filled.bridge_dex = Some(DEFAULT_BRIDGE_DEX.to_string());
     }
     if current.native_lib_dir.is_none()
+        && !current.decline_native_lib_dir
         && probe(DEFAULT_NATIVE_LIB_DIR)
-        && prompter.confirm(&format!(
-            "Use prebuilt native libraries in {DEFAULT_NATIVE_LIB_DIR}?"
-        ))?
     {
         filled.native_lib_dir = Some(DEFAULT_NATIVE_LIB_DIR.to_string());
     }
 
     Ok(filled)
+}
+
+/// Present the resolved run as one checklist and ask for the
+/// single confirmation that gates the whole run. Everything the
+/// run will use or overwrite must already be listed in `lines`;
+/// after a yes, the caller must not prompt again.
+pub fn confirm_summary(prompter: &mut dyn Prompter, lines: &[String]) -> Result<bool, String> {
+    prompter.notify("protect summary (confirm once; the run then proceeds without prompts):");
+    for line in lines {
+        prompter.notify(&format!("  {line}"));
+    }
+    prompter.confirm("Proceed with protection?")
 }
 
 fn ask_non_empty(prompter: &mut dyn Prompter, label: &str) -> Result<String, String> {
@@ -317,6 +340,7 @@ mod tests {
     struct Scripted {
         answers: VecDeque<String>,
         asked: Vec<String>,
+        shown: Vec<String>,
     }
 
     impl Scripted {
@@ -324,11 +348,15 @@ mod tests {
             Scripted {
                 answers: answers.iter().map(|s| s.to_string()).collect(),
                 asked: Vec::new(),
+                shown: Vec::new(),
             }
         }
     }
 
     impl Prompter for Scripted {
+        fn notify(&mut self, text: &str) {
+            self.shown.push(text.to_string());
+        }
         fn ask(&mut self, label: &str) -> Result<String, String> {
             self.asked.push(label.to_string());
             self.answers
@@ -350,20 +378,14 @@ mod tests {
             alias: None,
             bridge_dex: None,
             native_lib_dir: None,
+            decline_bridge_dex: false,
+            decline_native_lib_dir: false,
         }
     }
 
     #[test]
     fn fills_everything_and_selects_alias_by_number() {
-        let mut prompter = Scripted::new(&[
-            "app.apk",
-            "release.p12",
-            "secret",
-            "keysecret",
-            "2",
-            "",
-            "n",
-        ]);
+        let mut prompter = Scripted::new(&["app.apk", "release.p12", "secret", "keysecret", "2"]);
         let filled = fill_missing(
             &current(),
             &mut prompter,
@@ -384,9 +406,14 @@ mod tests {
             Some(b"keysecret".as_slice())
         );
         assert_eq!(filled.alias.as_deref(), Some("release"));
-        // Empty confirm = yes for bridge dex; "n" declines native.
+        // Prebuilts are auto-detected without per-item confirms;
+        // the summary confirmation covers them.
         assert_eq!(filled.bridge_dex.as_deref(), Some(DEFAULT_BRIDGE_DEX));
-        assert_eq!(filled.native_lib_dir, None);
+        assert_eq!(
+            filled.native_lib_dir.as_deref(),
+            Some(DEFAULT_NATIVE_LIB_DIR)
+        );
+        assert_eq!(prompter.asked.len(), 5);
         // Password is redacted in Debug output.
         assert!(!format!("{filled:?}").contains("secret"));
         assert!(!format!("{filled:?}").contains("keysecret"));
@@ -403,6 +430,8 @@ mod tests {
             alias: Some("release"),
             bridge_dex: Some("custom.dex"),
             native_lib_dir: Some("custom-native"),
+            decline_bridge_dex: false,
+            decline_native_lib_dir: false,
         };
         let mut prompter = Scripted::new(&[]);
         let filled = fill_missing(
@@ -484,6 +513,50 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, "already protected");
+        assert_eq!(prompter.asked.len(), 1);
+    }
+
+    #[test]
+    fn declined_prebuilts_are_not_auto_detected() {
+        let current = Current {
+            input: Some("app.apk"),
+            keystore: Some("release.p12"),
+            store_password: Some(b"pw".to_vec()),
+            key_password: Some(b"pw".to_vec()),
+            alias: Some("release"),
+            decline_bridge_dex: true,
+            decline_native_lib_dir: true,
+            ..current()
+        };
+        let mut prompter = Scripted::new(&[]);
+        let filled = fill_missing(
+            &current,
+            &mut prompter,
+            &|_, _, _| unreachable!(),
+            &|_| true,
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert!(filled.bridge_dex.is_none());
+        assert!(filled.native_lib_dir.is_none());
+        assert!(prompter.asked.is_empty());
+    }
+
+    #[test]
+    fn summary_is_shown_once_and_confirmed_once() {
+        let lines = vec![
+            "input: app.apk".to_string(),
+            "output: app-protected.apk".to_string(),
+        ];
+        let mut prompter = Scripted::new(&[""]);
+        assert!(confirm_summary(&mut prompter, &lines).unwrap());
+        // Header plus both lines shown; exactly one question asked.
+        assert_eq!(prompter.shown.len(), 3);
+        assert!(prompter.shown[1].contains("input: app.apk"));
+        assert_eq!(prompter.asked.len(), 1);
+
+        let mut prompter = Scripted::new(&["n"]);
+        assert!(!confirm_summary(&mut prompter, &lines).unwrap());
         assert_eq!(prompter.asked.len(), 1);
     }
 
