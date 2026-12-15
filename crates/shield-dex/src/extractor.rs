@@ -1951,6 +1951,9 @@ pub fn lower_method(
     // payload-only regions produce no IR.
     let mut tries = Vec::new();
     for try_item in &code.tries {
+        if try_item.insn_count == 0 {
+            continue;
+        }
         let handler = code
             .handlers
             .iter()
@@ -1975,7 +1978,7 @@ pub fn lower_method(
             });
         }
     }
-    let method = ExtractedMethod {
+    let mut method = ExtractedMethod {
         registers_size: code.registers_size,
         ins_size: code.ins_size,
         is_static: sig.is_static,
@@ -1987,8 +1990,50 @@ pub fn lower_method(
         tries,
         has_string_uninit,
     };
-    validate_ir(&method, symbols)?;
+    let reachable = validate_ir(&method, symbols)?;
+    trim_trailing_unreachable_nops(&mut method, &reachable);
     Ok(method)
+}
+
+/// Strip unreachable trailing `IrOp::Nop` instructions (such as
+/// DEX 2-byte alignment padding before switch/fill-array payloads)
+/// that are not referenced by any branch or try entry.
+fn trim_trailing_unreachable_nops(method: &mut ExtractedMethod, reachable: &[bool]) {
+    if method.instrs.len() <= 1 {
+        return;
+    }
+    let mut referenced_pcs: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for instr in &method.instrs {
+        match &instr.op {
+            IrOp::Goto { target_pc } | IrOp::If { target_pc, .. } => {
+                referenced_pcs.insert(*target_pc);
+            }
+            IrOp::Switch {
+                cases, default_pc, ..
+            } => {
+                referenced_pcs.insert(*default_pc);
+                for &(_, target_pc) in cases {
+                    referenced_pcs.insert(target_pc);
+                }
+            }
+            _ => {}
+        }
+    }
+    for t in &method.tries {
+        referenced_pcs.insert(t.start_pc);
+        referenced_pcs.insert(t.handler_pc);
+    }
+    while method.instrs.len() > 1 {
+        let last_idx = method.instrs.len() - 1;
+        let last = &method.instrs[last_idx];
+        if !matches!(last.op, IrOp::Nop)
+            || reachable[last_idx]
+            || referenced_pcs.contains(&last.orig_pc)
+        {
+            break;
+        }
+        method.instrs.pop();
+    }
 }
 
 /// Pre-emission wire validation (§5.5): every invariant the C++
@@ -2000,7 +2045,7 @@ pub fn lower_method(
 /// skips the method instead of shipping bytecode that crashes
 /// on device. This is the host half of the emit/interpreter
 /// contract; `docs/shield-dex.md` §5.5 is the checklist.
-fn validate_ir(method: &ExtractedMethod, symbols: &dyn Symbols) -> Result<(), ExtractError> {
+fn validate_ir(method: &ExtractedMethod, symbols: &dyn Symbols) -> Result<Vec<bool>, ExtractError> {
     let fail = || ExtractError::Skip(SkipReason::ValidationFailed);
     if method.registers_size == 0
         || method.registers_size > crate::rules::MAX_REGISTERS
@@ -2072,6 +2117,7 @@ fn validate_ir(method: &ExtractedMethod, symbols: &dyn Symbols) -> Result<(), Ex
             } => {
                 if !boundaries.contains(default_pc)
                     || cases.iter().any(|(_, t)| !boundaries.contains(t))
+                    || !cases.windows(2).all(|w| w[0].0 < w[1].0)
                 {
                     return Err(fail());
                 }
@@ -2160,7 +2206,7 @@ fn validate_ir(method: &ExtractedMethod, symbols: &dyn Symbols) -> Result<(), Ex
     for t in &method.tries {
         if !boundaries.contains(&t.start_pc)
             || !boundaries.contains(&t.handler_pc)
-            || t.end_pc < t.start_pc
+            || t.end_pc <= t.start_pc
         {
             return Err(fail());
         }
@@ -2173,7 +2219,7 @@ fn validate_ir(method: &ExtractedMethod, symbols: &dyn Symbols) -> Result<(), Ex
     // method is skipped instead. Unreachable blocks are legal
     // (compilers emit them) and are not rejected; back edges
     // need no special case beyond target-boundary checks above.
-    {
+    let reachable = {
         let index_of: std::collections::HashMap<usize, usize> = method
             .instrs
             .iter()
@@ -2218,8 +2264,9 @@ fn validate_ir(method: &ExtractedMethod, symbols: &dyn Symbols) -> Result<(), Ex
             }
             work.extend(succ);
         }
-    }
-    Ok(())
+        reachable
+    };
+    Ok(reachable)
 }
 
 fn lower_one(
@@ -3237,5 +3284,50 @@ mod tests {
             lower_method(&fill_body_trunc, &static_sig(&[]), &symbols()),
             Err(ExtractError::Malformed { pc: 0, .. })
         ));
+    }
+
+    #[test]
+    fn trims_unreachable_trailing_alignment_nop_and_rejects_duplicate_switch_keys() {
+        // packed-switch v0 at pc 0 -> payload at pc 6 (even, aligned after
+        // return-void at pc 4 and alignment nop at pc 5).
+        // pc 0..3: packed-switch v0, +6 (default_pc = 3)
+        // pc 3: return-void
+        // pc 4: return-void (target of switch case 0)
+        // pc 5: nop (alignment padding before payload at pc 6)
+        // pc 6..12: packed-switch-payload (ident=0x0100, size=1, first_key=0, off=4)
+        let mut with_trailing_nop = code(
+            vec![
+                0x002b, 6, 0, // packed-switch v0 -> pc 6
+                0x000e,       // return-void (default)
+                0x000e,       // return-void (case 0)
+                0x0000,       // trailing alignment nop
+                0x0100, 1, 0, 0, 4, 0, // packed-switch payload
+            ],
+            1,
+        );
+        with_trailing_nop.ins_size = 1;
+        let lowered = lower_method(&with_trailing_nop, &static_sig(&["I"]), &symbols()).unwrap();
+        assert!(!matches!(
+            lowered.instrs.last().map(|i| &i.op),
+            Some(IrOp::Nop)
+        ));
+        assert_eq!(lowered.instrs.len(), 3);
+
+        // sparse-switch with duplicate keys must be rejected by validate_ir.
+        let mut dup_switch = code(
+            vec![
+                0x002c, 4, 0, // sparse-switch v0 -> pc 4
+                0x000e,       // return-void (default)
+                0x0200, 2,    // sparse-switch payload, size=2
+                7, 0, 7, 0,   // keys: 7, 7 (not strictly ascending)
+                3, 0, 3, 0,   // targets: pc 3, pc 3
+            ],
+            1,
+        );
+        dup_switch.ins_size = 1;
+        assert_eq!(
+            lower_method(&dup_switch, &static_sig(&["I"]), &symbols()),
+            Err(ExtractError::Skip(SkipReason::ValidationFailed))
+        );
     }
 }

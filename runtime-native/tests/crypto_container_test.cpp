@@ -477,7 +477,8 @@ int test_compressed_vmp_sections() {
 // Minimal VMP section set (identity ISA, empty pools, one
 // method) for load-time verifier tests.
 std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>
-verifier_sections(const std::vector<std::uint8_t>& code) {
+verifier_sections(const std::vector<std::uint8_t>& code,
+                  const std::vector<shield::container::TryEntry>& tries = {}) {
     std::vector<std::uint8_t> isa(256);
     for (std::size_t i = 0; i < isa.size(); ++i) {
         isa[i] = static_cast<std::uint8_t>(i);
@@ -486,7 +487,8 @@ verifier_sections(const std::vector<std::uint8_t>& code) {
     for (std::size_t at : {16u, 20u, 24u, 28u, 32u, 40u}) {
         pools[at] = 48;
     }
-    std::vector<std::uint8_t> methods(64 + code.size(), 0);
+    const std::size_t try_bytes = tries.size() * 16;
+    std::vector<std::uint8_t> methods(64 + code.size() + try_bytes, 0);
     auto put32 = [&methods](std::size_t at, std::uint32_t v) {
         write_u32_le(methods, at, v);
     };
@@ -497,15 +499,23 @@ verifier_sections(const std::vector<std::uint8_t>& code) {
     put32(16, 64);                                 // code_blob_off
     put32(20, static_cast<std::uint32_t>(code.size()));
     put32(24, 64 + static_cast<std::uint32_t>(code.size()));
-    put32(28, 0);                                  // try_entry_count
+    put32(28, static_cast<std::uint32_t>(tries.size()));  // try_entry_count
     // MethodMeta at 32: declaring 0, code_off 0, code_len,
-    // try_start 0, param_kinds_rel 0, regs 2, ins 0, tries 0,
+    // try_start 0, param_kinds_rel 0, regs 2, ins 0, tries,
     // flags static, ret INT, params 0.
     put32(32 + 8, static_cast<std::uint32_t>(code.size()));
     write_u16_le(methods, 32 + 20, 2);
+    write_u16_le(methods, 32 + 24, static_cast<std::uint16_t>(tries.size()));
     write_u16_le(methods, 32 + 26, 0x0001);
     methods[32 + 28] = shld::value_kind::INT;
     std::memcpy(methods.data() + 64, code.data(), code.size());
+    for (std::size_t i = 0; i < tries.size(); ++i) {
+        const std::size_t base = 64 + code.size() + i * 16;
+        put32(base + 0, tries[i].start_pc);
+        put32(base + 4, tries[i].end_pc);
+        put32(base + 8, tries[i].handler_pc);
+        put32(base + 12, tries[i].catch_type_idx);
+    }
     return {{shld::section::VMP_ISA, isa},
             {shld::section::VMP_POOLS, pools},
             {shld::section::VMP_METHODS, methods}};
@@ -513,9 +523,11 @@ verifier_sections(const std::vector<std::uint8_t>& code) {
 
 int test_load_vmp_program_static_verifier() {
     const std::array<std::uint8_t, 32> key{0x55};
-    auto load = [&](const std::vector<std::uint8_t>& code,
-                    shield::container::VmpProgram& program) {
-        const auto container = build_container(key, verifier_sections(code));
+    auto load_with_tries = [&](const std::vector<std::uint8_t>& code,
+                               const std::vector<shield::container::TryEntry>& tries,
+                               shield::container::VmpProgram& program) {
+        const auto container =
+            build_container(key, verifier_sections(code, tries));
         shield::container::ShldContainer parsed;
         if (shield::container::parse_and_decrypt_shld(
                 container.data(), container.size(), key, parsed) !=
@@ -523,6 +535,10 @@ int test_load_vmp_program_static_verifier() {
             return shield::Status::kMalformedContainer;
         }
         return shield::container::load_vmp_program(parsed, program);
+    };
+    auto load = [&](const std::vector<std::uint8_t>& code,
+                    shield::container::VmpProgram& program) {
+        return load_with_tries(code, {}, program);
     };
     shield::container::VmpProgram program;
 
@@ -577,6 +593,35 @@ int test_load_vmp_program_static_verifier() {
         shld::opcode::CONST_32, 0, 1, 0, 0, 0,
         shld::opcode::IF_I32Z, 0, shld::branch_condition::EQ, 0, 0, 0, 0};
     CHECK(load(trailing_if, program) == shield::Status::kInvalidSection);
+
+    // Unreachable trailing NOP(s) (alignment padding left after stripping
+    // switch/fill-array payloads) are legal and must still verify.
+    const std::vector<std::uint8_t> unreachable_nop = {
+        shld::opcode::RETURN_VOID, shld::opcode::NOP};
+    CHECK(load(unreachable_nop, program) == shield::Status::kOk);
+    CHECK(program.methods.methods[0].verified);
+    const std::vector<std::uint8_t> unreachable_nops = {
+        shld::opcode::RETURN_VOID, shld::opcode::NOP,
+        shld::opcode::NOP, shld::opcode::NOP};
+    CHECK(load(unreachable_nops, program) == shield::Status::kOk);
+    CHECK(program.methods.methods[0].verified);
+
+    // Reachable trailing NOP via GOTO must still be rejected.
+    const std::vector<std::uint8_t> reachable_nop_goto = {
+        shld::opcode::GOTO, 6, 0, 0, 0,
+        shld::opcode::RETURN_VOID,
+        shld::opcode::NOP};
+    CHECK(load(reachable_nop_goto, program) == shield::Status::kInvalidSection);
+
+    // Reachable trailing non-terminator via a try-catch handler must be rejected.
+    const std::vector<std::uint8_t> reachable_try_fallthrough = {
+        shld::opcode::CONST_32, 0, 1, 0, 0, 0,  // pc 0..6
+        shld::opcode::RETURN_VOID,              // pc 6..7
+        shld::opcode::MOVE_EXC, 0};             // pc 7..9 (falls off end)
+    const std::vector<shield::container::TryEntry> tries = {
+        {0u, 6u, 7u, 0xffffffffu}};
+    CHECK(load_with_tries(reachable_try_fallthrough, tries, program) ==
+          shield::Status::kInvalidSection);
     return 0;
 }
 

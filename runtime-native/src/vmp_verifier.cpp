@@ -21,6 +21,93 @@ bool kind_ok(std::uint8_t kind) noexcept {
     return kind <= shld::value_kind::DOUBLE;
 }
 
+bool is_unconditional_terminator(std::uint8_t op) noexcept {
+    switch (op) {
+        case shld::opcode::RETURN_VOID:
+        case shld::opcode::RETURN_32:
+        case shld::opcode::RETURN_64:
+        case shld::opcode::RETURN_OBJ:
+        case shld::opcode::GOTO:
+        case shld::opcode::SWITCH:
+        case shld::opcode::THROW:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::size_t decoded_insn_len(std::uint8_t op, const std::uint8_t* c) noexcept {
+    using namespace shld::opcode;
+    if (op >= ADD_I32 && op <= REM_F64) {
+        return 4;
+    }
+    if (op >= INVOKE_VIRTUAL && op <= INVOKE_SUPER) {
+        return 6 + static_cast<std::size_t>(c[5]);
+    }
+    switch (op) {
+        case NOP:
+        case RETURN_VOID:
+            return 1;
+        case CONST_NULL:
+        case RETURN_32:
+        case RETURN_64:
+        case RETURN_OBJ:
+        case THROW:
+        case MOVE_EXC:
+        case MOVE_RESULT_32:
+        case MOVE_RESULT_64:
+        case MOVE_RESULT_OBJ:
+        case MONITOR_ENTER:
+        case MONITOR_EXIT:
+            return 2;
+        case MOVE_32:
+        case MOVE_64:
+        case MOVE_OBJ:
+        case ARRAY_LEN:
+            return 3;
+        case UNARY_OP:
+        case CAST_NUM:
+            return 4;
+        case GOTO:
+        case CMP_WIDE:
+        case AGET:
+        case APUT:
+            return 5;
+        case CONST_32:
+        case CONST_STR:
+        case CONST_CLASS:
+        case NEW_INSTANCE:
+        case CHECK_CAST:
+            return 6;
+        case IF_I32Z:
+        case IF_OBJZ:
+        case INSTANCE_OF:
+        case NEW_ARRAY:
+        case SGET:
+        case SPUT:
+            return 7;
+        case IF_I32:
+        case IF_OBJ:
+        case IGET:
+        case IPUT:
+            return 8;
+        case BIN_I32_IMM:
+            return 9;
+        case CONST_64:
+            return 10;
+        case SWITCH:
+            return 10 + static_cast<std::size_t>(read_u32_le(c + 2)) * 8;
+        case NEW_OBJECT:
+            return 11 + static_cast<std::size_t>(c[10]);
+        case FILL_ARRAY:
+            return 8 + static_cast<std::size_t>(read_u32_le(c + 4));
+        case FILLED_NEW_ARRAY:
+            return 6 + static_cast<std::size_t>(c[5]);
+        default:
+            return 1;
+    }
+}
+
 // Argument register slots a pool method consumes, excluding the
 // receiver: wide kinds take two slots.
 bool method_arg_slots(const VmpPools& pools, const PoolMethodEntry& method,
@@ -366,21 +453,6 @@ Status verify_vmp_method(const VmpIsaTable& isa, const VmpPools& pools,
     if (pc != code_len) {
         return Status::kInvalidSection;
     }
-    // The unchecked dispatch loop does not re-check pc_ < code_len
-    // on fall-through, so the final instruction cannot fall off the
-    // end of the bytecode.
-    switch (last_op) {
-        case shld::opcode::RETURN_VOID:
-        case shld::opcode::RETURN_32:
-        case shld::opcode::RETURN_64:
-        case shld::opcode::RETURN_OBJ:
-        case shld::opcode::GOTO:
-        case shld::opcode::SWITCH:
-        case shld::opcode::THROW:
-            break;
-        default:
-            return Status::kInvalidSection;
-    }
 
     // Pass 2: control-flow targets and try table.
     for (const std::int64_t target : branch_targets) {
@@ -400,6 +472,77 @@ Status verify_vmp_method(const VmpIsaTable& isa, const VmpPools& pools,
             (t.catch_type_idx != 0xffffffffu &&
              t.catch_type_idx >= pools.types.size())) {
             return Status::kInvalidSection;
+        }
+    }
+
+    // Pass 3: fall-through safety for the unchecked dispatch loop.
+    // run_verified() does not re-check pc_ < code_len on fall-through,
+    // so no reachable instruction may fall off the end of code_len.
+    // Unreachable trailing NOPs (such as alignment padding stripped
+    // of its payload) are harmless if nothing can reach the end.
+    if (!is_unconditional_terminator(last_op)) {
+        std::vector<std::uint8_t> visited(code_len, 0);
+        std::vector<std::size_t> work;
+        auto enqueue = [&](std::size_t target) {
+            if (!visited[target]) {
+                visited[target] = 1;
+                work.push_back(target);
+            }
+        };
+        enqueue(0);
+        while (!work.empty()) {
+            const std::size_t cur = work.back();
+            work.pop_back();
+            const std::uint8_t* c = code + cur;
+            const std::uint8_t op = isa.decode(c[0]);
+            const std::size_t len = decoded_insn_len(op, c);
+            const std::size_t next = cur + len;
+            if (!is_unconditional_terminator(op)) {
+                if (next == code_len) {
+                    return Status::kInvalidSection;
+                }
+                enqueue(next);
+            }
+            switch (op) {
+                case shld::opcode::GOTO:
+                    enqueue(static_cast<std::size_t>(
+                        static_cast<std::int64_t>(cur) + read_i32_le(c + 1)));
+                    break;
+                case shld::opcode::IF_I32:
+                case shld::opcode::IF_OBJ:
+                    enqueue(static_cast<std::size_t>(
+                        static_cast<std::int64_t>(cur) + read_i32_le(c + 4)));
+                    break;
+                case shld::opcode::IF_I32Z:
+                case shld::opcode::IF_OBJZ:
+                    enqueue(static_cast<std::size_t>(
+                        static_cast<std::int64_t>(cur) + read_i32_le(c + 3)));
+                    break;
+                case shld::opcode::SWITCH: {
+                    const std::uint32_t count = read_u32_le(c + 2);
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        const std::uint8_t* entry =
+                            c + 6 + static_cast<std::size_t>(i) * 8;
+                        enqueue(static_cast<std::size_t>(
+                            static_cast<std::int64_t>(cur) +
+                            read_i32_le(entry + 4)));
+                    }
+                    enqueue(static_cast<std::size_t>(
+                        static_cast<std::int64_t>(cur) +
+                        read_i32_le(c + 6 +
+                                    static_cast<std::size_t>(count) * 8)));
+                    break;
+                }
+                default:
+                    break;
+            }
+            for (std::uint16_t i = 0; i < meta.try_count; ++i) {
+                const TryEntry& t = table.tries[meta.try_start_idx + i];
+                if (!visited[t.handler_pc] && t.start_pc <= cur &&
+                    cur < t.end_pc) {
+                    enqueue(t.handler_pc);
+                }
+            }
         }
     }
 
