@@ -54,4 +54,13 @@ std::vector<container::EncryptedDex> take_loaded_dexes() noexcept;
 jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
                         const char* mutf8) noexcept;
 
+// Bound on cached interned strings (one global reference plus a
+// byte copy each). Past the cap, strings are still canonicalized
+// through String.intern() on every call -- identity semantics
+// are unchanged -- they are just not cached, so a large string
+// pool cannot pin an unbounded number of global references.
+// Exposed for tests and tuning.
+void set_interned_string_cache_capacity(std::size_t entries) noexcept;
+std::size_t interned_string_cache_size() noexcept;
+
 }  // namespace shield::runtime

@@ -42,6 +42,14 @@ class VmpFrameArena final {
 public:
     static constexpr std::size_t kRegChunkCap = 4096;
     static constexpr std::size_t kRefChunkCap = 1024;
+    // Chunks retained per thread after the outermost frame
+    // exits. Deep recursion grows the arena to its high-water
+    // mark; without a trim every thread that ever ran a deep
+    // VMP stack would pin that memory for its whole lifetime.
+    // Two chunks cover ordinary frame nesting without
+    // reallocation churn.
+    static constexpr std::size_t kRetainedRegChunks = 2;
+    static constexpr std::size_t kRetainedRefChunks = 2;
 
     struct Checkpoint {
         std::size_t reg_chunk_idx = 0;
@@ -60,6 +68,14 @@ public:
     // matching restore() (and across any nested allocations).
     VReg* alloc_regs(std::size_t count) noexcept;
     RefSlot* alloc_refs(std::size_t count) noexcept;
+
+    // Retained chunk counts, for tests and memory accounting.
+    std::size_t retained_reg_chunks() const noexcept {
+        return reg_chunks_.size();
+    }
+    std::size_t retained_ref_chunks() const noexcept {
+        return ref_chunks_.size();
+    }
 
 private:
     struct RegChunk {

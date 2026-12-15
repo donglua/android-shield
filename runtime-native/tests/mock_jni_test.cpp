@@ -497,6 +497,24 @@ int main() {
         CHECK(shield::runtime::loaded_program() != nullptr);
         CHECK(shield::runtime::loaded_program() != first_prog);
         CHECK(first_prog->isa.decode(42) == 42);
+
+        // Interned-string cache is bounded: past the capacity,
+        // strings still canonicalize (identity holds) but no
+        // further global references are pinned.
+        shield::runtime::set_interned_string_cache_capacity(1);
+        const std::size_t size_before =
+            shield::runtime::interned_string_cache_size();
+        jobject a1 = shield::runtime::interned_string(&jni.env, 100, "alpha");
+        jobject a2 = shield::runtime::interned_string(&jni.env, 101, "beta");
+        jobject a3 = shield::runtime::interned_string(&jni.env, 101, "beta");
+        CHECK(a1 != nullptr && a2 != nullptr && a3 != nullptr);
+        CHECK(a2 == a3);  // intern() identity without caching
+        CHECK(shield::runtime::interned_string_cache_size() <=
+              (size_before > 1 ? size_before : 1));
+        jni.env.DeleteLocalRef(a1);
+        jni.env.DeleteLocalRef(a2);
+        jni.env.DeleteLocalRef(a3);
+        shield::runtime::set_interned_string_cache_capacity(4096);
     }
 
     std::cout << "mock_jni_test passed\n";

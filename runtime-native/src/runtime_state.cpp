@@ -11,6 +11,10 @@
 
 #include <shield/root_key.hpp>
 
+#if defined(__ANDROID__) || defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace shield::runtime {
 namespace {
 
@@ -90,25 +94,40 @@ Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
     std::array<std::uint8_t, 4> salt{};
     std::memcpy(salt.data(), data + 24, salt.size());
     const auto key = derive_payload_key(salt);
-    container::ShldContainer parsed;
-    Status status = container::parse_and_decrypt_shld(data, size, key, parsed);
-    auto next = std::make_unique<container::VmpProgram>();
-    std::vector<container::EncryptedDex> dexes;
-    if (status == Status::kOk) {
-        status = container::extract_encrypted_dexes(parsed, dexes);
+    Status status = Status::kInvalidSection;
+    {
+        // Decryption and parsing transiently hold the encrypted
+        // sections plus a second copy of every section
+        // plaintext; the scope ends those buffers before the
+        // allocator trim below. Only the published program and
+        // the extracted DEX files outlive it.
+        container::ShldContainer parsed;
+        status = container::parse_and_decrypt_shld(data, size, key, parsed);
+        auto next = std::make_unique<container::VmpProgram>();
+        std::vector<container::EncryptedDex> dexes;
+        if (status == Status::kOk) {
+            status = container::extract_encrypted_dexes(parsed, dexes);
+        }
+        if (status == Status::kOk) {
+            status = container::load_vmp_program(parsed, *next);
+        }
+        status_slot().store(status, std::memory_order_release);
+        if (status == Status::kOk) {
+            const container::VmpProgram* raw = next.get();
+            owned_programs().push_back(std::move(next));
+            published_program_slot().store(raw, std::memory_order_release);
+            loaded_dexes_slot() = std::move(dexes);
+            payload_loaded_slot().store(true, std::memory_order_release);
+            payload_generation().fetch_add(1, std::memory_order_acq_rel);
+        }
     }
-    if (status == Status::kOk) {
-        status = container::load_vmp_program(parsed, *next);
-    }
-    status_slot().store(status, std::memory_order_release);
-    if (status == Status::kOk) {
-        const container::VmpProgram* raw = next.get();
-        owned_programs().push_back(std::move(next));
-        published_program_slot().store(raw, std::memory_order_release);
-        loaded_dexes_slot() = std::move(dexes);
-        payload_loaded_slot().store(true, std::memory_order_release);
-        payload_generation().fetch_add(1, std::memory_order_acq_rel);
-    }
+#if defined(__ANDROID__) || defined(__GLIBC__)
+    // The transient buffers above are freed, but the allocator
+    // would otherwise keep their pages in its arenas and
+    // inflate RSS for the life of the process. The resident
+    // program is untouched.
+    malloc_trim(0);
+#endif
     return status;
 }
 
@@ -151,6 +170,11 @@ std::uint64_t& cache_gen() {
 std::mutex& interned_mutex() {
     static std::mutex mutex;
     return mutex;
+}
+
+std::atomic<std::size_t>& interned_capacity() {
+    static std::atomic<std::size_t> capacity{4096};
+    return capacity;
 }
 
 }  // namespace
@@ -239,6 +263,18 @@ jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
             env->DeleteLocalRef(canonical);
             return hit;
         }
+        if (it == cache.end() &&
+            cache.size() >=
+                interned_capacity().load(std::memory_order_relaxed)) {
+            // At capacity: hand back the canonical local
+            // reference uncached rather than pinning another
+            // global reference. Identity is unaffected (the
+            // string went through String.intern()); only the
+            // per-execution lookup shortcut is lost.
+            lock.unlock();
+            env->DeleteGlobalRef(global);
+            return canonical;
+        }
         if (it != cache.end() && it->second.global != nullptr) {
             replaced = it->second.global;
         }
@@ -250,6 +286,15 @@ jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
     // `canonical` itself is the local reference handed to the
     // caller; the cache holds its own global reference.
     return canonical;
+}
+
+void set_interned_string_cache_capacity(std::size_t entries) noexcept {
+    interned_capacity().store(entries, std::memory_order_relaxed);
+}
+
+std::size_t interned_string_cache_size() noexcept {
+    std::lock_guard<std::mutex> lock(interned_mutex());
+    return interned_cache().size();
 }
 
 }  // namespace shield::runtime

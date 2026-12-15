@@ -3241,6 +3241,7 @@ int test_verified_switch_binary_search_and_computed_goto() {
 
 int test_frame_arena_stability_and_ref_slots() {
     auto& arena = shield::runtime::VmpFrameArena::thread_local_instance();
+    arena.restore(shield::runtime::VmpFrameArena::Checkpoint{});
     const auto cp0 = arena.checkpoint();
     shield::VReg* parent_regs = arena.alloc_regs(16);
     CHECK(parent_regs != nullptr);
@@ -3277,10 +3278,25 @@ int test_frame_arena_stability_and_ref_slots() {
     CHECK(parent_regs[3].as_i32() == 0x12345678);
 
     arena.restore(cp0);
+    // Outermost exit trims the high-water chunks back to the
+    // retained prefix instead of pinning them per thread.
+    CHECK(arena.retained_reg_chunks() <=
+          shield::runtime::VmpFrameArena::kRetainedRegChunks);
+    CHECK(arena.retained_ref_chunks() <=
+          shield::runtime::VmpFrameArena::kRetainedRefChunks);
     shield::VReg* reused = arena.alloc_regs(16);
     CHECK(reused == parent_regs);
     CHECK(reused[3].as_i32() == 0);  // slices are zero-initialized
     arena.restore(cp0);
+    // Allocation past the retained prefix still works after a
+    // trim (chunks regrow on demand).
+    shield::VReg* regrown = arena.alloc_regs(20000);
+    CHECK(regrown != nullptr);
+    regrown[19999].set_i32(9);
+    CHECK(regrown[19999].as_i32() == 9);
+    arena.restore(cp0);
+    CHECK(arena.retained_reg_chunks() <=
+          shield::runtime::VmpFrameArena::kRetainedRegChunks);
     return 0;
 }
 

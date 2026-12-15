@@ -75,6 +75,22 @@ void VmpFrameArena::restore(const Checkpoint& cp) noexcept {
     if (cur_ref_chunk_ < ref_chunks_.size()) {
         ref_chunks_[cur_ref_chunk_].used = cp.ref_used;
     }
+    // Outermost frame exit: no live slice can reference the
+    // chunks past the retained prefix (an outer frame would
+    // hold ref slots, so its checkpoint could not be all-zero),
+    // so return the high-water excess to the allocator instead
+    // of pinning it for the thread's lifetime.
+    if (cp.reg_chunk_idx == 0 && cp.reg_used == 0 &&
+        cp.ref_chunk_idx == 0 && cp.ref_used == 0) {
+        if (reg_chunks_.size() > kRetainedRegChunks) {
+            reg_chunks_.resize(kRetainedRegChunks);
+            reg_chunks_.shrink_to_fit();
+        }
+        if (ref_chunks_.size() > kRetainedRefChunks) {
+            ref_chunks_.resize(kRetainedRefChunks);
+            ref_chunks_.shrink_to_fit();
+        }
+    }
 }
 
 VReg* VmpFrameArena::alloc_regs(std::size_t count) noexcept {
