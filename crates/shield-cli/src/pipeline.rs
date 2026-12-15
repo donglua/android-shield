@@ -32,6 +32,7 @@ use shield_apk::{ApkError, ApkWorkspace, CompressionMethod, ZipArchive};
 use shield_core::shld::container::{encode_container, SectionInput, ShldHeader};
 use shield_core::shld::isa;
 use shield_core::shld::perm::OpcodePermutation;
+use shield_dex::dispatch::ClosedWorldIndex;
 use shield_dex::extractor::{
     lower_method, ExtractError, ExtractedMethod, FieldSig, IrOp, MethodSig, Signature, Symbols,
 };
@@ -46,7 +47,7 @@ use shield_dex::rules::{
     estimate_stub_additions_for_signatures, select_methods_with_options, AutoExcludeIndex,
     FlutterExcludeIndex, IndexCapacity, R8Mapping, SelectedMethod, SkipReason,
 };
-use shield_dex::shld_emit::emit_sections;
+use shield_dex::shld_emit::emit_sections_with_dispatch;
 use shield_dex::stub::{generate_stub, StubSpec};
 use shield_dex::writer::write_dex;
 use shield_optimize::OptimizeLevel;
@@ -1111,6 +1112,8 @@ pub fn protect(
                 let code = code.expect("eligible methods have code");
                 let signature = Signature {
                     is_static: method.access_flags & ACC_STATIC != 0,
+                    // ACC_SYNCHRONIZED | ACC_DECLARED_SYNCHRONIZED
+                    is_synchronized: method.access_flags & 0x0002_0020 != 0,
                     this_descriptor: Some(format!("L{};", method.class_name.replace('.', "/"))),
                     params: split_params(&method.params),
                     return_descriptor: method.return_type.clone(),
@@ -1493,11 +1496,31 @@ pub fn protect(
                     extracted_all.push(extracted);
                 }
             }
-            let emitted = emit_sections(&extracted_all, &symbols, &perm)
-                .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
+            // Closed-world dispatch over every DEX in the APK:
+            // pool references to protected methods (or their
+            // overrides) enter the interpreter directly instead
+            // of round-tripping through JNI and the stub.
+            let dex_refs: Vec<&DexFile> = dex_files.iter().collect();
+            let mut world = ClosedWorldIndex::new(&dex_refs);
+            for dex_pending in pending.iter() {
+                for item in dex_pending {
+                    world.register_protected(
+                        &format!("L{};", item.selected.class_name.replace('.', "/")),
+                        &item.selected.method_name,
+                        &format!("{}{}", item.selected.params, item.selected.return_type),
+                        item.method_id,
+                    );
+                }
+            }
+            let emitted =
+                emit_sections_with_dispatch(&extracted_all, &symbols, &perm, Some(&world))
+                    .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
             sections.push(vmp_section(isa::section::VMP_ISA, emitted.isa));
             sections.push(vmp_section(isa::section::VMP_POOLS, emitted.pools));
             sections.push(vmp_section(isa::section::VMP_METHODS, emitted.methods));
+            if let Some(dispatch) = emitted.dispatch {
+                sections.push(vmp_section(isa::section::VMP_DISPATCH, dispatch));
+            }
         }
         for (name, index, bytes) in &extracted_dex_bytes {
             let compressed = deflate(bytes);

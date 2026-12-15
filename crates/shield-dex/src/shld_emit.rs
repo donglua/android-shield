@@ -23,6 +23,7 @@ use shield_core::shld::isa;
 use shield_core::shld::perm::OpcodePermutation;
 use shield_core::shld::vmp::{encode_vmp_methods, TryEntry, VmpBuildError, VmpMethodInput};
 
+use crate::dispatch::{ClosedWorldIndex, DispatchSliceSpec};
 use crate::extractor::{ExtractedMethod, InvokeKind, IrOp, Operand, Symbols, ValueKind};
 use crate::mutf8::encode_mutf8;
 
@@ -79,12 +80,16 @@ fn u32_of(n: usize) -> Result<u32, EmitError> {
     u32::try_from(n).map_err(|_| EmitError::SizeOverflow)
 }
 
-/// The three plaintext VMP sections (§7.1–§7.3).
+/// The plaintext VMP sections (§7.1–§7.3 plus the optional
+/// `SEC_VMP_DISPATCH`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmittedSections {
     pub isa: Vec<u8>,
     pub pools: Vec<u8>,
     pub methods: Vec<u8>,
+    /// `SEC_VMP_DISPATCH` plaintext, present only when at least
+    /// one pool method reference resolves to a protected target.
+    pub dispatch: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -95,7 +100,11 @@ struct Pools {
     type_map: BTreeMap<String, u32>,
     fields: Vec<(u32, u32, u32, u16, u8)>, // owner, name, desc, flags, kind
     field_map: BTreeMap<u32, u32>,         // dex field_idx -> pool idx
-    methods: Vec<(u32, u32, u32, Vec<u8>, u16, u8)>, // owner,name,desc,params,flags,ret
+    // owner,name,desc,params,flags,ret,dispatch_idx_plus_1
+    methods: Vec<(u32, u32, u32, Vec<u8>, u16, u8, u32)>,
+    /// (owner descriptor, name, proto) per pool method, for
+    /// closed-world dispatch resolution after collection.
+    method_keys: Vec<(String, String, String)>,
     method_map: BTreeMap<u32, u32>,
     dex_string_map: BTreeMap<u32, u32>,
     dex_type_map: BTreeMap<u32, u32>,
@@ -221,7 +230,13 @@ impl Pools {
         let ret = ValueKind::of_descriptor(&sig.return_descriptor).code();
         let idx = self.methods.len() as u32;
         self.method_map.insert(method_idx, idx);
-        self.methods.push((owner, name, desc, params, flags, ret));
+        self.method_keys.push((
+            sig.class_descriptor.clone(),
+            sig.name.clone(),
+            format!("({}){}", sig.params.concat(), sig.return_descriptor),
+        ));
+        self.methods
+            .push((owner, name, desc, params, flags, ret, 0));
         Ok(idx)
     }
 
@@ -234,7 +249,7 @@ impl Pools {
         let param_kinds_off = method_tbl_off + self.methods.len() * 24;
         let mut param_blob: Vec<u8> = Vec::new();
         let mut param_offs = Vec::new();
-        for (_, _, _, params, _, _) in &self.methods {
+        for (_, _, _, params, _, _, _) in &self.methods {
             param_offs.push(u32_of(param_blob.len())?);
             param_blob.extend_from_slice(params);
         }
@@ -283,7 +298,9 @@ impl Pools {
             out.push(*kind);
             out.push(0);
         }
-        for (i, (owner, name, desc, params, flags, ret)) in self.methods.iter().enumerate() {
+        for (i, (owner, name, desc, params, flags, ret, dispatch_idx_plus_1)) in
+            self.methods.iter().enumerate()
+        {
             out.extend_from_slice(&owner.to_le_bytes());
             out.extend_from_slice(&name.to_le_bytes());
             out.extend_from_slice(&desc.to_le_bytes());
@@ -291,7 +308,7 @@ impl Pools {
             out.extend_from_slice(&flags.to_le_bytes());
             out.push(*ret);
             out.push(u8::try_from(params.len()).map_err(|_| EmitError::SizeOverflow)?);
-            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&dispatch_idx_plus_1.to_le_bytes());
         }
         out.extend_from_slice(&param_blob);
         out.extend_from_slice(&str_blob);
@@ -508,13 +525,81 @@ fn encode_op(
     Ok(out)
 }
 
-/// Emit the three VMP sections for extracted methods (§7).
-/// Pool indices in IR (DEX string/type/field/method indices) are
-/// resolved through `symbols` into deduplicated pool entries.
+/// Encode `SEC_VMP_DISPATCH` plaintext: 16-byte header
+/// (slice_count, slices_off, entry_count, entries_off), 16-byte
+/// slices, then 8-byte entries sorted by receiver pool type
+/// index inside each slice.
+fn encode_dispatch(slices: &[DispatchSliceSpec], pools: &mut Pools) -> Result<Vec<u8>, EmitError> {
+    let mut flat_entries: Vec<(u32, u32)> = Vec::new();
+    let mut slice_records: Vec<(u32, u32, u16, u16)> = Vec::new();
+    for slice in slices {
+        let mut entries: Vec<(u32, u32)> = slice
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    pools.type_desc(&entry.receiver_descriptor),
+                    entry.target_vmp_id,
+                )
+            })
+            .collect();
+        entries.sort_by_key(|&(receiver, _)| receiver);
+        entries.dedup_by_key(|&mut (receiver, _)| receiver);
+        let entries_start = u32_of(flat_entries.len())?;
+        let entry_len = u16::try_from(entries.len()).map_err(|_| EmitError::SizeOverflow)?;
+        flat_entries.extend(entries);
+        slice_records.push((
+            slice.exact_owner_vmp_id.unwrap_or(u32::MAX),
+            entries_start,
+            entry_len,
+            u16::from(slice.is_final_monomorphic),
+        ));
+    }
+    let slices_off = 16u32;
+    let entries_off = slices_off + u32_of(slice_records.len() * 16)?;
+    let mut out = Vec::new();
+    for value in [
+        u32_of(slice_records.len())?,
+        slices_off,
+        u32_of(flat_entries.len())?,
+        entries_off,
+    ] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    for (exact, entries_start, entry_len, flags) in slice_records {
+        out.extend_from_slice(&exact.to_le_bytes());
+        out.extend_from_slice(&entries_start.to_le_bytes());
+        out.extend_from_slice(&entry_len.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    for (receiver, target) in flat_entries {
+        out.extend_from_slice(&receiver.to_le_bytes());
+        out.extend_from_slice(&target.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Emit the VMP sections for extracted methods (§7) without a
+/// dispatch table: every pool method carries
+/// `dispatch_idx_plus_1 = 0` and calls take the JNI path.
 pub fn emit_sections(
     methods: &[ExtractedMethod],
     symbols: &dyn Symbols,
     perm: &OpcodePermutation,
+) -> Result<EmittedSections, EmitError> {
+    emit_sections_with_dispatch(methods, symbols, perm, None)
+}
+
+/// Emit the VMP sections, resolving each pool method reference
+/// against the closed-world index when one is supplied. Pool
+/// indices in IR (DEX string/type/field/method indices) are
+/// resolved through `symbols` into deduplicated pool entries.
+pub fn emit_sections_with_dispatch(
+    methods: &[ExtractedMethod],
+    symbols: &dyn Symbols,
+    perm: &OpcodePermutation,
+    world: Option<&ClosedWorldIndex>,
 ) -> Result<EmittedSections, EmitError> {
     let mut pools = Pools::default();
     // Pass 1: collect pool entries.
@@ -560,6 +645,36 @@ pub fn emit_sections(
             if let Some(type_idx) = t.catch_type_idx {
                 pools.dex_type(symbols, type_idx)?;
             }
+        }
+    }
+
+    // Dispatch resolution: one deduplicated slice per distinct
+    // pool method reference that can enter a protected method.
+    // Receiver descriptors become pool types here, after pass 1,
+    // so declaring-class indices assigned above stay stable.
+    let mut dispatch: Option<Vec<u8>> = None;
+    if let Some(world) = world {
+        let mut slices: Vec<DispatchSliceSpec> = Vec::new();
+        let mut slice_by_key: BTreeMap<(String, String, String), u32> = BTreeMap::new();
+        for (pool_idx, key) in pools.method_keys.clone().iter().enumerate() {
+            let slice_idx = match slice_by_key.get(key) {
+                Some(&idx) => Some(idx),
+                None => match world.resolve_dispatch(&key.0, &key.1, &key.2) {
+                    Some(spec) => {
+                        let idx = slices.len() as u32;
+                        slices.push(spec);
+                        slice_by_key.insert(key.clone(), idx);
+                        Some(idx)
+                    }
+                    None => None,
+                },
+            };
+            if let Some(idx) = slice_idx {
+                pools.methods[pool_idx].6 = idx + 1;
+            }
+        }
+        if !slices.is_empty() {
+            dispatch = Some(encode_dispatch(&slices, &mut pools)?);
         }
     }
 
@@ -620,6 +735,9 @@ pub fn emit_sections(
         if m.has_string_uninit {
             flags |= 2;
         }
+        if m.is_synchronized {
+            flags |= 4;
+        }
         inputs.push(VmpMethodInput {
             declaring_class_idx: declaring[mi],
             registers_size: m.registers_size,
@@ -640,6 +758,7 @@ pub fn emit_sections(
         isa: perm.decode_table().to_vec(),
         pools: pools.encode()?,
         methods: encode_vmp_methods(&inputs)?,
+        dispatch,
     })
 }
 
@@ -652,27 +771,31 @@ pub fn emit_container(
     key: &[u8; 32],
 ) -> Result<Vec<u8>, EmitError> {
     let sections = emit_sections(methods, symbols, perm)?;
-    Ok(encode_container(
-        header,
-        &[
-            SectionInput {
-                section_type: isa::section::VMP_ISA,
-                flags: 0,
-                plaintext: sections.isa,
-            },
-            SectionInput {
-                section_type: isa::section::VMP_POOLS,
-                flags: 0,
-                plaintext: sections.pools,
-            },
-            SectionInput {
-                section_type: isa::section::VMP_METHODS,
-                flags: 0,
-                plaintext: sections.methods,
-            },
-        ],
-        key,
-    )?)
+    let mut inputs = vec![
+        SectionInput {
+            section_type: isa::section::VMP_ISA,
+            flags: 0,
+            plaintext: sections.isa,
+        },
+        SectionInput {
+            section_type: isa::section::VMP_POOLS,
+            flags: 0,
+            plaintext: sections.pools,
+        },
+        SectionInput {
+            section_type: isa::section::VMP_METHODS,
+            flags: 0,
+            plaintext: sections.methods,
+        },
+    ];
+    if let Some(dispatch) = sections.dispatch {
+        inputs.push(SectionInput {
+            section_type: isa::section::VMP_DISPATCH,
+            flags: 0,
+            plaintext: dispatch,
+        });
+    }
+    Ok(encode_container(header, &inputs, key)?)
 }
 
 #[cfg(test)]
@@ -724,6 +847,7 @@ mod tests {
             registers_size: 3,
             ins_size: 1,
             is_static: true,
+            is_synchronized: false,
             declaring_class_descriptor: Some("Lx/A;".into()),
             param_descriptors: vec!["I".into()],
             return_descriptor: "I".into(),
@@ -898,5 +1022,40 @@ mod tests {
         assert!(s.pools.windows(4).any(|w| w == [0xed, 0xa0, 0x80, 0]));
         assert!(s.pools.windows(4).any(|w| w == [0xed, 0xb0, 0x80, 0]));
         assert!(!s.pools.windows(3).any(|w| w == [0xef, 0xbf, 0xbd]));
+    }
+    #[test]
+    fn emit_dispatch_slice_and_synchronized_flag() {
+        let perm = OpcodePermutation::identity();
+        // Without a world index there is no dispatch section and
+        // the pool method carries dispatch_idx_plus_1 = 0.
+        let plain = emit_sections(&[method()], &Syms, &perm).unwrap();
+        assert!(plain.dispatch.is_none());
+        let method_tbl = u32_at(&plain.pools, 28) as usize;
+        assert_eq!(u32_at(&plain.pools, method_tbl + 20), 0);
+
+        // The fixture method invokes Lx/A;.id(I)I; registering it
+        // as protected method 0 yields one slice whose exact
+        // target and sole receiver entry both point at it.
+        let mut world = ClosedWorldIndex::new(&[]);
+        world.register_protected("Lx/A;", "id", "(I)I", 0);
+        let mut sync_method = method();
+        sync_method.is_synchronized = true;
+        let s = emit_sections_with_dispatch(&[sync_method], &Syms, &perm, Some(&world)).unwrap();
+        let dispatch = s.dispatch.expect("dispatch section emitted");
+        assert_eq!(u32_at(&dispatch, 0), 1); // slice_count
+        assert_eq!(u32_at(&dispatch, 4), 16); // slices_off
+        assert_eq!(u32_at(&dispatch, 8), 1); // entry_count
+        assert_eq!(u32_at(&dispatch, 12), 32); // entries_off
+        assert_eq!(u32_at(&dispatch, 16), 0); // exact_owner_vmp_id
+        assert_eq!(u32_at(&dispatch, 20), 0); // entries_start
+        assert_eq!(u16::from_le_bytes(dispatch[24..26].try_into().unwrap()), 1); // entry_len
+        assert_eq!(u32_at(&dispatch, 36), 0); // entry target_vmp_id
+        let method_tbl = u32_at(&s.pools, 28) as usize;
+        assert_eq!(u32_at(&s.pools, method_tbl + 20), 1);
+        // MethodMeta.flags bit 2 (synchronized) at dir + 26,
+        // alongside bit 0 (static).
+        let dir_off = u32_at(&s.methods, 4) as usize;
+        let flags = u16::from_le_bytes(s.methods[dir_off + 26..dir_off + 28].try_into().unwrap());
+        assert_eq!(flags, 0x0001 | 0x0004);
     }
 }

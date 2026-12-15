@@ -2236,6 +2236,7 @@ mod tests {
     fn run(code: CodeItem, params: &[&str], ret: &str, args: &[RefValue]) -> RefValue {
         let sig = Signature {
             is_static: true,
+            is_synchronized: false,
             this_descriptor: None,
             params: params.iter().map(|s| s.to_string()).collect(),
             return_descriptor: ret.into(),
@@ -2401,6 +2402,7 @@ mod tests {
                 }
                 let signature = Signature {
                     is_static: encoded.access_flags & 0x0008 != 0,
+                    is_synchronized: encoded.access_flags & 0x0002_0020 != 0,
                     this_descriptor: Some(class_desc.clone()),
                     params: sig.params.clone(),
                     return_descriptor: sig.return_descriptor.clone(),
@@ -2539,6 +2541,7 @@ mod tests {
                 let sig = dex.method(encoded.method_idx).unwrap();
                 let signature = Signature {
                     is_static: encoded.access_flags & 0x0008 != 0,
+                    is_synchronized: encoded.access_flags & 0x0002_0020 != 0,
                     this_descriptor: Some(class_desc.clone()),
                     params: sig.params.clone(),
                     return_descriptor: sig.return_descriptor.clone(),

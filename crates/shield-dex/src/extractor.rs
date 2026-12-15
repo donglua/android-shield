@@ -649,6 +649,10 @@ impl Symbols for DexFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signature {
     pub is_static: bool,
+    /// DEX `ACC_SYNCHRONIZED` / `ACC_DECLARED_SYNCHRONIZED`:
+    /// direct VMP -> VMP calls bypass the stub ART would lock
+    /// around, so the flag travels into `MethodMeta.flags`.
+    pub is_synchronized: bool,
     pub this_descriptor: Option<String>,
     pub params: Vec<String>,
     pub return_descriptor: String,
@@ -1796,6 +1800,7 @@ pub struct ExtractedMethod {
     pub ins_size: u16,
     /// Method signature facts for `MethodMeta` emission (§7.3).
     pub is_static: bool,
+    pub is_synchronized: bool,
     pub declaring_class_descriptor: Option<String>,
     pub param_descriptors: Vec<String>,
     pub return_descriptor: String,
@@ -1974,6 +1979,7 @@ pub fn lower_method(
         registers_size: code.registers_size,
         ins_size: code.ins_size,
         is_static: sig.is_static,
+        is_synchronized: sig.is_synchronized,
         declaring_class_descriptor: sig.this_descriptor.clone(),
         param_descriptors: sig.params.clone(),
         return_descriptor: sig.return_descriptor.clone(),
@@ -2796,6 +2802,7 @@ mod tests {
     fn static_sig(params: &[&str]) -> Signature {
         Signature {
             is_static: true,
+            is_synchronized: false,
             this_descriptor: None,
             params: params.iter().map(|s| s.to_string()).collect(),
             return_descriptor: "V".into(),
