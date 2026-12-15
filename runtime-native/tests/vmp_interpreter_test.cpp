@@ -3842,6 +3842,51 @@ int test_pic_multi_site_no_thrash_and_worker_thread_retire() {
     return 0;
 }
 
+int test_deep_nested_monitors_do_not_exhaust_ref_slots() {
+    shield::testing::MockJniHarness jni;
+    std::vector<std::uint8_t> code;
+    // registers_size = 2 (ref_cap = 10); enter 12 nested monitors
+    // overwriting v0 on each iteration so free_slots would run out
+    // if monitors relied exclusively on RefSlots.
+    for (int i = 0; i < 12; ++i) {
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(0);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::MONITOR_ENTER);
+        code.push_back(0);
+    }
+    push_const32(code, 1, 77);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(1);
+    auto prog = make_single_method_program(2, 0, code, false);
+    const char* strings[] = {"Lx/Lock;", "x/Lock"};
+    std::vector<std::uint8_t> blob;
+    for (const char* text : strings) {
+        shield::container::PoolStringEntry entry;
+        entry.blob_off = static_cast<std::uint32_t>(blob.size());
+        entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+        prog.pools.strings.push_back(entry);
+        blob.insert(blob.end(), text, text + entry.byte_len + 1);
+    }
+    prog.pools.header.str_blob_off = 48;
+    prog.pools.plaintext.assign(48, 0);
+    prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(), blob.end());
+    prog.pools.types.push_back({0, 1});
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 77);
+    CHECK(jni.state.monitor_enter_objects.size() == 12);
+    CHECK(jni.state.monitor_exit_objects.size() == 12);
+    for (const auto& kv : jni.state.monitor_depths) {
+        CHECK(kv.second == 0);
+    }
+    CHECK(jni.state.live_local_refs == 0);
+    return 0;
+}
+
 int test_vmp_dispatch_recursion_depth_guard() {
     shield::testing::MockJniHarness jni;
     DispatchFixture fx;
@@ -3979,6 +4024,9 @@ int main() {
         return 1;
     }
     if (test_pic_multi_site_no_thrash_and_worker_thread_retire() != 0) {
+        return 1;
+    }
+    if (test_deep_nested_monitors_do_not_exhaust_ref_slots() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";

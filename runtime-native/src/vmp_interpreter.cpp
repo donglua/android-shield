@@ -385,6 +385,10 @@ struct InlineList {
 // always suffice.
 struct Frame {
     static constexpr std::uint16_t kNoSlot = 0xFFFFu;
+    struct HeldMonitor {
+        std::uint16_t slot = kNoSlot;
+        jobject owned_ref = nullptr;
+    };
 
     runtime::VmpFrameArena::Checkpoint checkpoint{};
     bool arena_active = false;
@@ -392,6 +396,7 @@ struct Frame {
     std::size_t reg_count = 0;
     runtime::RefSlot* refs = nullptr;
     std::size_t ref_cap = 0;
+    std::size_t free_slots = 0;
     std::uint16_t free_head = kNoSlot;
     // Pending invoke / filled-new-array result for MOVE_RESULT_*.
     std::uint64_t pending_raw = 0;
@@ -401,8 +406,9 @@ struct Frame {
     bool has_pending = false;
     jobject exc_ref = nullptr;
     std::uint16_t exc_slot = kNoSlot;
-    // Held monitors as RefSlot indices (one pin each).
-    InlineList<std::uint16_t, 4> monitors;
+    // Held monitors: RefSlot pins on the fast path, or direct
+    // local-ref fallback if deep monitor nesting nears ref_cap.
+    InlineList<HeldMonitor, 4> monitors;
     InlineList<std::uint32_t, 4> uninit_strings;
     // Set from MethodMeta flags bit 1, or when an uninitialized
     // String slot is created; gates the alias-set lookups.
@@ -416,6 +422,7 @@ struct Frame {
         reg_count = registers_size;
         regs = arena.alloc_regs(registers_size);
         ref_cap = registers_size + 8;
+        free_slots = ref_cap;
         refs = arena.alloc_refs(ref_cap);
         // Thread the free list through array_len of free slots.
         free_head = kNoSlot;
@@ -431,11 +438,18 @@ struct Frame {
     void finish(JNIEnv* env) noexcept {
         if (!arena_active) return;
         for (std::size_t i = monitors.size(); i-- > 0;) {
-            const std::uint16_t slot = monitors[i];
-            if (env != nullptr && slot != kNoSlot) {
-                env->MonitorExit(refs[slot].local_ref);
+            const HeldMonitor held_mon = monitors[i];
+            jobject held = held_mon.slot != kNoSlot
+                               ? refs[held_mon.slot].local_ref
+                               : held_mon.owned_ref;
+            if (env != nullptr && held != nullptr) {
+                env->MonitorExit(held);
             }
-            unpin(env, slot);
+            if (held_mon.slot != kNoSlot) {
+                unpin(env, held_mon.slot);
+            } else if (env != nullptr && held_mon.owned_ref != nullptr) {
+                env->DeleteLocalRef(held_mon.owned_ref);
+            }
         }
         monitors.inline_size = 0;
         monitors.heap_items.clear();
@@ -479,6 +493,7 @@ struct Frame {
         free_head = entry.array_len < 0
                         ? kNoSlot
                         : static_cast<std::uint16_t>(entry.array_len);
+        --free_slots;
         entry.local_ref = ref;
         entry.pin_count = 1;
         entry.borrowed = borrowed;
@@ -507,6 +522,7 @@ struct Frame {
                               ? -1
                               : static_cast<std::int32_t>(free_head);
         free_head = slot;
+        ++free_slots;
     }
 
     // Detach a slot without deleting its reference: ownership
@@ -523,6 +539,7 @@ struct Frame {
                               ? -1
                               : static_cast<std::int32_t>(free_head);
         free_head = slot;
+        ++free_slots;
     }
 
     void release_reg(JNIEnv* env, VReg& reg) noexcept {
@@ -1321,6 +1338,7 @@ private:
                         ? -1
                         : static_cast<std::int32_t>(frame_.free_head);
                 frame_.free_head = reg.ref_slot;
+                ++frame_.free_slots;
                 return ref;
             }
         }
@@ -1706,10 +1724,19 @@ Flow Runner::step(std::uint8_t op) noexcept {
                     if (jni_failed(flow)) return flow;
                     return fail_flow(Status::kJniException);
                 }
-                // Pin the register's slot so the monitor object
-                // stays alive even if the register is overwritten.
-                frame_.pin(mon_reg.ref_slot);
-                frame_.monitors.push_back(mon_reg.ref_slot);
+                // Pin the register's slot on the fast path so the
+                // monitor object stays alive even if overwritten;
+                // fall back to an independent local ref when
+                // deep monitor nesting approaches ref_cap.
+                if (mon_reg.ref_slot != Frame::kNoSlot &&
+                    frame_.free_slots > 4) {
+                    frame_.pin(mon_reg.ref_slot);
+                    frame_.monitors.push_back(
+                        Frame::HeldMonitor{mon_reg.ref_slot, nullptr});
+                } else {
+                    frame_.monitors.push_back(Frame::HeldMonitor{
+                        Frame::kNoSlot, env_->NewLocalRef(ref)});
+                }
             } else {
                 if (env_->MonitorExit(ref) != 0) {
                     Flow flow;
@@ -1717,13 +1744,17 @@ Flow Runner::step(std::uint8_t op) noexcept {
                     return fail_flow(Status::kJniException);
                 }
                 for (std::size_t i = frame_.monitors.size(); i-- > 0;) {
-                    const std::uint16_t slot = frame_.monitors[i];
-                    jobject held = slot == Frame::kNoSlot
-                                       ? nullptr
-                                       : frame_.refs[slot].local_ref;
+                    const Frame::HeldMonitor held_mon = frame_.monitors[i];
+                    jobject held = held_mon.slot != Frame::kNoSlot
+                                       ? frame_.refs[held_mon.slot].local_ref
+                                       : held_mon.owned_ref;
                     if (env_->IsSameObject(held, ref) == JNI_TRUE) {
                         frame_.monitors.erase(i);
-                        frame_.unpin(env_, slot);
+                        if (held_mon.slot != Frame::kNoSlot) {
+                            frame_.unpin(env_, held_mon.slot);
+                        } else if (held_mon.owned_ref != nullptr) {
+                            env_->DeleteLocalRef(held_mon.owned_ref);
+                        }
                         break;
                     }
                 }
@@ -2831,9 +2862,11 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
                 const runtime::ResolutionHandle& cls =
                     resolve_class(target->declaring_class_idx);
                 lock_obj = cls ? cls.cls() : nullptr;
-                if (lock_obj != nullptr) {
+                if (lock_obj != nullptr && child_frame.free_slots > 4) {
                     lock_slot = child_frame.acquire_slot(
                         env_, lock_obj, /*borrowed=*/true);
+                } else {
+                    lock_slot = Frame::kNoSlot;
                 }
             }
             if (lock_obj == nullptr) {
@@ -2850,11 +2883,20 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
                 flow = fail_flow(Status::kJniException);
                 return true;
             }
-            if (lock_slot != Frame::kNoSlot) {
+            if (lock_slot != Frame::kNoSlot &&
+                (target->is_static() || child_frame.free_slots > 4)) {
                 if (!target->is_static()) {
                     child_frame.pin(lock_slot);
                 }
-                child_frame.monitors.push_back(lock_slot);
+                child_frame.monitors.push_back(
+                    Frame::HeldMonitor{lock_slot, nullptr});
+            } else {
+                if (lock_slot != Frame::kNoSlot && target->is_static()) {
+                    child_frame.unpin(env_, lock_slot);
+                }
+                child_frame.monitors.push_back(
+                    Frame::HeldMonitor{Frame::kNoSlot,
+                                       env_->NewLocalRef(lock_obj)});
             }
         }
         child_status = child.run();
