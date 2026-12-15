@@ -158,9 +158,11 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
 - 单次调用上限已提至 **10 亿步**（`kDefaultMaxSteps = 1_000_000_000`）：常规大循环
   不再误伤，极端死循环或超长算力循环仍受此护栏限制并抛 RuntimeException。嵌套虚拟化
   调用各自重置计数。
-- 虚拟化递归每层叠加 Java stub 帧 + JNI + C++ Runner 帧与多次堆分配，
-  可达递归深度显著小于 ART，`StackOverflowError` 提前发生；极端深度下
-  native 栈耗尽风险未设防。
+- 直调递归深度上限 128（`kMaxVmpCallDepth`）：超限在子帧入口抛
+  `StackOverflowError`，可被帧内 handler 捕获后继续执行，native 栈
+  不再无设防。经 JNI/stub 的递归仍每层叠加 Java stub 帧 + JNI +
+  C++ Runner 帧，可达深度显著小于 ART，`StackOverflowError` 提前
+  发生；帧寄存器与引用槽已改线程本地 arena 分配。
 
 ### 2.9 预发射校验器缺口
 
@@ -188,14 +190,14 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
 | 热点 | 现状 | 影响 |
 | :--- | :--- | :--- |
 | 方法/字段解析 | 全局解析缓存 + 单次执行内池索引前置缓存（已落地 ✅）：稳态 invoke/field 零 `GetMethodID/GetFieldID/FindClass` | 已消除重复字符串查找；首次解析与槽位冲突时付全局缓存查找 |
-| 入口装箱 | stub 分配 `Object[]` + 每个基本类型参数 `valueOf` 装箱（桥接协议，见下）；native 侧拆箱方法 ID 已按线程缓存（已落地 ✅），逐参数 `GetObjectArrayElement` 仍在 | 小方法入口开销可超过方法本体 |
+| 入口装箱 | 三档去装箱桥接已落地 ✅（`exec0*`/`execFast*` 寄存器直传零分配，`execArr*` 宽签名数组档；native ABI `shield-native-abi-10`）；Tier 2 标量单次 `GetLongArrayRegion` 批量拷贝 | 入口固定开销已压至帧装配本身 |
 | const-string | 已按池索引驻留缓存（首次调用经 `String.intern()`，后续命中 `NewLocalRef`），见 §2.6 | 已消除循环分配与 GC 压力 |
-| 数组访问 | aget/aput 先 `GetArrayLength` 再 region 调用，每次 2 次 JNI | 数组循环翻倍 JNI 次数 |
-| 帧与参数分配 | 每帧 `vector<VReg>`、`unordered_set`、持锁 `vector`；invoke 参数已改栈缓冲（已落地 ✅，宽签名才堆分配） | 高频小方法与递归放大 |
-| 引用管理 | move-object/store 频繁 `NewLocalRef/DeleteLocalRef` | 引用密集代码额外 JNI 往返 |
-| switch | 线性扫描 case 表（已排序未二分） | 大 switch（状态机/枚举）O(n) |
+| 数组访问 | 单次 region/element JNI（已落地 ✅），越界由 JNI 异常暴露；`array-length` 本身仍 1 次 JNI | 已消除预检翻倍 |
+| 帧与参数分配 | 线程本地 chunked arena 分配寄存器/引用槽（已落地 ✅），invoke 参数栈缓冲 | 帧装配零堆分配 |
+| 引用管理 | move-object/store 频繁 `NewLocalRef/DeleteLocalRef`；直调参数借用传递零增删 | 引用密集代码额外 JNI 往返 |
+| switch | 已排序 case 表二分查找（已落地 ✅） | O(log n) |
 | 异常路由 | 线性扫 try 表 + 逐 handler 解析类 + `IsInstanceOf` | 异常作控制流的代码慢；正常路径无成本 |
-| 分派与检查 | switch 分派 + 每指令 `need/reg_ok` 边界检查 | 标量循环的固定税 |
+| 分派与检查 | 加载期一次性验证后 computed-goto 免检分派（已落地 ✅）；未验证方法保留 checked 循环 | 热循环固定税已消除 |
 
 优化清单（按收益/成本排序）：
 
@@ -212,32 +214,38 @@ NegativeArraySize/ArrayStore 路由）、宽类型与浮点位模式（NaN 载�
    payload/桥接/opcode，native ABI 标记不升。
 2. **const-string 驻留缓存**（P0，已落地 ✅）：按池索引缓存 global ref 并 intern，
    已修复 §2.6 身份语义与重复分配。
-3. **入口去装箱**（P1）：拆箱方法 ID 已按线程缓存并以 loader 代际校验
-   （已落地 ✅）。stub 侧 `Object[]` 分配 + `valueOf` 装箱是桥接协议
-   （`protocol/shld_spec.toml` 与 `docs/shield-dex.md` §6.1 的十个
-   `exec*` 签名），去掉它需同步改 host 发射器与桥接签名并升 native ABI，
-   本轮未做；`Object[]` 契约下逐参数 `GetObjectArrayElement` 亦不可免。
-   后续可改为基本类型打包（如 `long[]`+`Object[]` 分离）或按签名生成
-   直达入口，仍有数组分配，需配合线程本地复用缓冲并处理重入。
-4. **VMP→VMP 直达分派**（P1）：invoke 目标本身是虚拟化方法时在解释器内
-   直接建帧，绕过 stub+装箱+JNI。内部调用密集时收益最大；需池方法到
-   method_id 的映射与访问/分派语义复刻。
-5. **帧/参数栈上分配**（P1）：`VReg[240]` 栈数组、jvalue 栈缓冲、
-   持锁/别名集合懒分配。
-6. **数组单次 JNI**（P2）：去掉预检 `GetArrayLength`，靠 region/element
-   调用自身越界异常（注意异常消息差异）；或 critical 区直接访问。
-7. **switch 二分、加载期一次性字节码验证后免检执行**（P2）：验证前移
-   到 payload 加载，热循环去掉边界检查（32 位下 switch/fill 长度溢出与填充对齐已设防）。
-8. 超指令融合、computed goto 分派（P3）：标量循环再压常数因子。
+3. **入口去装箱**（已落地 ✅）：三档桥接 `exec0*`（无参）/
+   `execFast*`（标量 ≤ 4 且引用 ≤ 2，寄存器直传）/`execArr*`
+   （宽签名数组档），完整契约 13 方法 + 5 类型按签名逐方法选档
+   只注入子集；标量经 `jlong` 通道规范化传递，Tier 2 标量单次
+   `GetLongArrayRegion`。native ABI 标记 `shield-native-abi-10`。
+4. **VMP→VMP 直达分派**（已落地 ✅）：可选 `SEC_VMP_DISPATCH`
+   （0x0004）闭世界分派表，跨 MultiDex 发射；按 opcode 分派
+   （严禁按池 flags），static/direct/super 精确目标、virtual/
+   interface 条目 + 2 槽线程本地 PIC（回退亦缓存）、单态 final
+   直达；未虚拟化重写缺席回退 JNI。静态直调 clinit 原子位图、
+   synchronized 子帧持锁、跨帧异常不经 `Throw`、深度上限 128。
+5. **帧/参数 arena 分配**（已落地 ✅）：线程本地 chunked arena
+   分配寄存器与引用槽，检查点/恢复回收；jvalue 栈缓冲。
+6. **数组单次 JNI**（已落地 ✅）：去掉预检 `GetArrayLength`。
+7. **switch 二分 + 加载期验证免检执行**（已落地 ✅）：验证前移
+   到 payload 加载，verified 方法走 computed-goto 分派。
+8. 超指令融合（P3，未做）：标量循环再压常数因子。
 
-解析缓存基准（`runtime-native/tests/resolution_bench.cpp`，mock JNI，
-Release，交错三轮取中位数；mock 解析调用远便宜于 ART 的类层次查找，
-墙钟差低估真机收益，解析调用计数为主要指标，真机数字待补）：
+基准（`runtime-native/tests/resolution_bench.cpp`，mock JNI，
+Release，5 轮取中位数；mock 调用远便宜于 ART，墙钟为宿主机
+参考值、不代表真机，JNI 调用计数为硬门禁，超限 bench 直接
+失败退出。真机数字待补）：
 
-| 场景 | 缓存前 | 缓存后 | 稳态解析调用（5 轮合计） |
+| 场景 | 规模 | 中位墙钟 | 稳态 JNI 计数（5 轮合计） |
 | :--- | :--- | :--- | :--- |
-| A：方法内循环 50 万次（invoke-virtual + iget + sget + invoke-static） | ~242 ns/iter | ~185 ns/iter | `GetMethodID`/`GetStaticMethodID`/`GetFieldID`/`GetStaticFieldID` 各 2,500,000 → 0，`FindClass` 5 → 0 |
-| B：入口 20 万次（2 个装箱 int 参数拆箱 + 平凡方法体） | ~206 ns/call | ~169 ns/call | `FindClass`/`GetMethodID` 各 2,000,000 → 0 |
+| A：方法内循环（invoke-virtual + iget + sget + invoke-static） | 50 万 iter | ~584 ns/iter | 解析调用全 0 |
+| B-fast：`execFast` 入口（2 标量参 + 平凡方法体） | 20 万 call | ~403 ns/call | 解析/拆箱调用全 0，零 LocalRef |
+| B-arr：`execArr` 入口（宽签名） | 20 万 call | ~1048 ns/call | `GetLongArrayRegion` 每 call 1 次，`GetArrayLength` 0 |
+| 1A：verified switch 循环 | 50 万 iter | ~158 ns/iter | — |
+| 1B：数组 + move-object 循环 | 1 万 iter | ~231 ns/iter | LocalRef 增删各 5（与 iter 数无关） |
+| D1：直调循环（invoke-static + 单态 final invoke-virtual） | 20 万 iter | ~1368 ns/iter | FindClass/GetMethodID/GetStaticMethodID/GetObjectClass/IsSameObject/Call*MethodA/LocalRef 增删全 0 |
+| D2：多态 PIC 入口（双接收者交替 invoke-virtual） | 20 万 call | ~1060 ns/call | 解析与 Call*MethodA 全 0；`GetObjectClass` 与 LocalRef 增删每 call 各 1 次 |
 
 ## 4. 风险分级
 
@@ -251,14 +259,14 @@ Release，交错三轮取中位数；mock 解析调用远便宜于 ART 的类层
 | 已关闭 | 数组 region 函数类型不匹配、数组类回退失败与填充边界（见 §2.5） | — | — |
 | 会错 | JNI 绕过访问控制与 final 写保护 | 应抛 IllegalAccessError 的字节码 | M（解析期访问校验或声明边界） |
 | 会崩 | 单次调用 10 亿步上限抛异常（已由 1 亿上调） | 超大循环虚拟化方法 | S（可配/分片计数） |
-| 会崩 | 递归深度显著缩水，native 栈无设防 | 深递归算法 | M（深度计数抛 StackOverflowError） |
+| 已关闭 | 直调递归深度上限 128 抛 StackOverflowError（见 §2.8） | — | — |
 | 会错 | 栈帧差异与部分异常消息细节（除零/越界已对齐 ART） | 依赖异常消息细节/栈深/caller-sensitive | M（消息对齐 S；栈帧只能声明排除） |
 | 会错 | super 祖先引用选错实现；抽象类实例化异常类型 | 非主流编译器字节码 | S |
 | 会错 | 多 ClassLoader 全局状态覆盖（并发读取已原子同步） | 插件化/动态加载 | M |
 | 覆盖 | invoke-custom/polymorphic、const-method-* 跳过 | Java lambda、MethodHandle、record | L（引导方法执行模型） |
 | 覆盖 | 构造器/clinit 明文 | 全部类 | L（dex 抽取层，见 §5） |
 | 覆盖 | 死代码不支持 opcode、super 接口规则不一致 | 含死代码/接口默认方法 | S |
-| 会慢 | 入口装箱与解释器固定开销（§3；解析与字符串分配已缓存） | 默认全包规则下普遍 | M（入口去装箱 P1） |
+| 会慢 | 解释器固定开销（§3；入口去装箱、直调分派、arena、免检分派已落地） | 默认全包规则下普遍 | M（超指令融合 P3） |
 | 可接受 | NaN 载荷规范化、判空/解析顺序、catch 解析失败吞没、池 flags 潜伏错误、校验器纵深缺口 | 边角/畸形输入 | S 逐项 |
 | 可接受 | emit 缺符号整包失败而非单方法降级 | 畸形 DEX | S |
 
@@ -268,10 +276,12 @@ Release，交错三轮取中位数；mock 解析调用远便宜于 ART 的类层
 
 1. **语义等价的最后一公里**：字符串驻留与原始字节池、monitor 启用、
    步数上限调整、数组 JNI 类型匹配、数组类 `Class.forName` 回退均已落地；
-   剩余递归深度保护与访问控制检查视业务场景排期补齐。
-2. **性能缓存**：全局解析缓存（P0）与字符串驻留缓存均已落地，稳态
-   invoke/field/entry 拆箱零重复解析（§3 基准）；剩余性能项为入口去装箱
-   （P1，需升 ABI）与帧分配。商业定位仍应限定为窄规则核心方法保护，
+   剩余访问控制检查视业务场景排期补齐。
+2. **性能**：全局解析缓存、字符串驻留缓存、三档去装箱入口、
+   VMP→VMP 直调分派、帧 arena、数组单次 JNI、switch 二分与
+   verified computed-goto 均已落地，稳态零重复解析、直调零 JNI
+   （§3 基准门禁）；剩余性能项为超指令融合（P3）。商业定位仍应
+   限定为窄规则核心方法保护，
    并在报告中给出跳过与覆盖明细（覆盖率报告已落地 ✅）。
 3. **可回归的等价门禁**：主机侧等价回归已落地（参考执行器对象堆 + 真实
    工具夹具 + JVM 期望值，覆盖异常嵌套、invoke 五种、字段/数组全 kind、
@@ -296,9 +306,10 @@ Release，交错三轮取中位数；mock 解析调用远便宜于 ART 的类层
   强依赖栈帧/caller-sensitive 的代码保持明文，以 exclude 规则与
   内置识别双重保障。
 
-一句话：**VMP 内核的指令完整性已达标，P0 解析缓存已落地，缺的是语义
-细节对齐、对象语义回归门禁与抽取层补位；按上述顺序推进，核心层可先行
-交付，全包默认虚拟化应在等价门禁落地后再对外承诺。**
+一句话：**VMP 内核的指令完整性已达标，解析缓存、去装箱入口与直调分派
+已落地，缺的是语义细节对齐、真机等价回归门禁与抽取层补位；按
+上述顺序推进，核心层可先行交付，全包默认虚拟化应在真机等价
+门禁落地后再对外承诺。**
 
 ## 6. 修订记录
 
@@ -327,3 +338,9 @@ Release，交错三轮取中位数；mock 解析调用远便宜于 ART 的类层
   返回值与拆箱统一 `& 1u` 规范化；`runtime_state` 改用原子发布且 `interned_string`
   在锁外执行 JNI 调用并随载荷代际清理缓存；Rust `extractor` 对截断的 switch /
   fill-array-data 载荷补充边界检查（不再 panic）。
+- 性能三阶段落地：加载期验证 + computed-goto 免检分派、帧 arena、
+  数组单次 JNI、switch 二分；三档去装箱桥接（`exec0*`/`execFast*`/
+  `execArr*`，ABI 标记 `shield-native-abi-10`）；可选
+  `SEC_VMP_DISPATCH`（0x0004）闭世界分派表与 VMP→VMP 直调
+  （2 槽 PIC、clinit 位图、synchronized 子帧锁、跨帧异常、
+  深度上限 128）。mock 基准与 JNI 计数门禁见 §3，真机数字待补。

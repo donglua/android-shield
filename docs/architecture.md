@@ -82,12 +82,13 @@ flowchart TD
 |  0x0001 SEC_VMP_ISA     : 256 字节随机 Opcode 置换表              |
 |  0x0002 SEC_VMP_POOLS   : 全局 String / Type / Field / Method 池 |
 |  0x0003 SEC_VMP_METHODS : 方法元信息 + 规范 VMP 指令流 + 异常表   |
+|  0x0004 SEC_VMP_DISPATCH: 可选闭世界分派表（VMP→VMP 直调）       |
 |  0x0100 SEC_DEX_ENCRYPTED: 每抽取 DEX 一段（见 §3.6）             |
 |  0x0101+ (预留)         : SO 元数据 / RASP 与证书策略             |
 +------------------------------------------------------------------+
 ```
 
-VMP 三段在 AEAD 加密前先做 raw DEFLATE 压缩（密文不可压缩，
+VMP 各段在 AEAD 加密前先做 raw DEFLATE 压缩（密文不可压缩，
 顺序不可交换）：压缩后更小时段 flags=1，明文为
 `reserved(0) | raw_size | compressed_size | crc32`（各 u32）加
 DEFLATE 流，与 §3.6 抽取段同一信封；无体积收益的小段保持
@@ -174,6 +175,7 @@ Nonce 与密钥派生约定：
   - **`new-instance` 与 `java.lang.String` 构造特判**：普通类若 `new-instance` 与对应 `invoke-direct <init>` 紧邻，由 Rust IR 层 Peephole 融合为单条 `VMP_NEW_OBJECT`（直走 `JNI->NewObjectA`）；非紧邻场景走 `AllocObject` + `CallNonvirtualVoidMethodA`。针对 `java.lang.String`（ART 6.0+ 上对其调用 `AllocObject` 会直接异常或产生非法空串），IR 与解释器标记为 `UNINITIALIZED_STRING` 状态并延迟至 `<init>` 时调用 `JNI->NewObjectA` 回填所有别名槽位；若跨分支控制流导致无法安全配对，由 Pass 1 自动降级跳过。
   - **方法级与块级同步锁语义**：方法级 `ACC_SYNCHRONIZED` 保留在 `class_data_item` 上，由 ART 在进出 Stub 时自动管理锁；块级 `monitor-enter` / `monitor-exit` 在未启用运行时锁支持前由 Pass 1 自动跳过；启用后，执行 `JNI->MonitorEnter` 前必须显式判空（为 `null` 则主动抛出 `NullPointerException`，防止 CheckJNI abort），并在解释器帧内维护已持锁列表与 `catch_all` 异常展开路径，确保正常返回、异常跳转或帧退出时 100% 配对调用 `MonitorExit`。
   - `invoke-super` 自执行方法定义类的父类起解析最近实现并调用 `CallNonvirtual*MethodA`（owner 可能命名抽象祖先，按 owner 解析会命中抽象声明）；owner 为接口默认方法时按接口解析。
+  - **VMP→VMP 直调分派**：主机端跨全部 MultiDex 构建闭世界类层次索引，为每个池方法引用发射可选 `SEC_VMP_DISPATCH` 切片（`PoolMethodEntry.dispatch_idx_plus_1`，偏移 20..24，0 表示无切片）。切片含精确目标（static/direct/super 的解析结果）、虚/接口分派条目（接收者类型 → 受保护实现）与单态 final 标记；未虚拟化的重写不入表，运行时按构造回退 JNI。分派严格按 invoke opcode 判定，不读池条目 flags（同一池条目可被 invoke-super 与 invoke-virtual 共享）。虚分派经线程本地 2 槽 PIC（键含 program id、切片下标与 ClassLoader 代际，回退结果亦缓存）；静态直调以原子位图保证 `<clinit>` 仅首次经 JNI 解析触发；synchronized 目标在子帧持锁执行、异常退出亦配对释放；子帧未捕获异常以本地引用形式回传父帧 try 表，不经 `Throw`。直调深度上限 128，超限抛 `StackOverflowError` 并可被帧内 handler 捕获。无分派段的旧载荷照常加载，全部调用走 JNI。
   - 每次可能抛出异常的 JNI 调用后均执行 `ExceptionCheck()`、`ExceptionOccurred()` 与 `ExceptionClear()`，按方法异常表匹配 `try-catch` 处理器跳转或向上重抛至 Java 层。
 
 ## 5. CLI 接口与配置约定

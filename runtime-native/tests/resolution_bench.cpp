@@ -9,6 +9,11 @@
 //      are asserted, not just printed;
 //   1A) verified scalar + 16-case SWITCH hot loop on the
 //      wire_op computed-goto path;
+//   D1) monomorphic VMP -> VMP direct loop (static + final
+//      virtual): zero JNI calls in steady state, asserted;
+//   D2) polymorphic VMP -> VMP virtual calls through the
+//      two-slot PIC: only GetObjectClass + IsSameObject +
+//      DeleteLocalRef per call, asserted;
 //   1B) int[] loop of MOVE_OBJ + ARRAY_LEN + AGET + APUT with
 //      RefSlot array-metadata caching: steady-state JNI counts
 //      for local refs / GetArrayLength / IsInstanceOf are
@@ -34,6 +39,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <vector>
 
 #include <mock_jni_env.hpp>
@@ -640,6 +646,315 @@ int main(int argc, char** argv) {
         if (created != 5 || deleted != 5 || len_calls != 0 ||
             inst_calls != 0) {
             std::cerr << "scenario 1B JNI count gate failed\n";
+            return 1;
+        }
+    }
+// Scenario D1: monomorphic VMP -> VMP direct calls in a
+    // loop (invoke-static plus final invoke-virtual per
+    // iteration). After warm-up (clinit resolution), steady
+    // state must pay zero JNI calls of any counted kind.
+    {
+        std::vector<std::uint8_t> code;
+        // v0 acc, v1 counter, v2 tmp, v3 const 1, v4 spare,
+        // v5 receiver (ins)
+        push_const32(code, 0, 0);
+        push_const32(code, 1, entry_iters);
+        push_const32(code, 3, 1);
+        const std::size_t loop_pc = code.size();
+        code.push_back(shld::opcode::INVOKE_STATIC);
+        push_u32_le(code, 1);  // pool 1: static id(I)I
+        code.push_back(1);
+        code.push_back(3);
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(2);
+        code.push_back(shld::opcode::ADD_I32);
+        code.insert(code.end(), {0, 0, 2});
+        code.push_back(shld::opcode::INVOKE_VIRTUAL);
+        push_u32_le(code, 0);  // pool 0: virtual id(I)I
+        code.push_back(2);
+        code.push_back(5);
+        code.push_back(3);
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(2);
+        code.push_back(shld::opcode::ADD_I32);
+        code.insert(code.end(), {0, 0, 2});
+        push_bin_imm(code, 1, 1, 1, shld::bin_op::SUB);
+        code.push_back(shld::opcode::IF_I32Z);
+        code.push_back(1);
+        code.push_back(shld::branch_condition::EQ);
+        const std::size_t if_rel_pos = code.size();
+        push_i32_le(code, 0);
+        const std::size_t goto_pc = code.size();
+        code.push_back(shld::opcode::GOTO);
+        push_i32_le(code, static_cast<std::int32_t>(loop_pc) -
+                              static_cast<std::int32_t>(goto_pc));
+        const std::size_t ret_pc = code.size();
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        patch_i32(code, if_rel_pos,
+                  static_cast<std::int32_t>(ret_pc) -
+                      static_cast<std::int32_t>(if_rel_pos - 3));
+
+        auto prog = make_program(6, 1, code, 0);
+        add_pools(prog);
+        // Method 1: static leaf (I)I -> arg + 1 (param in v2).
+        // Method 2: final virtual leaf (I)I -> arg + 2.
+        for (int leaf = 0; leaf < 2; ++leaf) {
+            std::vector<std::uint8_t> leaf_code;
+            push_bin_imm(leaf_code, 0, 2, leaf + 1, shld::bin_op::ADD);
+            leaf_code.push_back(shld::opcode::RETURN_32);
+            leaf_code.push_back(0);
+            shield::container::MethodMeta meta;
+            meta.code_off =
+                static_cast<std::uint32_t>(prog.methods.code_blob.size());
+            meta.code_len = static_cast<std::uint32_t>(leaf_code.size());
+            meta.param_kinds_rel_off =
+                static_cast<std::uint32_t>(prog.methods.param_kinds.size());
+            meta.registers_size = 3;
+            meta.ins_size = leaf == 0 ? 1 : 2;
+            meta.flags = leaf == 0 ? 0x0001 : 0;
+            meta.ret_kind = shld::value_kind::INT;
+            meta.param_count = 1;
+            prog.methods.param_kinds.push_back(shld::value_kind::INT);
+            prog.methods.code_blob.insert(prog.methods.code_blob.end(),
+                                          leaf_code.begin(),
+                                          leaf_code.end());
+            prog.methods.methods.push_back(meta);
+        }
+        prog.methods.method_count = 3;
+        shield::container::DispatchSlice static_slice;
+        static_slice.exact_owner_vmp_id = 1;
+        shield::container::DispatchSlice final_slice;
+        final_slice.exact_owner_vmp_id = 2;
+        final_slice.flags = shield::container::DispatchSlice::
+            kDispatchMonomorphicFinal;
+        prog.dispatch.slices = {final_slice, static_slice};
+        prog.pools.methods[0].dispatch_idx_plus_1 = 1;
+        prog.pools.methods[1].dispatch_idx_plus_1 = 2;
+        prog.clinit_done_size = prog.pools.types.size();
+        prog.clinit_done = std::make_unique<std::atomic<std::uint8_t>[]>(
+            prog.clinit_done_size);
+        for (std::size_t i = 0; i < prog.clinit_done_size; ++i) {
+            prog.clinit_done[i].store(0);
+        }
+
+        jobject receiver = jni.make_typed_object("x/A", 0);
+        const std::uint64_t no_scalars[4] = {0, 0, 0, 0};
+        const std::int32_t expected = entry_iters * 5;
+        if (interp.execute_jni_fast(&jni.env, prog, 0, receiver, no_scalars,
+                                    nullptr, nullptr, res) !=
+                shield::Status::kOk ||
+            res.i32_value != expected) {
+            std::cerr << "scenario D1 warm-up failed\n";
+            return 1;
+        }
+        struct AllCounters {
+            std::size_t find_class, get_method, get_static, get_class,
+                is_same, call_int, call_object, refs_created, refs_deleted;
+        };
+        auto snapshot_all = [&jni]() {
+            return AllCounters{jni.state.find_class_calls,
+                               jni.state.get_method_id_calls,
+                               jni.state.get_static_method_id_calls,
+                               jni.state.get_object_class_calls,
+                               jni.state.is_same_object_calls,
+                               jni.state.call_int_method_calls,
+                               jni.state.call_object_method_calls,
+                               jni.state.total_local_refs_created,
+                               jni.state.total_local_refs_deleted};
+        };
+        const AllCounters before = snapshot_all();
+        std::vector<double> samples;
+        for (int run = 0; run < 5; ++run) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const shield::Status st = interp.execute_jni_fast(
+                &jni.env, prog, 0, receiver, no_scalars, nullptr, nullptr,
+                res);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (st != shield::Status::kOk || res.i32_value != expected) {
+                std::cerr << "scenario D1 failed\n";
+                return 1;
+            }
+            samples.push_back(
+                std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        const AllCounters after = snapshot_all();
+        std::cout << "D1 monomorphic direct loop iters=" << entry_iters
+                  << " runs=5 median_ms=" << median_ms(samples)
+                  << " ns_per_iter="
+                  << median_ms(samples) * 1e6 / entry_iters
+                  << " result=" << res.i32_value << '\n';
+        if (after.find_class != before.find_class ||
+            after.get_method != before.get_method ||
+            after.get_static != before.get_static ||
+            after.get_class != before.get_class ||
+            after.is_same != before.is_same ||
+            after.call_int != before.call_int ||
+            after.call_object != before.call_object ||
+            after.refs_created != before.refs_created ||
+            after.refs_deleted != before.refs_deleted) {
+            std::cerr << "scenario D1 zero-JNI gate failed\n";
+            return 1;
+        }
+    }
+
+    // Scenario D2: polymorphic invoke-virtual through the
+    // two-slot PIC, alternating receiver classes per entry call.
+    // Steady state pays GetObjectClass + IsSameObject +
+    // DeleteLocalRef per call and nothing else.
+    {
+        shield::container::VmpProgram prog;
+        for (std::size_t i = 0; i < 256; ++i) {
+            prog.isa.decode_table[i] = static_cast<std::uint8_t>(i);
+        }
+        const char* strings[] = {"Lx/Base;", "x/Base", "Lx/SubVirt;",
+                                 "x/SubVirt", "m", "(I)I"};
+        std::vector<std::uint8_t> blob;
+        for (const char* text : strings) {
+            shield::container::PoolStringEntry entry;
+            entry.blob_off = static_cast<std::uint32_t>(blob.size());
+            entry.byte_len = static_cast<std::uint32_t>(std::strlen(text));
+            prog.pools.strings.push_back(entry);
+            blob.insert(blob.end(), text, text + entry.byte_len + 1);
+        }
+        prog.pools.header.str_blob_off = 48;
+        prog.pools.plaintext.assign(48, 0);
+        prog.pools.plaintext.insert(prog.pools.plaintext.end(), blob.begin(),
+                                    blob.end());
+        prog.pools.header.param_kinds_off =
+            static_cast<std::uint32_t>(prog.pools.plaintext.size());
+        prog.pools.plaintext.push_back(shld::value_kind::INT);
+        prog.pools.types.push_back({0, 1});
+        prog.pools.types.push_back({2, 3});
+        shield::container::PoolMethodEntry pool_method;
+        pool_method.owner_type_idx = 0;
+        pool_method.name_str_idx = 4;
+        pool_method.desc_str_idx = 5;
+        pool_method.ret_kind = shld::value_kind::INT;
+        pool_method.param_count = 1;
+        pool_method.dispatch_idx_plus_1 = 1;
+        prog.pools.methods.push_back(pool_method);
+        shield::container::DispatchSlice slice;
+        slice.exact_owner_vmp_id = 1;
+        slice.entries_start = 0;
+        slice.entry_len = 2;
+        prog.dispatch.slices.push_back(slice);
+        prog.dispatch.entries.push_back({0, 1});
+        prog.dispatch.entries.push_back({1, 2});
+        prog.clinit_done_size = prog.pools.types.size();
+        prog.clinit_done = std::make_unique<std::atomic<std::uint8_t>[]>(
+            prog.clinit_done_size);
+        for (std::size_t i = 0; i < prog.clinit_done_size; ++i) {
+            prog.clinit_done[i].store(0);
+        }
+
+        // Method 0: caller (I)I, this in v2, arg in v3.
+        std::vector<std::uint8_t> caller;
+        caller.push_back(shld::opcode::INVOKE_VIRTUAL);
+        push_u32_le(caller, 0);
+        caller.push_back(2);
+        caller.push_back(2);
+        caller.push_back(3);
+        caller.push_back(shld::opcode::MOVE_RESULT_32);
+        caller.push_back(0);
+        caller.push_back(shld::opcode::RETURN_32);
+        caller.push_back(0);
+        auto add_method = [&prog](const std::vector<std::uint8_t>& code,
+                                  std::uint16_t regs, std::uint16_t ins) {
+            shield::container::MethodMeta meta;
+            meta.code_off =
+                static_cast<std::uint32_t>(prog.methods.code_blob.size());
+            meta.code_len = static_cast<std::uint32_t>(code.size());
+            meta.param_kinds_rel_off =
+                static_cast<std::uint32_t>(prog.methods.param_kinds.size());
+            meta.registers_size = regs;
+            meta.ins_size = ins;
+            meta.ret_kind = shld::value_kind::INT;
+            meta.param_count = 1;
+            prog.methods.param_kinds.push_back(shld::value_kind::INT);
+            prog.methods.code_blob.insert(prog.methods.code_blob.end(),
+                                          code.begin(), code.end());
+            prog.methods.methods.push_back(meta);
+        };
+        add_method(caller, 4, 2);
+        for (int leaf = 0; leaf < 2; ++leaf) {
+            std::vector<std::uint8_t> leaf_code;
+            push_bin_imm(leaf_code, 0, 2, (leaf + 1) * 10,
+                         shld::bin_op::ADD);
+            leaf_code.push_back(shld::opcode::RETURN_32);
+            leaf_code.push_back(0);
+            add_method(leaf_code, 3, 2);
+        }
+        prog.methods.method_count = 3;
+
+        jobject base_receiver = jni.make_typed_object("x/Base", 0);
+        jobject sub_receiver = jni.make_typed_object("x/SubVirt", 0);
+        const std::uint64_t scalars[4] = {1, 0, 0, 0};
+        for (int warm = 0; warm < 2; ++warm) {
+            jobject receiver = warm == 0 ? base_receiver : sub_receiver;
+            if (interp.execute_jni_fast(&jni.env, prog, 0, receiver, scalars,
+                                        nullptr, nullptr, res) !=
+                    shield::Status::kOk ||
+                res.i32_value != (warm == 0 ? 11 : 21)) {
+                std::cerr << "scenario D2 warm-up failed\n";
+                return 1;
+            }
+        }
+        const std::size_t find0 = jni.state.find_class_calls;
+        const std::size_t get0 = jni.state.get_method_id_calls;
+        const std::size_t get_static0 =
+            jni.state.get_static_method_id_calls;
+        const std::size_t call_int0 = jni.state.call_int_method_calls;
+        const std::size_t call_obj0 = jni.state.call_object_method_calls;
+        const std::size_t get_class0 = jni.state.get_object_class_calls;
+        const std::size_t is_same0 = jni.state.is_same_object_calls;
+        const std::size_t created0 = jni.state.total_local_refs_created;
+        const std::size_t deleted0 = jni.state.total_local_refs_deleted;
+        std::vector<double> samples;
+        for (int run = 0; run < 5; ++run) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < entry_iters; ++i) {
+                jobject receiver =
+                    (i & 1) == 0 ? base_receiver : sub_receiver;
+                if (interp.execute_jni_fast(&jni.env, prog, 0, receiver,
+                                            scalars, nullptr, nullptr,
+                                            res) != shield::Status::kOk ||
+                    res.i32_value != ((i & 1) == 0 ? 11 : 21)) {
+                    std::cerr << "scenario D2 failed\n";
+                    return 1;
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            samples.push_back(
+                std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        const std::size_t total_calls =
+            static_cast<std::size_t>(5) * static_cast<std::size_t>(entry_iters);
+        const std::size_t get_class =
+            jni.state.get_object_class_calls - get_class0;
+        const std::size_t is_same =
+            jni.state.is_same_object_calls - is_same0;
+        const std::size_t created =
+            jni.state.total_local_refs_created - created0;
+        const std::size_t deleted =
+            jni.state.total_local_refs_deleted - deleted0;
+        std::cout << "D2 polymorphic PIC entry iters=" << entry_iters
+                  << " runs=5 median_ms=" << median_ms(samples)
+                  << " ns_per_call="
+                  << median_ms(samples) * 1e6 / entry_iters
+                  << " get_object_class=" << get_class
+                  << " is_same_object=" << is_same
+                  << " local_refs_created=" << created
+                  << " local_refs_deleted=" << deleted << '\n';
+        if (jni.state.find_class_calls != find0 ||
+            jni.state.get_method_id_calls != get0 ||
+            jni.state.get_static_method_id_calls != get_static0 ||
+            jni.state.call_int_method_calls != call_int0 ||
+            jni.state.call_object_method_calls != call_obj0 ||
+            get_class != total_calls || created != total_calls ||
+            deleted != total_calls || is_same < total_calls ||
+            is_same > 2 * total_calls) {
+            std::cerr << "scenario D2 PIC gate failed\n";
             return 1;
         }
     }

@@ -10,7 +10,7 @@
 - **输出**：
   - 改写并重算校验和的源 `classes*.dex`；
   - 作为 `classes{N+1}.dex` 追加的预编译桥接包 `vmp-bridge.dex`；
-  - 符合 `protocol/shld_spec.toml` 规范的 3 个明文载荷节区（`SEC_VMP_ISA`、`SEC_VMP_POOLS`、`SEC_VMP_METHODS`），交由 `shield-core`（`shld` / `crypto` 模块）完成 ChaCha20-Poly1305 AEAD 封装；
+  - 符合 `protocol/shld_spec.toml` 规范的明文载荷节区（`SEC_VMP_ISA`、`SEC_VMP_POOLS`、`SEC_VMP_METHODS`，及可选 `SEC_VMP_DISPATCH`），交由 `shield-core`（`shld` / `crypto` 模块）完成 ChaCha20-Poly1305 AEAD 封装；
   - 可观测性产物 `vmp-mapping.txt` 与 `report.json` 明细。
 
 ```text
@@ -267,7 +267,7 @@ return-object v0
 
 ## 7. `SHLD` 容器 VMP 节区二进制格式与运行时契约
 
-以下 3 个明文节区均采用 Little-Endian 字节序、头部与定长数组按 4 字节对齐，供设备端在 ChaCha20-Poly1305 AEAD 解密认证后直接零拷贝寻址。
+以下明文节区均采用 Little-Endian 字节序、头部与定长数组按 4 字节对齐，供设备端在 ChaCha20-Poly1305 AEAD 解密认证后直接零拷贝寻址。
 
 ### 7.1 `0x0001 SEC_VMP_ISA`（256 字节置换表）
 
@@ -300,7 +300,8 @@ return-object v0
 |  owner_type_idx(u32) | name_str_idx(u32) | desc_str_idx(u32)          |
 |  param_kinds_rel_off(u32) : 相对 param_kinds_off 的 u8[param_count]    |
 |  flags(u16) [bit0: is_static, bit1: is_ctor, bit2: is_interface]      |
-|  ret_kind(u8) | param_count(u8) | reserved(u32)                       |
+|  ret_kind(u8) | param_count(u8) | reserved(u16)                       |
+|  dispatch_idx_plus_1(u32) : SEC_VMP_DISPATCH 切片下标 + 1，0 = 无切片 |
 +-----------------------------------------------------------------------+
 | ParamKinds Blob (u8 数组，尾部 4 字节对齐填充)                          |
 +-----------------------------------------------------------------------+
@@ -332,7 +333,8 @@ return-object v0
 |  registers_size(u16)      : 虚拟寄存器槽位数（不超过 240）              |
 |  ins_size(u16)            : Dalvik 原始入参槽位数（含 this 与宽槽位）   |
 |  try_count(u16)           : 本方法 TryEntry 条数                       |
-|  flags(u16)               : bit0=is_static, bit1=has_string_uninit    |
+|  flags(u16)               : bit0=is_static, bit1=has_string_uninit,   |
+|                            bit2=is_synchronized                       |
 |  ret_kind(u8) | param_count(u8) | reserved(u16)                       |
 +-----------------------------------------------------------------------+
 | MethodParamKinds Blob (u8 数组，尾部 4 字节对齐填充)                    |
@@ -347,12 +349,44 @@ return-object v0
 +-----------------------------------------------------------------------+
 ```
 
-### 7.4 设备端解释器对接不变量（C++17 侧边界）
+### 7.4 `0x0004 SEC_VMP_DISPATCH`（可选闭世界分派表）
+
+主机端跨全部 MultiDex 构建类层次索引，按池方法引用去重发射切片；
+无受保护目标的引用不占切片（`dispatch_idx_plus_1 = 0`）。段布局：
+
+```text
++-----------------------------------------------------------------------+
+| DispatchHeader (16 bytes)                                             |
+|  slice_count(u32) | slices_off(u32) | entry_count(u32) | entries_off(u32)
++-----------------------------------------------------------------------+
+| DispatchSlice[slice_count] (16 bytes each)                            |
+|  exact_owner_vmp_id(u32) : static/direct/super 精确目标，              |
+|                            0xFFFF_FFFF = 无（接口引用常见）            |
+|  entries_start(u32) | entries_count(u32)                              |
+|  flags(u16) [bit0: monomorphic_final] | reserved(u16) = 0             |
++-----------------------------------------------------------------------+
+| DispatchEntry[entry_count] (8 bytes each)                             |
+|  receiver_type_idx(u32) : TypePool 下标，切片内严格升序                |
+|  target_vmp_id(u32)                                                   |
++-----------------------------------------------------------------------+
+```
+
+- 精确目标按引用 owner 沿超类链解析；虚/接口条目只收录解析实现为
+  受保护方法的具体接收者类，未虚拟化的重写刻意缺席，运行时回退
+  JNI 虚分派；接口默认方法取最具体候选，歧义时不入表。
+- 单态 final（owner 类或解析方法为 `ACC_FINAL` 且有精确目标）只记
+  标记、不发射条目，虚调用直达精确目标。
+- 设备端加载时校验偏移、保留字段、flags 子集、条目升序与全部
+  下标范围；池引用指向不存在的切片（或无段却有引用）整包拒绝。
+  无此段的旧载荷照常加载。
+
+### 7.5 设备端解释器对接不变量（C++17 侧边界）
 
 - **并发懒缓存**：`TypePool`（`jclass` GlobalRef）、`FieldPool`（`jfieldID`）与 `MethodRefPool`（`jmethodID`）按数组下标懒加载，采用原子槽位与一次性解析锁保证多线程安全；类查找统一经由 `nativeInit` 缓存的 `appClassLoader`，规避原生后台线程 `FindClass` 失败。
 - **invoke 解析类**：`invoke-virtual`/`invoke-interface`/`invoke-static`/`invoke-direct` 按 method ref 的 owner 类解析（`GetMethodID`/`GetStaticMethodID`），`invoke-direct` 再以 owner 类 `CallNonvirtual*MethodA`。`invoke-super` 例外：DEX 的 super 分派自执行方法定义类的父类起查找最近实现，不得按 owner 解析——owner 可能命名具体实现之上的抽象祖先（引用重绑定），`GetMethodID` 在其上返回抽象声明，`CallNonvirtual` 将抛 `AbstractMethodError`。运行时以 `declaring_class_idx` 锚定定义类、取其父类解析并 `CallNonvirtual`；owner 为接口时（`Interface.super.m()`，以 `Class.isInterface` 判定）仍按 owner 解析。严禁 `GetObjectClass(this)` 虚分派。字段解析按 field ref owner 类，`const-class`/`check-cast`/`instanceof` 按 type 索引解析。
 - **显式空指针保护与异常流**：对字段、数组与实例调用前必须显式判空并主动抛 `NullPointerException`（防止 CheckJNI abort）；每次可能抛异常的 JNI 调用后统一执行 `ExceptionCheck` → `ExceptionOccurred` → `ExceptionClear` 并按 `TryEntry` 声明顺序线性匹配。
 - **LocalRef 确定性回收**：每个引用槽维护别名计数，在槽位覆写、指令临时对象销毁及帧退出时精准 `DeleteLocalRef`，防止长循环触发 JNI LocalRef 表溢出。
+- **VMP→VMP 直调**：invoke 带分派切片时先按 opcode 尝试直调——static/direct/super 用精确目标，virtual/interface 用单态标记或 2 槽线程本地 PIC（键含 program id、切片下标、ClassLoader 代际；回退结果缓存）；未命中条目、目标元信息与池签名不一致、构造器与空接收者一律回退既有 JNI 路径。严禁按池条目 flags 分派（同一条目可被多种 invoke 形态共享）。参数以借用方式传子帧（不增删 LocalRef），标量按声明种类规范化；静态直调以原子位图保证 `<clinit>` 仅首次经 JNI 解析触发；`MethodMeta.flags` bit2 的 synchronized 目标在子帧持锁（实例锁为接收者、静态锁为声明类），正常与异常退出均释放；子帧未捕获异常回传父帧 try 表路由，不经 `Throw`。直调深度上限 128。
 
 ## 8. 可观测性输出与验证标准
 
@@ -376,6 +410,6 @@ return-object v0
 4. **ART 真机 Verifier 与 Stub 全覆盖门禁**：覆盖全部 10 种返回类型、静态与实例方法、无参/超 8 参/超 16 参方法、`synchronized` 方法及高寄存器号方法；除 `dexdump -c` 外，必须安装至真机执行 `adb shell cmd package compile -m verify -f <pkg>` 拉起 `dex2oat` 全量跑通 ART Verifier，确保零 `VerifyError`。
 5. **跨语言 Golden 与等价性回归**：在 `protocol/golden/` 固化边界向量（`INT32_MIN / -1`、浮点饱和转换、`switch`、数组填充、`new-instance String`、`invoke-super` 多态继承、嵌套 `try-catch-finally`），确保 Rust 序列化输出与 C++17 宿主机解码逐字段一致，且加固前后在 API 24 与 Android 15/16（16 KB 页设备）上的 `androidTest` 返回值、副作用与抛出异常类型完全一致。
 
-### 7.5 指令操作数编码（`shld_emit.rs`）
+### 7.6 指令操作数编码（`shld_emit.rs`）
 
 小端序，寄存器为 `u8`（`registers_size <= 240`）。M1.1 切片编码保持不变（`MOVE_32 dst src`、`CONST_32 dst i32`、`GOTO i32` 相对指令首字节、`IF_I32 lhs rhs cond i32`、`IF_I32Z src cond i32`、`ADD_I32 dst lhs rhs`）；其余指令同构：寄存器操作数在前，其后 `u8` 子码/`value_kind`，再 `u32` 池索引或立即数。`SWITCH` 为 `src u32_count (key i32, rel i32)* default_rel i32`（case 按 key 升序）；调用类为 `pool_idx u32 argc u8 argv[argc] u8`；`BIN_I32_IMM` 为 `dst reg imm i32 bin_op u8 imm_side u8`（0=立即数为右操作数，1=左操作数，承载 `rsub`）；`FILL_ARRAY` 为 `array width u16 byte_len u32 data`；数组访问为 `value_kind u8` 前置后接三寄存器；字段访问为寄存器后接 `field_idx u32 value_kind u8`（`SGET`/`SPUT` 共 7 字节，`IGET`/`IPUT` 多一个对象寄存器共 8 字节；设备端解释器指令长度必须与主机端发射逐指令一致，长度差一字节即 pc 错位，后续字节被误读为操作码）。数组操作码不区分 int/float、long/double 元素类型，`value_kind` 分别记 `INT`/`LONG`（宽度与位模式相同，窄类型 bool/byte/char/short 精确）。
