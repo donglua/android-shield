@@ -3,7 +3,10 @@
 `com.shield.rt.VmpRuntime` is the Java side of the bridge contract
 defined in `docs/shield-dex.md` section 6.1, with names shared by
 all endpoints originating in `protocol/shld_spec.toml`. Generated
-stubs dispatch to its ten typed native `exec*` entry points; the
+stubs dispatch to its nine unboxed native `exec*` entry points
+(three parameter tiers by three return channels; scalar arguments
+travel as raw `long` bit patterns, with no boxing allocation on
+the register tiers); the
 static initializer loads `libshield.so` and calls
 `nativeInit(ClassLoader)`, which caches the application class
 loader and loads the `assets/shield.dat` payload. When the native

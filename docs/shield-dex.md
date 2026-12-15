@@ -49,12 +49,12 @@ crates/shield-dex/src/
 | **map 段连续性** | `map_list` 每个段的全部条目必须在文件内形成一段连续区间：ART 校验器自段偏移起逐条顺序走读，段间交错（如 `annotation_set_ref_list` 与 `annotations_directory_item` 按类交替、`debug_info_item` 与 `code_item` 按方法交替）会使走读错位并拒绝整个 DEX | `writer.rs` 按段分批写出：全部 ref list 一段、全部 directory 一段、全部 debug item 一段、全部 code item 一段，其余段同理 |
 | **段边界对齐** | `code_item`、`type_list`、`annotation_set_item`、`annotation_set_ref_list`、`annotations_directory_item`、`call_site_ids`、`method_handles` 必须 4 字节对齐；`string_data_item`、`class_data_item`、`debug_info_item`、`annotation_item`、`encoded_array_item` 为 1 字节对齐 | `writer.rs` 按段类型统一补齐 `0x00` 对齐填充 |
 | **`code_item.tries` 对齐** | 当 `tries_size` 大于 `0` 且 `insns_size` 为奇数时，`insns[]` 与 `tries[]` 之间必须插入 2 字节 `0x0000` padding | 根据 `(insns_size & 1) != 0` 自动补齐 |
-| **64K 索引容量与 `21c` 约束** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不超过 `65535`；同时 `string_ids` 重排后不得导致任意未修改方法内 `21c` 格式 `const-string` 的目标索引达到或超过 `65536` | Pass 1 按目标 DEX 实际待保护方法所需的 `exec*`/装箱入口精确预检（只注入用到的桥接符号，已有引用去重共享），超限时跳过该 DEX 并在 `report.json` 告警中给出溢出表与计数；emit 前再以真实重映射预检兜底（含 `21c` 约束）；预检溢出时先回收虚拟化后无引用的字符串（仅被待虚拟化方法代码引用的字符串随 Stub 替换失去引用、其值由 payload 携带，删除后保留方法的 `const-string` 索引整体下移）并重试一次，仍溢出才整 DEX 跳过、其余 DEX 继续，不整包失败 |
+| **64K 索引容量与 `21c` 约束** | `type_ids`、`proto_ids`、`field_ids`、`method_ids` 各自不超过 `65535`；同时 `string_ids` 重排后不得导致任意未修改方法内 `21c` 格式 `const-string` 的目标索引达到或超过 `65536` | Pass 1 按目标 DEX 实际待保护方法所需的 `exec*`/位转换入口精确预检（只注入用到的桥接符号，已有引用去重共享），超限时跳过该 DEX 并在 `report.json` 告警中给出溢出表与计数；emit 前再以真实重映射预检兜底（含 `21c` 约束）；预检溢出时先回收虚拟化后无引用的字符串（仅被待虚拟化方法代码引用的字符串随 Stub 替换失去引用、其值由 payload 携带，删除后保留方法的 `const-string` 索引整体下移）并重试一次，仍溢出才整 DEX 跳过、其余 DEX 继续，不整包失败 |
 | **DEX v39+ 隐藏 API 段** | `TYPE_HIDDENAPI_CLASS_DATA_ITEM (0xF000)` 内部标志位顺序与 `class_data_item` 的字段/方法顺序严格绑定 | 一期不重排：检测到 `0xF000`（或任何未建模的 map section、标识符字符串含未配对代理）时整 DEX 安全降级跳过并在报告中记 `UNSUPPORTED_DEX_FEATURE`，避免标志位错位或段被静默丢弃 |
 
 ## 3. 全 DEX 索引重映射清单（`remap.rs`）
 
-向源 DEX 注入 `com.shield.rt.VmpRuntime` 符号（及原 DEX 尚未引用的基本类型装箱方法，如 `Integer.valueOf`）会触发 ID 表重新排序。`RemapTable` 必须对以下 **10 类含索引结构** 完整执行重映射：
+向源 DEX 注入 `com.shield.rt.VmpRuntime` 符号（及原 DEX 尚未引用的 `Float`/`Double` 位转换方法与 `[J`、`[Ljava/lang/Object;` 类型）会触发 ID 表重新排序。`RemapTable` 必须对以下 **10 类含索引结构** 完整执行重映射：
 
 1. **`type_ids`**：`descriptor_idx`（`string`）。
 2. **`proto_ids`**：`shorty_idx`（`string`）、`return_type_idx`（`type`）、`parameters_type_list`（`type[]`）。
@@ -184,9 +184,17 @@ Dalvik 对 `const/4 vA, 0` 与 `if-eq`/`if-eqz` 不区分标量与引用，而 J
 
 ### 6.1 桥接类统一契约（`vmp-bridge.dex`）
 
-预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`。桥接类名与方法签名统一定义于 `protocol/shld_spec.toml`（默认 `com.shield.rt.VmpRuntime`，强加固模式支持随机化类名），供 `vmp-bridge.dex`、`shield-dex` 与 `runtime-native` 的 `RegisterNatives` 三端共享。
+预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`。桥接类名统一定义于 `protocol/shld_spec.toml`（默认 `com.shield.rt.VmpRuntime`，强加固模式支持随机化类名），供 `vmp-bridge.dex`、`shield-dex` 与 `runtime-native` 的 `RegisterNatives` 三端共享。Native ABI 标记为 `shield-native-abi-10`，`protect` 拒绝注入不带该标记的预编译 `libshield.so`。
 
-独立传入 `Object thiz` 与 `Object[] args`，使无参实例方法无需分配 `Object[]` 即可完成转发，同时提供 10 个精确返回类型入口以满足 ART 窄整数类型校验：
+标量参数以原始 `long` 位模式免装箱传递（`float` 位模式占低 32 位，经 `Float.floatToRawIntBits` / `Double.doubleToRawLongBits` 转换，保留 NaN 载荷与符号零），引用参数直接传递。按参数形态分三档、按返回通道分三类（`V` = `void`、`J` = 全部标量返回的规范化 `long` 位模式、`L` = 引用），共 9 个入口：
+
+| 档位 | 适用条件 | 入口 | 工作寄存器 | `outs_size` | 调用指令 |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| Tier 0 | 无参数 | `exec0{V,J,L}(int id, Object thiz)` | 2 | 2 | `invoke-static`（`35c`） |
+| Tier 1 | 标量 ≤ 4 且引用 ≤ 2 | `execFast{V,J,L}(int id, Object thiz, long s0..s3, Object r0, Object r1)` | 12 | 12 | `invoke-static/range {v0..v11}`（`3rc`） |
+| Tier 2 | 标量 > 4 或引用 > 2 | `execArr{V,J,L}(int id, Object thiz, long[] scalars, Object[] refs)` | 7 | 4 | `invoke-static`（`35c`） |
+
+Tier 0 与 Tier 1 全程零 Java 堆分配；Tier 2 按需分配数组，某类参数为空时对应数组传 `null`。完整契约注入 13 个方法（9 个 `exec*` + 4 个 `Float`/`Double` 位转换）与 5 个类型（`VmpRuntime`、`[J`、`[Ljava/lang/Object;`、`Ljava/lang/Float;`、`Ljava/lang/Double;`）；实际注入按每个 DEX 内待保护方法的签名逐方法选择档位，只注入被引用的子集。
 
 ```java
 package com.shield.rt;
@@ -202,64 +210,60 @@ public final class VmpRuntime {
     // 供 Native 在 Split APK 或 assets 被外部工具误压缩为 DEFLATED 时回调兜底
     private static byte[] readPayloadFallback() { /* getResourceAsStream("assets/shield.dat") */ }
 
-    public static native void    execVoid   (int methodId, Object thiz, Object[] args);
-    public static native boolean execBoolean(int methodId, Object thiz, Object[] args);
-    public static native byte    execByte   (int methodId, Object thiz, Object[] args);
-    public static native char    execChar   (int methodId, Object thiz, Object[] args);
-    public static native short   execShort  (int methodId, Object thiz, Object[] args);
-    public static native int     execInt    (int methodId, Object thiz, Object[] args);
-    public static native long    execLong   (int methodId, Object thiz, Object[] args);
-    public static native float   execFloat  (int methodId, Object thiz, Object[] args);
-    public static native double  execDouble (int methodId, Object thiz, Object[] args);
-    public static native Object  execObject (int methodId, Object thiz, Object[] args);
+    public static native void   exec0V   (int methodId, Object thiz);
+    public static native long   exec0J   (int methodId, Object thiz);
+    public static native Object exec0L   (int methodId, Object thiz);
+    public static native void   execFastV(int methodId, Object thiz,
+                                          long s0, long s1, long s2, long s3,
+                                          Object r0, Object r1);
+    public static native long   execFastJ(int methodId, Object thiz,
+                                          long s0, long s1, long s2, long s3,
+                                          Object r0, Object r1);
+    public static native Object execFastL(int methodId, Object thiz,
+                                          long s0, long s1, long s2, long s3,
+                                          Object r0, Object r1);
+    public static native void   execArrV (int methodId, Object thiz,
+                                          long[] scalars, Object[] refs);
+    public static native long   execArrJ (int methodId, Object thiz,
+                                          long[] scalars, Object[] refs);
+    public static native Object execArrL (int methodId, Object thiz,
+                                          long[] scalars, Object[] refs);
 }
 ```
 
-### 6.2 低区寄存器防越界布局
+Native 侧入口（`execute_jni_fast` / `execute_jni_arrays`）按 `MethodMeta` 的参数种类顺序分别推进标量流与引用流装帧：标量入参按声明种类规范化（`boolean` 取 `& 1`、窄整数符号/零扩展、`float` 取低 32 位），标量返回在 `jlong` 通道同样规范化后由 Stub 再窄化。Tier 2 的标量数组以单次 `GetLongArrayRegion` 批量拷贝（≤ 32 个标量用栈缓冲），引用逐个 `GetObjectArrayElement`；不做数组长度预读，短数组由 JNI 边界异常暴露。寄存器入口收到超出其槽位容量的方法时以 `kInvalidArgument` 失败关闭。
 
-原方法签名、类归属、访问标志（含 `ACC_SYNCHRONIZED`）及注解全部保持不变，仅替换 `code_item`。设原方法入参占用 `ins_size` 个寄存器（实例方法含 `this`，`J`/`D` 占 2 槽位），Stub 固定配置 `registers_size = 6 + ins_size`、`outs_size = 3`、`tries_size = 0`、`debug_info_off = 0`：
+### 6.2 Stub 寄存器布局
 
-- `v0`：`int method_id`
-- `v1`：`Object thiz`（静态方法执行 `const/4 v1, 0`；实例方法执行 `move-object/from16 v1, p0`）
-- `v2`：`Object[] args`（无业务参数时执行 `const/4 v2, 0` 免堆分配；否则新建 `Object[arg_count]`）
-- `v3`：数组长度与当前写入下标。编码分段规则：`0..7` 使用 `const/4 v3, imm`（`11n` 有符号 4-bit 合法范围），`8..32767` 必须切换为 `const/16 v3, imm`（`21s`），防止参数达到 8 个及以上时出现符号溢出
-- `v4, v5`：装箱暂存寄存器（恒小于 `16`，确保所有 `35c` 格式 `invoke-static` 仅使用合法 4-bit 寄存器号 `v0..v15`，即使原方法参数总数超过 `16` 也不越界）
-- `p0 .. p{ins_size - 1}`：位于高区 `v6 .. v{6 + ins_size - 1}`
+原方法签名、类归属、访问标志（含 `ACC_SYNCHRONIZED`）及注解全部保持不变，仅替换 `code_item`（`tries_size = 0`、`debug_info_off = 0`）。设原方法入参占用 `ins_size` 个寄存器（实例方法含 `this`，`J`/`D` 占 2 槽位），工作寄存器位于低区、原入参位于 `vW .. v(W + ins_size - 1)`（`W` 为档位工作寄存器数），使所有 `35c` 操作数恒在 4-bit 寄存器范围：
 
-### 6.3 生成字节码示例与返回分发
+- **Tier 0（`W = 2`）**：`v0` = `method_id`（`const` `31i`）；`v1` = `thiz`（静态方法 `const/4 v1, 0`，实例方法 `move-object/from16 v1, v2`）。
+- **Tier 1（`W = 12`）**：`v0` = `method_id`，`v1` = `thiz` 或 `null`；标量槽 `s0..s3` 依次占 `v2..v3`、`v4..v5`、`v6..v7`、`v8..v9`，引用槽 `r0..r1` 占 `v10`、`v11`。打包规则按声明顺序分别推进标量/引用下标：`Z/B/C/S/I` 先 `move/from16` 再 `int-to-long`；`J` 用 `move-wide/from16`；`F` 经 `floatToRawIntBits` 后 `int-to-long`；`D` 经 `doubleToRawLongBits`；引用用 `move-object/from16`。未用标量槽写 `const-wide/16 0`、未用引用槽写 `const/4 0`，保证 ART 校验器定值检查通过。
+- **Tier 2（`W = 7`）**：`v0` = `method_id`，`v1` = `thiz` 或 `null`，`v2` = `long[] scalars` 或 `null`，`v3` = `Object[] refs` 或 `null`，`v4..v5` 为打包暂存对，`v6` 为数组长度/下标（长度用 `const/16`，下标 `0..7` 用 `const/4`、`8` 及以上用 `const/16`，防止 4-bit 有符号立即数溢出）。标量经暂存对打包后 `aput-wide v4, v2, v6`，引用 `aput-object v4, v3, v6`。
 
-以实例方法 `public String sign(int a, long b, String c)`（`ins_size = 5`，`p0=this`、`p1=a`、`p2..p3=b`、`p4=c`）为例：
+### 6.3 返回解码
+
+- **`V` 通道**：`return-void`。
+- **`L` 通道**：`move-result-object v0`；返回描述符不是 `Ljava/lang/Object;` 时紧跟 `check-cast v0, <ReturnType>`，随后 `return-object v0`。
+- **`J` 通道**：`move-result-wide v0` 后按返回种类解码——`J` 直接 `return-wide v0`；`D` 经 `Double.longBitsToDouble`；`I` 经 `long-to-int`；`F` 经 `long-to-int` + `Float.intBitsToFloat`；`Z` 经 `long-to-int` + `and-int/lit8 v0, v0, 1`；`B/C/S` 经 `long-to-int` + `int-to-byte/char/short`。显式窄化保证各版本 ART 校验器无需类型放宽即可通过，并保留原始符号/零扩展语义。
+
+以实例方法 `public String sign(int a, long b, String c)`（2 标量 + 1 引用，Tier 1，`ins_size = 5`）为例：
 
 ```text
 const v0, <METHOD_ID>
 move-object/from16 v1, p0
-const/4 v3, 3               ; 若 arg_count >= 8 则改为 const/16 v3, <arg_count>
-new-array v2, v3, [Ljava/lang/Object;
-
-move/from16 v4, p1
-invoke-static {v4}, Ljava/lang/Integer;->valueOf(I)Ljava/lang/Integer;
-move-result-object v4
-const/4 v3, 0
-aput-object v4, v2, v3
-
-move-wide/from16 v4, p2
-invoke-static {v4, v5}, Ljava/lang/Long;->valueOf(J)Ljava/lang/Long;
-move-result-object v4
-const/4 v3, 1
-aput-object v4, v2, v3
-
-move-object/from16 v4, p4
-const/4 v3, 2               ; 若 index >= 8 则改为 const/16 v3, <index>
-aput-object v4, v2, v3
-
-invoke-static {v0, v1, v2}, Lcom/shield/rt/VmpRuntime;->execObject(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;
+move/from16 v2, p1
+int-to-long v2, v2              ; s0 = a
+move-wide/from16 v4, p2         ; s1 = b
+const-wide/16 v6, 0             ; s2 未用
+const-wide/16 v8, 0             ; s3 未用
+move-object/from16 v10, p4      ; r0 = c
+const/4 v11, 0                  ; r1 未用
+invoke-static/range {v0 .. v11}, Lcom/shield/rt/VmpRuntime;->execFastL(ILjava/lang/Object;JJJJLjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
 move-result-object v0
 check-cast v0, Ljava/lang/String;
 return-object v0
 ```
-
-- **基本类型与 `void` 返回**：分别调用 `execVoid` / `execBoolean .. execDouble`，直接 `return-void` / `return` / `return-wide`，避免装箱拆箱。
-- **引用与数组返回**：调用 `execObject` 后，除返回类型本身为 `Ljava/lang/Object;` 外，**必须紧跟 `check-cast v0, <ReturnType>`**，确保通过 ART 字节码验证器的返回类型检查。
 
 ## 7. `SHLD` 容器 VMP 节区二进制格式与运行时契约
 
