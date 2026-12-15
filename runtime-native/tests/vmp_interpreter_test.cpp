@@ -2936,6 +2936,226 @@ int test_float_double_bit_patterns() {
 }
 
 
+
+// Recursion re-entry state for the depth-guard test: the mock
+// CallStaticIntMethodA is a plain function pointer, so the
+// interpreter/program travel through these globals.
+shield::VmpInterpreter* g_recurse_interp = nullptr;
+shield::container::VmpProgram* g_recurse_prog = nullptr;
+int g_recurse_calls = 0;
+
+int test_ref_slot_array_cache_and_depth_guard() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+
+    // int[64] created in-method, then 100 iterations of
+    // MOVE_OBJ + ARRAY_LEN + AGET + APUT through the moved
+    // register. The RefSlot cache must make the whole loop
+    // free of NewLocalRef / GetArrayLength / IsInstanceOf.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        // v0 array, v1 moved, v2 len, v3 index, v4 value,
+        // v5 counter, v6 const 64
+        push_const32(code, 6, 64);
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.push_back(0); code.push_back(6);
+        push_u32_le(code, 0);  // type 0: [I
+        push_const32(code, 3, 0);
+        push_const32(code, 5, 100);
+        const std::size_t loop_pc = code.size();
+        code.push_back(shld::opcode::MOVE_OBJ);
+        code.insert(code.end(), {1, 0});
+        code.push_back(shld::opcode::ARRAY_LEN);
+        code.insert(code.end(), {2, 1});
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::INT, 4, 1, 3});
+        code.push_back(shld::opcode::BIN_I32_IMM);
+        code.insert(code.end(), {4, 4});
+        push_i32_le(code, 1);
+        code.insert(code.end(), {shld::bin_op::ADD, 0});
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::INT, 4, 1, 3});
+        code.push_back(shld::opcode::BIN_I32_IMM);
+        code.insert(code.end(), {3, 3});
+        push_i32_le(code, 1);
+        code.insert(code.end(), {shld::bin_op::ADD, 0});
+        code.push_back(shld::opcode::BIN_I32_IMM);
+        code.insert(code.end(), {3, 3});
+        push_i32_le(code, 63);
+        code.insert(code.end(), {shld::bin_op::AND, 0});
+        code.push_back(shld::opcode::BIN_I32_IMM);
+        code.insert(code.end(), {5, 5});
+        push_i32_le(code, 1);
+        code.insert(code.end(), {shld::bin_op::SUB, 0});
+        code.push_back(shld::opcode::IF_I32Z);
+        code.push_back(5);
+        code.push_back(shld::branch_condition::EQ);
+        const std::size_t if_rel_pos = code.size();
+        push_i32_le(code, 0);  // patched to RETURN_OBJ below
+        code.push_back(shld::opcode::GOTO);
+        push_i32_le(code, static_cast<std::int32_t>(loop_pc) -
+                              static_cast<std::int32_t>(code.size() - 1));
+        const std::size_t ret_pc = code.size();
+        // Drop the moved alias so the array slot is exclusively
+        // owned and RETURN_OBJ transfers it with no JNI call.
+        code.push_back(shld::opcode::CONST_NULL);
+        code.push_back(1);
+        code.push_back(shld::opcode::RETURN_OBJ);
+        code.push_back(0);
+        const std::int32_t if_rel =
+            static_cast<std::int32_t>(ret_pc) -
+            static_cast<std::int32_t>(if_rel_pos - 3);
+        for (int i = 0; i < 4; ++i) {
+            code[if_rel_pos + i] =
+                static_cast<std::uint8_t>((if_rel >> (8 * i)) & 0xff);
+        }
+        auto prog = make_single_method_program(7, 0, code, false);
+        prog.methods.methods[0].ret_kind = shld::value_kind::OBJ;
+        PoolBuilder pool(prog);
+        pool.type("[I", "[I");
+        pool.finish();
+
+        const std::size_t created0 = jni.state.total_local_refs_created;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.obj_value != nullptr);
+        // Only NEW_ARRAY minted a local reference; MOVE_OBJ and
+        // RETURN_OBJ transferred/shared the slot for free.
+        CHECK(jni.state.total_local_refs_created - created0 == 1);
+        CHECK(jni.state.get_array_length_calls == 0);
+        CHECK(jni.state.is_instance_of_calls == 0);
+        jni.env.DeleteLocalRef(res.obj_value);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // Externally supplied int[] parameter: length and component
+    // kind are probed exactly once, then cached in the slot
+    // shared by MOVE_OBJ.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        // v0 moved, v1 len, v2 index, v3 value, v4 counter,
+        // v5 array parameter (ins_size 1, static)
+        code.push_back(shld::opcode::MOVE_OBJ);
+        code.insert(code.end(), {0, 5});
+        push_const32(code, 2, 0);
+        push_const32(code, 4, 100);
+        const std::size_t loop_pc = code.size();
+        code.push_back(shld::opcode::ARRAY_LEN);
+        code.insert(code.end(), {1, 0});
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::INT, 3, 0, 2});
+        code.push_back(shld::opcode::BIN_I32_IMM);
+        code.insert(code.end(), {3, 3});
+        push_i32_le(code, 1);
+        code.insert(code.end(), {shld::bin_op::ADD, 0});
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::INT, 3, 0, 2});
+        code.push_back(shld::opcode::BIN_I32_IMM);
+        code.insert(code.end(), {2, 2});
+        push_i32_le(code, 1);
+        code.insert(code.end(), {shld::bin_op::ADD, 0});
+        code.push_back(shld::opcode::BIN_I32_IMM);
+        code.insert(code.end(), {2, 2});
+        push_i32_le(code, 63);
+        code.insert(code.end(), {shld::bin_op::AND, 0});
+        code.push_back(shld::opcode::BIN_I32_IMM);
+        code.insert(code.end(), {4, 4});
+        push_i32_le(code, 1);
+        code.insert(code.end(), {shld::bin_op::SUB, 0});
+        code.push_back(shld::opcode::IF_I32Z);
+        code.push_back(4);
+        code.push_back(shld::branch_condition::EQ);
+        const std::size_t if_rel_pos = code.size();
+        push_i32_le(code, 0);
+        code.push_back(shld::opcode::GOTO);
+        push_i32_le(code, static_cast<std::int32_t>(loop_pc) -
+                              static_cast<std::int32_t>(code.size() - 1));
+        const std::size_t ret_pc = code.size();
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(1);
+        const std::int32_t if_rel =
+            static_cast<std::int32_t>(ret_pc) -
+            static_cast<std::int32_t>(if_rel_pos - 3);
+        for (int i = 0; i < 4; ++i) {
+            code[if_rel_pos + i] =
+                static_cast<std::uint8_t>((if_rel >> (8 * i)) & 0xff);
+        }
+        auto prog = make_single_method_program(6, 1, code, false);
+        prog.methods.methods[0].param_count = 1;
+        prog.methods.param_kinds = {shld::value_kind::OBJ};
+        PoolBuilder pool(prog);
+        pool.type("[I", "[I");
+        pool.finish();
+
+        jobject array = jni.jni_table.NewIntArray(&jni.env, 64);
+        jobjectArray args = jni.make_object_array({array});
+        // Warm the process-wide [F class resolution cache so the
+        // measured run counts only per-frame probing.
+        CHECK(interp.execute_jni(&jni.env, prog, 0, nullptr, args, res) ==
+              shield::Status::kOk);
+        const std::size_t created0 = jni.state.total_local_refs_created;
+        const std::size_t len0 = jni.state.get_array_length_calls;
+        const std::size_t inst0 = jni.state.is_instance_of_calls;
+        CHECK(interp.execute_jni(&jni.env, prog, 0, nullptr, args, res) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 64);
+        // One probe of the parameter array (plus the entry
+        // path's argument-array length check), then cached.
+        CHECK(jni.state.get_array_length_calls - len0 == 2);
+        CHECK(jni.state.is_instance_of_calls - inst0 == 1);
+        // Only the argument element reference was minted.
+        CHECK(jni.state.total_local_refs_created - created0 == 1);
+        jni.env.DeleteLocalRef(array);
+        CHECK(jni.state.live_local_refs == 0);
+    }
+
+    // VMP -> Java -> VMP recursion: the 129th frame raises
+    // StackOverflowError; 128 frames run normally.
+    {
+        shield::testing::MockJniHarness jni;
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::INVOKE_STATIC);
+        push_u32_le(code, 0);  // pool method 0
+        code.push_back(0);     // argc
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_single_method_program(1, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t owner = pool.type("Lx/A;", "x/A");
+        pool.method(owner, "recurse", "()I", 0x0001,
+                    shld::value_kind::INT, {});
+        pool.finish();
+
+        g_recurse_interp = &interp;
+        g_recurse_prog = &prog;
+        g_recurse_calls = 0;
+        jni.jni_table.CallStaticIntMethodA =
+            [](JNIEnv* env, jclass, jmethodID, const jvalue*) -> jint {
+            ++g_recurse_calls;
+            shield::ExecuteResult inner;
+            const shield::Status st = g_recurse_interp->execute_jni(
+                env, *g_recurse_prog, 0, nullptr, nullptr, inner);
+            return st == shield::Status::kOk ? inner.i32_value : 0;
+        };
+        const std::size_t live0 = jni.state.live_local_refs;
+        CHECK(interp.execute_jni(&jni.env, prog, 0, nullptr, nullptr,
+                                 res) == shield::Status::kJniException);
+        CHECK(g_recurse_calls ==
+              static_cast<int>(shield::kMaxVmpCallDepth));
+        CHECK(jni.state.last_thrown_class ==
+              "java/lang/StackOverflowError");
+        jni.env.ExceptionClear();
+        CHECK(jni.state.live_local_refs == live0);
+        g_recurse_interp = nullptr;
+        g_recurse_prog = nullptr;
+    }
+    return 0;
+}
+
 int test_frame_arena_stability_and_ref_slots() {
     auto& arena = shield::runtime::VmpFrameArena::thread_local_instance();
     const auto cp0 = arena.checkpoint();
@@ -2983,6 +3203,9 @@ int test_frame_arena_stability_and_ref_slots() {
 
 int main() {
     if (test_frame_arena_stability_and_ref_slots() != 0) {
+        return 1;
+    }
+    if (test_ref_slot_array_cache_and_depth_guard() != 0) {
         return 1;
     }
     if (test_wrapping_arithmetic_and_conditions() != 0) {

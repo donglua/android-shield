@@ -72,6 +72,12 @@ struct MockJniState {
     std::atomic<std::size_t> get_field_id_calls{0};
     std::atomic<std::size_t> get_static_field_id_calls{0};
     std::atomic<std::size_t> get_superclass_calls{0};
+    std::atomic<std::size_t> get_array_length_calls{0};
+    std::atomic<std::size_t> is_instance_of_calls{0};
+    std::atomic<std::size_t> get_object_array_element_calls{0};
+    std::atomic<std::size_t> call_object_method_calls{0};
+    std::atomic<std::size_t> get_object_class_calls{0};
+    std::atomic<std::size_t> is_same_object_calls{0};
     std::vector<std::string> registered_method_names;
     std::string last_get_method_owner;
     std::unordered_map<const void*, char> array_kinds;
@@ -185,6 +191,8 @@ inline std::string mock_superclass_name(const std::string& name) {
         {"java/lang/NegativeArraySizeException",
          "java/lang/RuntimeException"},
         {"java/lang/LinkageError", "java/lang/Error"},
+        {"java/lang/VirtualMachineError", "java/lang/Error"},
+        {"java/lang/StackOverflowError", "java/lang/VirtualMachineError"},
         {"java/lang/NoClassDefFoundError", "java/lang/LinkageError"},
         {"java/lang/ExceptionInInitializerError", "java/lang/LinkageError"},
         {"java/lang/VerifyError", "java/lang/LinkageError"},
@@ -342,6 +350,7 @@ inline void delete_local_ref(JNIEnv* /*env*/, jobject local_ref) {
 }
 
 inline jboolean is_same_object(JNIEnv* /*env*/, jobject ref1, jobject ref2) {
+    ++mock_state_slot()->is_same_object_calls;
     return ref1 == ref2 ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -381,6 +390,7 @@ inline jint call_int_method_a(JNIEnv* /*env*/, jobject obj, jmethodID method_id,
 }
 
 inline jsize get_array_length(JNIEnv* /*env*/, jarray array) {
+    ++mock_state_slot()->get_array_length_calls;
     if (array == nullptr) {
         return 0;
     }
@@ -389,6 +399,7 @@ inline jsize get_array_length(JNIEnv* /*env*/, jarray array) {
 }
 
 inline jobject get_object_array_element(JNIEnv* /*env*/, jobjectArray array, jsize index) {
+    ++mock_state_slot()->get_object_array_element_calls;
     if (array == nullptr || index < 0 ||
         static_cast<std::size_t>(index) >= static_cast<MockObjectArray*>(array)->elements.size()) {
         raise_typed("java/lang/ArrayIndexOutOfBoundsException", "");
@@ -488,6 +499,7 @@ public:
             return 0;
         };
         jni_table.IsInstanceOf = [](JNIEnv*, jobject obj, jclass cls) -> jboolean {
+            ++mock_state_slot()->is_instance_of_calls;
             if (obj == nullptr) return JNI_FALSE;
             auto* mock_cls = static_cast<MockClassObject*>(cls);
             if (mock_cls != nullptr && mock_cls->name.size() == 2 &&
@@ -510,7 +522,10 @@ public:
             }
             return JNI_TRUE;
         };
-        jni_table.GetObjectClass = [](JNIEnv* env, jobject) -> jclass { return detail::find_class(env, "java/lang/Object"); };
+        jni_table.GetObjectClass = [](JNIEnv* env, jobject) -> jclass {
+            ++mock_state_slot()->get_object_class_calls;
+            return detail::find_class(env, "java/lang/Object");
+        };
         jni_table.AllocObject = [](JNIEnv*, jclass) -> jobject { return detail::make_owned_object(); };
         jni_table.NewObjectA = [](JNIEnv*, jclass clazz, jmethodID, const jvalue*) -> jobject {
             jobject obj = detail::make_owned_object();
@@ -620,6 +635,7 @@ public:
         jni_table.CallStaticDoubleMethodA = [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jdouble { return jdouble{}; };
         jni_table.CallNonvirtualDoubleMethodA = [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) -> jdouble { return obj != nullptr ? static_cast<jdouble>(static_cast<MockIntObject*>(obj)->value) : jdouble{}; };
         jni_table.CallObjectMethodA = [](JNIEnv*, jobject obj, jmethodID method_id, const jvalue*) -> jobject {
+            ++mock_state_slot()->call_object_method_calls;
             // String.intern(): equal texts canonicalize to one
             // object, as in a real VM, so identity comparisons
             // between separately created literals hold.

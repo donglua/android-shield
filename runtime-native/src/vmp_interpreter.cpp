@@ -1,7 +1,9 @@
+#include <shield/frame_arena.hpp>
 #include <shield/resolution_cache.hpp>
 #include <shield/runtime_state.hpp>
 #include <shield/vmp_interpreter.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -28,15 +30,6 @@ inline std::int32_t read_i32_le(const std::uint8_t* p) noexcept {
 inline std::uint64_t read_u64_le(const std::uint8_t* p) noexcept {
     return static_cast<std::uint64_t>(read_u32_le(p)) |
            (static_cast<std::uint64_t>(read_u32_le(p + 4)) << 32);
-}
-
-void release_slot_ref(JNIEnv* env, VReg& reg) noexcept {
-    if (reg.is_ref && reg.ref_handle != nullptr && env != nullptr) {
-        env->DeleteLocalRef(reg.ref_handle);
-    }
-    reg.is_ref = false;
-    reg.ref_handle = nullptr;
-    reg.alias_id = 0;
 }
 
 bool eval_branch_condition(std::uint8_t condition,
@@ -272,18 +265,253 @@ std::uint64_t unary_op_full(bool is_cast, std::uint8_t sub, std::uint64_t a) noe
 
 enum class Flow { kContinue, kReturn, kFail };
 
+// Component value_kind of an array descriptor ("[I" -> INT,
+// "[Ljava/lang/String;" -> OBJ), or 0xFF when unknown.
+std::uint8_t array_component_kind(const char* desc) noexcept {
+    if (desc == nullptr || desc[0] != '[' || desc[1] == '\0') {
+        return 0xFFu;
+    }
+    switch (desc[1]) {
+        case 'Z': return shld::value_kind::BOOL;
+        case 'B': return shld::value_kind::BYTE;
+        case 'C': return shld::value_kind::CHAR;
+        case 'S': return shld::value_kind::SHORT;
+        case 'I': return shld::value_kind::INT;
+        case 'J': return shld::value_kind::LONG;
+        case 'F': return shld::value_kind::FLOAT;
+        case 'D': return shld::value_kind::DOUBLE;
+        default: return shld::value_kind::OBJ;
+    }
+}
+
+// Small-buffer list: inline storage for the common case
+// (a handful of held monitors / uninitialized-String aliases),
+// heap only on overflow.
+template <typename T, std::size_t kInlineCap>
+struct InlineList {
+    std::array<T, kInlineCap> inline_items{};
+    std::vector<T> heap_items;
+    std::size_t inline_size = 0;
+
+    std::size_t size() const noexcept {
+        return inline_size + heap_items.size();
+    }
+    bool empty() const noexcept { return size() == 0; }
+    T& operator[](std::size_t i) noexcept {
+        return i < inline_size ? inline_items[i]
+                               : heap_items[i - inline_size];
+    }
+    const T& operator[](std::size_t i) const noexcept {
+        return i < inline_size ? inline_items[i]
+                               : heap_items[i - inline_size];
+    }
+    void push_back(T value) {
+        if (inline_size < kInlineCap) {
+            inline_items[inline_size++] = value;
+        } else {
+            heap_items.push_back(value);
+        }
+    }
+    void erase(std::size_t i) {
+        if (i < inline_size) {
+            for (std::size_t j = i + 1; j < inline_size; ++j) {
+                inline_items[j - 1] = inline_items[j];
+            }
+            --inline_size;
+            if (!heap_items.empty()) {
+                inline_items[inline_size++] = heap_items.front();
+                heap_items.erase(heap_items.begin());
+            }
+        } else {
+            heap_items.erase(heap_items.begin() +
+                             static_cast<std::ptrdiff_t>(i - inline_size));
+        }
+    }
+    bool contains(T value) const noexcept {
+        for (std::size_t i = 0; i < size(); ++i) {
+            if ((*this)[i] == value) return true;
+        }
+        return false;
+    }
+    void remove_value(T value) {
+        for (std::size_t i = 0; i < size(); ++i) {
+            if ((*this)[i] == value) {
+                erase(i);
+                return;
+            }
+        }
+    }
+};
+
+// One VMP stack frame. The register file and the RefSlot table
+// are slices of the thread-local VmpFrameArena (no heap
+// allocation in steady state, parent slices stay valid across
+// nested execution); this struct is only the control block.
+// Reference ownership lives in RefSlot pins: registers, the
+// pending result, the caught exception, and held monitors each
+// hold one pin on a slot, and the JNI local reference is
+// deleted exactly when the last pin drops (never for borrowed
+// slots). Distinct live slots are bounded by the register
+// count plus pending/exception, so registers_size + 8 slots
+// always suffice.
 struct Frame {
-    std::vector<VReg> regs;
+    static constexpr std::uint16_t kNoSlot = 0xFFFFu;
+
+    runtime::VmpFrameArena::Checkpoint checkpoint{};
+    bool arena_active = false;
+    VReg* regs = nullptr;
+    std::size_t reg_count = 0;
+    runtime::RefSlot* refs = nullptr;
+    std::size_t ref_cap = 0;
+    std::uint16_t free_head = kNoSlot;
     // Pending invoke / filled-new-array result for MOVE_RESULT_*.
     std::uint64_t pending_raw = 0;
     std::uint8_t pending_kind = shld::value_kind::VOID;
     jobject pending_ref = nullptr;
+    std::uint16_t pending_slot = kNoSlot;
     bool has_pending = false;
     jobject exc_ref = nullptr;
-    std::vector<jobject> monitors;
-    std::unordered_set<std::uint32_t> uninit_strings;
+    std::uint16_t exc_slot = kNoSlot;
+    // Held monitors as RefSlot indices (one pin each).
+    InlineList<std::uint16_t, 4> monitors;
+    InlineList<std::uint32_t, 4> uninit_strings;
+    // Set from MethodMeta flags bit 1, or when an uninitialized
+    // String slot is created; gates the alias-set lookups.
+    bool has_uninit_flow = false;
     std::uint32_t next_alias = 1;
+
+    void init(std::size_t registers_size) noexcept {
+        auto& arena = runtime::VmpFrameArena::thread_local_instance();
+        checkpoint = arena.checkpoint();
+        arena_active = true;
+        reg_count = registers_size;
+        regs = arena.alloc_regs(registers_size);
+        ref_cap = registers_size + 8;
+        refs = arena.alloc_refs(ref_cap);
+        // Thread the free list through array_len of free slots.
+        free_head = kNoSlot;
+        for (std::size_t i = ref_cap; i-- > 0;) {
+            refs[i].array_len = free_head == kNoSlot
+                                    ? -1
+                                    : static_cast<std::int32_t>(free_head);
+            free_head = static_cast<std::uint16_t>(i);
+        }
+    }
+
+    // Release every pin and return the arena slices. Idempotent.
+    void finish(JNIEnv* env) noexcept {
+        if (!arena_active) return;
+        for (std::size_t i = monitors.size(); i-- > 0;) {
+            const std::uint16_t slot = monitors[i];
+            if (env != nullptr && slot != kNoSlot) {
+                env->MonitorExit(refs[slot].local_ref);
+            }
+            unpin(env, slot);
+        }
+        monitors.inline_size = 0;
+        monitors.heap_items.clear();
+        unpin(env, pending_slot);
+        pending_slot = kNoSlot;
+        pending_ref = nullptr;
+        unpin(env, exc_slot);
+        exc_slot = kNoSlot;
+        exc_ref = nullptr;
+        for (std::size_t i = 0; i < reg_count; ++i) {
+            release_reg(env, regs[i]);
+        }
+        runtime::VmpFrameArena::thread_local_instance().restore(checkpoint);
+        arena_active = false;
+        regs = nullptr;
+        refs = nullptr;
+    }
+
+    ~Frame() {
+        // Safety net: Runner::finish normally runs first. If a
+        // path ever skipped it, restoring the cursor keeps the
+        // arena consistent for outer frames.
+        if (arena_active) {
+            runtime::VmpFrameArena::thread_local_instance().restore(
+                checkpoint);
+        }
+    }
+
+    std::uint16_t acquire_slot(JNIEnv* env, jobject ref, bool borrowed,
+                               std::int32_t array_len = -1,
+                               std::uint8_t array_elem_kind = 0xFFu) noexcept {
+        if (ref == nullptr) return kNoSlot;
+        if (free_head == kNoSlot) {
+            // Unreachable by the slot bound above; fail closed
+            // rather than leak or alias another slot.
+            if (env != nullptr && !borrowed) env->DeleteLocalRef(ref);
+            return kNoSlot;
+        }
+        const std::uint16_t slot = free_head;
+        runtime::RefSlot& entry = refs[slot];
+        free_head = entry.array_len < 0
+                        ? kNoSlot
+                        : static_cast<std::uint16_t>(entry.array_len);
+        entry.local_ref = ref;
+        entry.pin_count = 1;
+        entry.borrowed = borrowed;
+        entry.array_elem_kind = array_elem_kind;
+        entry.array_len = array_len;
+        return slot;
+    }
+
+    void pin(std::uint16_t slot) noexcept {
+        if (slot != kNoSlot) ++refs[slot].pin_count;
+    }
+
+    void unpin(JNIEnv* env, std::uint16_t slot) noexcept {
+        if (slot == kNoSlot) return;
+        runtime::RefSlot& entry = refs[slot];
+        if (entry.pin_count == 0) return;
+        if (--entry.pin_count != 0) return;
+        if (!entry.borrowed && entry.local_ref != nullptr &&
+            env != nullptr) {
+            env->DeleteLocalRef(entry.local_ref);
+        }
+        entry.local_ref = nullptr;
+        entry.borrowed = false;
+        entry.array_elem_kind = 0xFFu;
+        entry.array_len = free_head == kNoSlot
+                              ? -1
+                              : static_cast<std::int32_t>(free_head);
+        free_head = slot;
+    }
+
+    void release_reg(JNIEnv* env, VReg& reg) noexcept {
+        unpin(env, reg.ref_slot);
+        reg.is_ref = false;
+        reg.ref_handle = nullptr;
+        reg.alias_id = 0;
+        reg.ref_slot = kNoSlot;
+    }
+
+    // Store an owned local reference (pin transferred to the
+    // register), a borrowed one, or null / uninitialized-String
+    // alias when ref is nullptr.
+    void store_ref(JNIEnv* env, std::uint8_t dst, jobject ref,
+                   std::uint32_t alias = 0, bool borrowed = false,
+                   std::int32_t array_len = -1,
+                   std::uint8_t array_elem_kind = 0xFFu) noexcept {
+        release_reg(env, regs[dst]);
+        const std::uint16_t slot =
+            acquire_slot(env, ref, borrowed, array_len, array_elem_kind);
+        regs[dst].set_ref(slot == kNoSlot && ref != nullptr ? nullptr : ref,
+                          alias, slot);
+    }
+
+    void store_scalar(JNIEnv* env, std::uint8_t dst, std::uint64_t raw,
+                      std::uint8_t kind) noexcept {
+        release_reg(env, regs[dst]);
+        regs[dst].set_raw(raw, kind);
+    }
 };
+
+// Active VMP frames on this thread, across direct nesting and
+// VMP -> Java -> VMP re-entry (Runner RAII increments it).
+thread_local std::uint32_t g_vmp_call_depth = 0;
 
 class Runner final {
 public:
@@ -297,24 +525,14 @@ public:
           max_steps_(max_steps), result_(result) {
         code_ = program.methods.code_blob.data() + meta.code_off;
         code_len_ = meta.code_len;
+        frame_.has_uninit_flow =
+            frame_.has_uninit_flow || (meta.flags & 0x0002u) != 0;
+        depth_ = ++g_vmp_call_depth;
     }
 
     ~Runner() {
-        if (env_ != nullptr) {
-            for (jobject held : frame_.monitors) {
-                env_->MonitorExit(held);
-                env_->DeleteLocalRef(held);
-            }
-            if (frame_.pending_ref != nullptr) {
-                env_->DeleteLocalRef(frame_.pending_ref);
-            }
-            if (frame_.exc_ref != nullptr) {
-                env_->DeleteLocalRef(frame_.exc_ref);
-            }
-            for (auto& reg : frame_.regs) {
-                release_slot_ref(env_, reg);
-            }
-        }
+        frame_.finish(env_);
+        --g_vmp_call_depth;
     }
 
     Status run() noexcept {
@@ -326,11 +544,24 @@ public:
         result_.fault_opcode = -1;
         result_.fault_pc = 0;
         result_.fault_register = -1;
-        result_.fault_frame_size = frame_.regs.size();
+        result_.fault_frame_size = frame_.reg_count;
         if (code_len_ == 0) {
             return fail(Status::kMissingReturn);
         }
         pc_ = 0;
+        start_pc_ = 0;
+        current_op_ = program_.isa.decode(code_[0]);
+        if (depth_ > kMaxVmpCallDepth) {
+            // Catchable by an outer try/catch, like a Java
+            // StackOverflowError from deep recursion.
+            route_exception_for_raise("java/lang/StackOverflowError",
+                                      Status::kJniException);
+            return result_.status;
+        }
+        return run_checked();
+    }
+
+    Status run_checked() noexcept {
         while (pc_ < code_len_) {
             if (result_.steps_executed >= max_steps_) {
                 start_pc_ = pc_;
@@ -372,9 +603,9 @@ private:
 
     bool need(std::size_t len) const noexcept { return code_len_ - pc_ >= len; }
     bool reg_ok(std::uint8_t r) const noexcept {
-        if (r < frame_.regs.size()) return true;
+        if (r < frame_.reg_count) return true;
         result_.fault_register = r;
-        result_.fault_frame_size = frame_.regs.size();
+        result_.fault_frame_size = frame_.reg_count;
         return false;
     }
 
@@ -389,10 +620,12 @@ private:
     }
 
     // Route a throwable through the try table in declaration order.
-    // Takes ownership of `throwable` (may be nullptr on the host
-    // scalar path). Returns kContinue with pc_ at the handler, or
-    // kFail with the throwable rethrown / fault status recorded.
-    Flow route_exception(jobject throwable, Status fault_status) noexcept {
+    // Takes ownership of one pin on `slot` (kNoSlot with a null
+    // throwable on the host scalar path). Returns kContinue with
+    // pc_ at the handler, or kFail with the throwable rethrown /
+    // fault status recorded.
+    Flow route_exception(jobject throwable, std::uint16_t slot,
+                         Status fault_status) noexcept {
         for (std::uint16_t i = 0; i < meta_.try_count; ++i) {
             const container::TryEntry& t =
                 program_.methods.tries[meta_.try_start_idx + i];
@@ -413,10 +646,9 @@ private:
                 }
             }
             if (match) {
-                if (frame_.exc_ref != nullptr && env_ != nullptr) {
-                    env_->DeleteLocalRef(frame_.exc_ref);
-                }
+                frame_.unpin(env_, frame_.exc_slot);
                 frame_.exc_ref = throwable;
+                frame_.exc_slot = slot;
                 if (t.handler_pc >= code_len_) {
                     return fail_flow(Status::kPcOutOfBounds);
                 }
@@ -426,9 +658,10 @@ private:
         }
         if (env_ != nullptr && throwable != nullptr) {
             env_->Throw(static_cast<jthrowable>(throwable));
-            env_->DeleteLocalRef(throwable);
+            frame_.unpin(env_, slot);
             return fail_flow(Status::kJniException);
         }
+        frame_.unpin(env_, slot);
         return fail_flow(fault_status);
     }
 
@@ -436,7 +669,7 @@ private:
     Flow raise(const char* class_name, Status fault_status,
                const char* message = nullptr) noexcept {
         if (env_ == nullptr) {
-            return route_exception(nullptr, fault_status);
+            return route_exception(nullptr, Frame::kNoSlot, fault_status);
         }
         const runtime::ResolutionHandle cls =
             runtime::resolve_class_cached(env_, class_name);
@@ -451,7 +684,15 @@ private:
     Flow capture_jni_exception(Status fault_status = Status::kJniException) noexcept {
         jthrowable thrown = env_->ExceptionOccurred();
         env_->ExceptionClear();
-        return route_exception(thrown, fault_status);
+        const std::uint16_t slot = frame_.acquire_slot(env_, thrown, false);
+        return route_exception(thrown, slot, fault_status);
+    }
+
+    // raise() variant for run() entry, where the outcome is
+    // recorded in result_ instead of returned as a Flow.
+    void route_exception_for_raise(const char* class_name,
+                                   Status fault_status) noexcept {
+        raise(class_name, fault_status);
     }
 
     // After a JNI call: true when an exception is pending and has
@@ -543,31 +784,79 @@ private:
     }
 
     void set_pending_scalar(std::uint64_t raw, std::uint8_t kind) noexcept {
-        if (frame_.pending_ref != nullptr && env_ != nullptr) {
-            env_->DeleteLocalRef(frame_.pending_ref);
-        }
+        frame_.unpin(env_, frame_.pending_slot);
+        frame_.pending_slot = Frame::kNoSlot;
         frame_.pending_ref = nullptr;
         frame_.pending_raw = raw;
         frame_.pending_kind = kind;
         frame_.has_pending = true;
     }
-    void set_pending_ref(jobject ref) noexcept {
-        if (frame_.pending_ref != nullptr && env_ != nullptr) {
-            env_->DeleteLocalRef(frame_.pending_ref);
-        }
-        frame_.pending_ref = ref;
+    // Takes ownership of the local reference.
+    void set_pending_ref(jobject ref, std::int32_t array_len = -1,
+                         std::uint8_t array_elem_kind = 0xFFu) noexcept {
+        frame_.unpin(env_, frame_.pending_slot);
+        frame_.pending_slot = frame_.acquire_slot(
+            env_, ref, false, array_len, array_elem_kind);
+        frame_.pending_ref =
+            frame_.pending_slot == Frame::kNoSlot && ref != nullptr
+                ? nullptr
+                : ref;
         frame_.pending_raw = 0;
         frame_.pending_kind = shld::value_kind::OBJ;
         frame_.has_pending = true;
     }
 
     void store_scalar(std::uint8_t dst, std::uint64_t raw, std::uint8_t kind) noexcept {
-        release_slot_ref(env_, frame_.regs[dst]);
-        frame_.regs[dst].set_raw(raw, kind);
+        frame_.store_scalar(env_, dst, raw, kind);
     }
-    void store_ref(std::uint8_t dst, jobject ref, std::uint32_t alias = 0) noexcept {
-        release_slot_ref(env_, frame_.regs[dst]);
-        frame_.regs[dst].set_ref(ref, alias);
+    void store_ref(std::uint8_t dst, jobject ref, std::uint32_t alias = 0,
+                   std::int32_t array_len = -1,
+                   std::uint8_t array_elem_kind = 0xFFu) noexcept {
+        frame_.store_ref(env_, dst, ref, alias, false, array_len,
+                         array_elem_kind);
+    }
+
+    // RETURN_OBJ ownership transfer: an exclusively owned slot
+    // (pin_count == 1, not borrowed) hands its local reference
+    // to the caller with no JNI call; a shared or borrowed slot
+    // mints one new local reference for the caller.
+    jobject take_return_ref(const VReg& reg) noexcept {
+        if (reg.ref_handle == nullptr || env_ == nullptr) {
+            return reg.ref_handle;
+        }
+        if (reg.ref_slot != Frame::kNoSlot) {
+            runtime::RefSlot& slot = frame_.refs[reg.ref_slot];
+            if (slot.pin_count == 1 && !slot.borrowed) {
+                jobject ref = slot.local_ref;
+                slot.local_ref = nullptr;
+                slot.pin_count = 0;
+                slot.array_elem_kind = 0xFFu;
+                slot.array_len =
+                    frame_.free_head == Frame::kNoSlot
+                        ? -1
+                        : static_cast<std::int32_t>(frame_.free_head);
+                frame_.free_head = reg.ref_slot;
+                return ref;
+            }
+        }
+        return env_->NewLocalRef(reg.ref_handle);
+    }
+
+    // Cached array metadata for a register, probing JNI once
+    // when the slot has not been probed yet. Returns the array
+    // length; when elem_kind_out is non-null and the operand
+    // kind is the INT/LONG width class, also resolves the
+    // actual component kind (FLOAT/DOUBLE vs INT/LONG).
+    std::int32_t array_length_cached(const VReg& reg) noexcept {
+        if (reg.ref_slot != Frame::kNoSlot) {
+            runtime::RefSlot& slot = frame_.refs[reg.ref_slot];
+            if (slot.array_len >= 0) return slot.array_len;
+            const jsize length =
+                env_->GetArrayLength(static_cast<jarray>(reg.ref_handle));
+            slot.array_len = length;
+            return length;
+        }
+        return env_->GetArrayLength(static_cast<jarray>(reg.ref_handle));
     }
 
     // jvalue argument buffer: stack storage for the common
@@ -645,6 +934,7 @@ private:
     std::size_t pc_ = 0;
     std::size_t start_pc_ = 0;
     std::uint8_t current_op_ = 0;
+    std::uint32_t depth_ = 0;
     struct LocalSlot {
         std::uint64_t key = ~std::uint64_t{0};
         runtime::ResolutionHandle handle;
@@ -667,11 +957,15 @@ Flow Runner::step(std::uint8_t op) noexcept {
             const std::uint8_t src = c[2];
             if (!reg_ok(dst) || !reg_ok(src)) return fail_flow(Status::kRegisterOutOfBounds);
             if (op == MOVE_OBJ) {
-                jobject ref = frame_.regs[src].ref_handle;
-                const std::uint32_t alias = frame_.regs[src].alias_id;
-                jobject copy = (ref != nullptr && env_ != nullptr) ? env_->NewLocalRef(ref)
-                                                                    : ref;
-                store_ref(dst, copy, alias);
+                // Share the source RefSlot: zero JNI calls, and
+                // the array metadata cache travels with it.
+                const VReg& src_reg = frame_.regs[src];
+                const std::uint16_t slot = src_reg.ref_slot;
+                const jobject ref = src_reg.ref_handle;
+                const std::uint32_t alias = src_reg.alias_id;
+                frame_.pin(slot);
+                frame_.release_reg(env_, frame_.regs[dst]);
+                frame_.regs[dst].set_ref(ref, alias, slot);
             } else {
                 store_scalar(dst, frame_.regs[src].raw,
                              op == MOVE_64 ? shld::value_kind::LONG : shld::value_kind::INT);
@@ -724,10 +1018,7 @@ Flow Runner::step(std::uint8_t op) noexcept {
                 result_.i32_value = reg.as_i32();
             } else {
                 result_.ret_kind = shld::value_kind::OBJ;
-                result_.obj_value =
-                    (reg.ref_handle != nullptr && env_ != nullptr)
-                        ? env_->NewLocalRef(reg.ref_handle)
-                        : reg.ref_handle;
+                result_.obj_value = take_return_ref(reg);
             }
             return Flow::kReturn;
         }
@@ -796,19 +1087,25 @@ Flow Runner::step(std::uint8_t op) noexcept {
         case THROW: {
             if (!need(2)) return fail_flow(Status::kPcOutOfBounds);
             if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
-            jobject ref = frame_.regs[c[1]].ref_handle;
-            if (ref == nullptr) {
+            const VReg& reg = frame_.regs[c[1]];
+            if (reg.ref_handle == nullptr) {
                 return raise("java/lang/NullPointerException", Status::kJniException);
             }
-            jobject copy = env_ != nullptr ? env_->NewLocalRef(ref) : ref;
-            return route_exception(copy, Status::kJniException);
+            // Pin the register's slot for the exception route;
+            // no new local reference is minted.
+            frame_.pin(reg.ref_slot);
+            return route_exception(reg.ref_handle, reg.ref_slot,
+                                   Status::kJniException);
         }
         case MOVE_EXC: {
             if (!need(2)) return fail_flow(Status::kPcOutOfBounds);
             if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
             jobject exc = frame_.exc_ref;
+            const std::uint16_t slot = frame_.exc_slot;
             frame_.exc_ref = nullptr;
-            store_ref(c[1], exc);
+            frame_.exc_slot = Frame::kNoSlot;
+            frame_.release_reg(env_, frame_.regs[c[1]]);
+            frame_.regs[c[1]].set_ref(exc, 0, slot);
             pc_ += 2;
             return Flow::kContinue;
         }
@@ -858,8 +1155,11 @@ Flow Runner::step(std::uint8_t op) noexcept {
             if (!frame_.has_pending) return fail_flow(Status::kInvalidOpcode);
             if (op == MOVE_RESULT_OBJ) {
                 jobject ref = frame_.pending_ref;
+                const std::uint16_t slot = frame_.pending_slot;
                 frame_.pending_ref = nullptr;
-                store_ref(c[1], ref);
+                frame_.pending_slot = Frame::kNoSlot;
+                frame_.release_reg(env_, frame_.regs[c[1]]);
+                frame_.regs[c[1]].set_ref(ref, 0, slot);
             } else {
                 store_scalar(c[1], frame_.pending_raw, frame_.pending_kind);
             }
@@ -871,7 +1171,8 @@ Flow Runner::step(std::uint8_t op) noexcept {
         case MONITOR_EXIT: {
             if (!need(2)) return fail_flow(Status::kPcOutOfBounds);
             if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
-            jobject ref = frame_.regs[c[1]].ref_handle;
+            const VReg& mon_reg = frame_.regs[c[1]];
+            jobject ref = mon_reg.ref_handle;
             if (ref == nullptr) {
                 return raise("java/lang/NullPointerException", Status::kJniException);
             }
@@ -882,7 +1183,10 @@ Flow Runner::step(std::uint8_t op) noexcept {
                     if (jni_failed(flow)) return flow;
                     return fail_flow(Status::kJniException);
                 }
-                frame_.monitors.push_back(env_->NewLocalRef(ref));
+                // Pin the register's slot so the monitor object
+                // stays alive even if the register is overwritten.
+                frame_.pin(mon_reg.ref_slot);
+                frame_.monitors.push_back(mon_reg.ref_slot);
             } else {
                 if (env_->MonitorExit(ref) != 0) {
                     Flow flow;
@@ -890,10 +1194,13 @@ Flow Runner::step(std::uint8_t op) noexcept {
                     return fail_flow(Status::kJniException);
                 }
                 for (std::size_t i = frame_.monitors.size(); i-- > 0;) {
-                    if (env_->IsSameObject(frame_.monitors[i], ref) == JNI_TRUE) {
-                        env_->DeleteLocalRef(frame_.monitors[i]);
-                        frame_.monitors.erase(frame_.monitors.begin() +
-                                               static_cast<std::ptrdiff_t>(i));
+                    const std::uint16_t slot = frame_.monitors[i];
+                    jobject held = slot == Frame::kNoSlot
+                                       ? nullptr
+                                       : frame_.refs[slot].local_ref;
+                    if (env_->IsSameObject(held, ref) == JNI_TRUE) {
+                        frame_.monitors.erase(i);
+                        frame_.unpin(env_, slot);
                         break;
                     }
                 }
@@ -1015,7 +1322,8 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
                 // illegal on ART; the paired <init> invoke creates
                 // the instance and backfills alias slots (§4).
                 const std::uint32_t alias = frame_.next_alias++;
-                frame_.uninit_strings.insert(alias);
+                frame_.has_uninit_flow = true;
+                frame_.uninit_strings.push_back(alias);
                 store_ref(c[1], nullptr, alias);
                 pc_ += 6;
                 return Flow::kContinue;
@@ -1164,25 +1472,30 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                 return raise("java/lang/NegativeArraySizeException",
                              Status::kJniException, message);
             }
+            const char* array_desc = type_descriptor(read_u32_le(c + 3));
             jobject array = nullptr;
-            if (!new_array_of(type_descriptor(read_u32_le(c + 3)), length, array)) {
+            if (!new_array_of(array_desc, length, array)) {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
             }
             if (jni_failed(flow)) return flow;
-            store_ref(c[1], array);
+            store_ref(c[1], array, 0, length,
+                      array_component_kind(array_desc));
             pc_ += 7;
             return Flow::kContinue;
         }
         case ARRAY_LEN: {
             if (!need(3)) return fail_flow(Status::kPcOutOfBounds);
             if (!reg_ok(c[1]) || !reg_ok(c[2])) return fail_flow(Status::kRegisterOutOfBounds);
-            jobject array = frame_.regs[c[2]].ref_handle;
-            if (array == nullptr) {
+            const VReg& array_reg = frame_.regs[c[2]];
+            if (array_reg.ref_handle == nullptr) {
                 return raise("java/lang/NullPointerException", Status::kJniException);
             }
-            const jsize length = env_->GetArrayLength(static_cast<jarray>(array));
-            store_scalar(c[1], static_cast<std::uint64_t>(length), shld::value_kind::INT);
+            const std::int32_t length = array_length_cached(array_reg);
+            store_scalar(c[1],
+                         static_cast<std::uint64_t>(
+                             static_cast<std::int64_t>(length)),
+                         shld::value_kind::INT);
             pc_ += 3;
             return Flow::kContinue;
         }
@@ -1196,12 +1509,13 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             if (!reg_ok(value_reg) || !reg_ok(array_reg) || !reg_ok(index_reg)) {
                 return fail_flow(Status::kRegisterOutOfBounds);
             }
-            jobject array = frame_.regs[array_reg].ref_handle;
+            const VReg& array_vreg = frame_.regs[array_reg];
+            jobject array = array_vreg.ref_handle;
             if (array == nullptr) {
                 return raise("java/lang/NullPointerException", Status::kJniException);
             }
             const std::int32_t index = frame_.regs[index_reg].as_i32();
-            const jsize length = env_->GetArrayLength(static_cast<jarray>(array));
+            const std::int32_t length = array_length_cached(array_vreg);
             if (index < 0 || index >= length) {
                 char message[96];
                 std::snprintf(message, sizeof(message),
@@ -1220,20 +1534,41 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             if (kind == shld::value_kind::INT ||
                 kind == shld::value_kind::LONG) {
                 const bool wide = kind == shld::value_kind::LONG;
-                const runtime::ResolutionHandle& array_cls = local_resolve(
-                    local_key(wide ? 1 : 0, kLocalArrayClass), [&] {
-                        return runtime::resolve_class_cached(
-                            env_, wide ? "[D" : "[F");
-                    });
-                if (!array_cls) {
-                    env_->ExceptionClear();
-                    return fail_flow(Status::kJniException);
-                }
-                const bool floating =
-                    env_->IsInstanceOf(array, array_cls.cls()) == JNI_TRUE;
-                if (floating) {
-                    elem_kind = wide ? shld::value_kind::DOUBLE
-                                     : shld::value_kind::FLOAT;
+                runtime::RefSlot* slot =
+                    array_vreg.ref_slot == Frame::kNoSlot
+                        ? nullptr
+                        : &frame_.refs[array_vreg.ref_slot];
+                if (slot != nullptr && slot->array_elem_kind != 0xFFu) {
+                    // Probed once (or known from NEW_ARRAY): the
+                    // hot loop pays no IsInstanceOf per element.
+                    if (slot->array_elem_kind ==
+                            (wide ? shld::value_kind::DOUBLE
+                                  : shld::value_kind::FLOAT) ||
+                        slot->array_elem_kind == kind) {
+                        elem_kind = slot->array_elem_kind;
+                    }
+                } else {
+                    const runtime::ResolutionHandle& array_cls =
+                        local_resolve(
+                            local_key(wide ? 1 : 0, kLocalArrayClass),
+                            [&] {
+                                return runtime::resolve_class_cached(
+                                    env_, wide ? "[D" : "[F");
+                            });
+                    if (!array_cls) {
+                        env_->ExceptionClear();
+                        return fail_flow(Status::kJniException);
+                    }
+                    const bool floating =
+                        env_->IsInstanceOf(array, array_cls.cls()) ==
+                        JNI_TRUE;
+                    if (floating) {
+                        elem_kind = wide ? shld::value_kind::DOUBLE
+                                         : shld::value_kind::FLOAT;
+                    }
+                    if (slot != nullptr) {
+                        slot->array_elem_kind = elem_kind;
+                    }
                 }
             }
             // Register slots hold float/double as bit patterns; a put
@@ -1352,7 +1687,8 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             // so a typed region call can mismatch the array type.
             // A primitive-array critical section copies the raw
             // payload for any primitive component type.
-            const jsize length = env_->GetArrayLength(static_cast<jarray>(array));
+            const std::int32_t length =
+                array_length_cached(frame_.regs[c[1]]);
             if (count > length) {
                 char message[96];
                 std::snprintf(message, sizeof(message),
@@ -1417,7 +1753,8 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                 env_->DeleteLocalRef(array);
                 return flow;
             }
-            set_pending_ref(array);
+            set_pending_ref(array, static_cast<std::int32_t>(argc),
+                            array_component_kind(desc));
             pc_ += 6 + argc;
             return Flow::kContinue;
         }
@@ -1559,7 +1896,8 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
         receiver = frame_.regs[argv[0]].ref_handle;
         receiver_alias = frame_.regs[argv[0]].alias_id;
         if (receiver == nullptr &&
-            frame_.uninit_strings.count(receiver_alias) == 0) {
+            !(frame_.has_uninit_flow && receiver_alias != 0 &&
+              frame_.uninit_strings.contains(receiver_alias))) {
             return raise("java/lang/NullPointerException", Status::kJniException);
         }
     }
@@ -1576,7 +1914,8 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
     // Delayed String construction (§4): <init> on an uninitialized
     // String slot creates the instance and backfills alias slots.
     if (op == INVOKE_DIRECT && receiver == nullptr && receiver_alias != 0 &&
-        frame_.uninit_strings.count(receiver_alias) != 0) {
+        frame_.has_uninit_flow &&
+        frame_.uninit_strings.contains(receiver_alias)) {
         const runtime::ResolutionHandle& ctor = local_resolve(
             local_key(method_idx, kLocalMethodInstance), [&] {
                 return runtime::resolve_method_cached(
@@ -1591,14 +1930,24 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
             ctor.cls(), ctor.mid(),
             method->param_count == 0 ? nullptr : args.data);
         if (jni_failed(flow)) return flow;
-        frame_.uninit_strings.erase(receiver_alias);
-        for (auto& reg : frame_.regs) {
+        frame_.uninit_strings.remove_value(receiver_alias);
+        // All alias registers share one slot owning the new
+        // instance; the pin count tracks the alias registers.
+        const std::uint16_t slot = frame_.acquire_slot(env_, obj, false);
+        bool first = true;
+        for (std::size_t i = 0; i < frame_.reg_count; ++i) {
+            VReg& reg = frame_.regs[i];
             if (reg.is_ref && reg.alias_id == receiver_alias) {
-                release_slot_ref(env_, reg);
-                reg.set_ref(env_->NewLocalRef(obj), receiver_alias);
+                frame_.release_reg(env_, reg);
+                if (!first) frame_.pin(slot);
+                first = false;
+                reg.set_ref(obj, receiver_alias, slot);
             }
         }
-        env_->DeleteLocalRef(obj);
+        if (first) {
+            // No alias register survived; drop the instance.
+            frame_.unpin(env_, slot);
+        }
         set_pending_scalar(0, shld::value_kind::VOID);
         pc_ += 6 + argc;
         return Flow::kContinue;
@@ -1744,7 +2093,7 @@ Status VmpInterpreter::execute(const container::VmpProgram& program,
         return result.status;
     }
     Frame frame;
-    frame.regs.resize(meta->registers_size);
+    frame.init(meta->registers_size);
     for (std::size_t i = 0; i < arg_count; ++i) {
         frame.regs[start_reg + i].set_i32(args[i]);
     }
@@ -1794,7 +2143,7 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
         }
     }
     Frame frame;
-    frame.regs.resize(meta->registers_size);
+    frame.init(meta->registers_size);
     std::size_t reg_idx = meta->registers_size - meta->ins_size;
     auto fail = [&](Status status, const char* message) {
         result.status = status;
@@ -1804,13 +2153,15 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
         return status;
     };
     if (!meta->is_static()) {
-        if (reg_idx >= frame.regs.size()) {
+        if (reg_idx >= frame.reg_count) {
             result.fault_register = static_cast<std::int32_t>(reg_idx);
-            result.fault_frame_size = frame.regs.size();
+            result.fault_frame_size = frame.reg_count;
             return fail(Status::kRegisterOutOfBounds, "receiver slot out of bounds");
         }
-        jobject local_thiz = thiz != nullptr ? env->NewLocalRef(thiz) : nullptr;
-        frame.regs[reg_idx].set_ref(local_thiz);
+        // Borrowed: the caller's reference outlives the frame,
+        // so no NewLocalRef/DeleteLocalRef pair is paid here.
+        frame.store_ref(env, static_cast<std::uint8_t>(reg_idx), thiz,
+                        0, /*borrowed=*/true);
         ++reg_idx;
     }
     if (meta->param_count > 0) {
@@ -1853,9 +2204,9 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
                 program.methods.param_kinds[meta->param_kinds_rel_off + i];
             const bool wide = kind == shld::value_kind::LONG ||
                               kind == shld::value_kind::DOUBLE;
-            if (reg_idx + (wide ? 2 : 1) > frame.regs.size() || kind > shld::value_kind::DOUBLE) {
+            if (reg_idx + (wide ? 2 : 1) > frame.reg_count || kind > shld::value_kind::DOUBLE) {
                 result.fault_register = static_cast<std::int32_t>(reg_idx);
-                result.fault_frame_size = frame.regs.size();
+                result.fault_frame_size = frame.reg_count;
                 return fail(Status::kRegisterOutOfBounds, "parameter slot out of bounds");
             }
             jobject boxed = env->GetObjectArrayElement(args, static_cast<jsize>(i));
@@ -1866,7 +2217,10 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
                 return result.status;
             }
             if (kind == shld::value_kind::OBJ) {
-                frame.regs[reg_idx].set_ref(boxed);
+                // GetObjectArrayElement minted this local
+                // reference; the frame slot owns it now.
+                frame.store_ref(env, static_cast<std::uint8_t>(reg_idx),
+                                boxed);
                 ++reg_idx;
                 continue;
             }
