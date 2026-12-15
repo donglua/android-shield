@@ -55,6 +55,7 @@ use shield_optimize::OptimizeLevel;
 use crate::config::{Config, Scope};
 
 const ACC_STATIC: u32 = 0x0008;
+const ACC_SYNCHRONIZED: u32 = 0x0020;
 
 /// Marker embedded in libshield.so (`kNativeAbiMarker` in
 /// `runtime-native/include/shield/vmp_interpreter.hpp`); bump
@@ -1112,8 +1113,11 @@ pub fn protect(
                 let code = code.expect("eligible methods have code");
                 let signature = Signature {
                     is_static: method.access_flags & ACC_STATIC != 0,
-                    // ACC_SYNCHRONIZED | ACC_DECLARED_SYNCHRONIZED
-                    is_synchronized: method.access_flags & 0x0002_0020 != 0,
+                    // Only ACC_SYNCHRONIZED (0x0020) causes ART to lock
+                    // on entry; ACC_DECLARED_SYNCHRONIZED (0x0002_0000)
+                    // is reflection metadata emitted alongside explicit
+                    // monitor-enter/exit instructions in the body.
+                    is_synchronized: method.access_flags & ACC_SYNCHRONIZED != 0,
                     this_descriptor: Some(format!("L{};", method.class_name.replace('.', "/"))),
                     params: split_params(&method.params),
                     return_descriptor: method.return_type.clone(),
@@ -4261,5 +4265,11 @@ mod tests {
         let section = vmp_section(isa::section::VMP_ISA, raw.clone());
         assert_eq!(section.flags, 0);
         assert_eq!(section.plaintext, raw);
+    }
+
+    #[test]
+    fn declared_synchronized_does_not_set_runtime_lock_flag() {
+        assert_eq!(0x0002_0000u32 & ACC_SYNCHRONIZED, 0);
+        assert_ne!(0x0020u32 & ACC_SYNCHRONIZED, 0);
     }
 }
