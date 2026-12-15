@@ -148,6 +148,204 @@ std::vector<std::uint8_t> make_minimal_shld_payload() {
     return out;
 }
 
+
+// Program for the unboxed entry points. Methods:
+//   0: static (I, D, Object, J, Z, Object) -> J, returns the
+//      double parameter's raw bits (Tier 1 boundary: 4 scalars,
+//      2 references; params at v1, v2..v3, v4, v5..v6, v7, v8)
+//   1: static (I, D, Object, J, Z, Object) -> Z, returns the
+//      boolean parameter (v7)
+//   2: static (Object) -> Object, returns the parameter (v1)
+//   3: static (I x6, Object x3) -> J, returns the scalar sum
+//      (Tier 2 shape: 6 scalars, 3 references; params v1..v9)
+//   4: static (F) -> F, returns the parameter (v1)
+//   5: static () -> J, returns 42 (Tier 0 shape)
+shield::container::VmpProgram make_entry_test_program() {
+    shield::container::VmpProgram prog;
+    for (std::size_t i = 0; i < 256; ++i) {
+        prog.isa.decode_table[i] = static_cast<std::uint8_t>(i);
+    }
+    using namespace shld::value_kind;
+    const std::vector<std::vector<std::uint8_t>> bodies = {
+        {shld::opcode::MOVE_64, 0, 2, shld::opcode::RETURN_64, 0},
+        {shld::opcode::RETURN_32, 7},
+        {shld::opcode::RETURN_OBJ, 1},
+        {shld::opcode::ADD_I32, 0, 1, 2, shld::opcode::ADD_I32, 0, 0, 3,
+         shld::opcode::ADD_I32, 0, 0, 4, shld::opcode::ADD_I32, 0, 0, 5,
+         shld::opcode::ADD_I32, 0, 0, 6, shld::opcode::RETURN_32, 0},
+        {shld::opcode::RETURN_32, 1},
+        {shld::opcode::CONST_64, 0, 42, 0, 0, 0, 0, 0, 0, 0,
+         shld::opcode::RETURN_64, 0},
+    };
+    const std::vector<std::vector<std::uint8_t>> kinds = {
+        {INT, DOUBLE, OBJ, LONG, BOOL, OBJ},
+        {INT, DOUBLE, OBJ, LONG, BOOL, OBJ},
+        {OBJ},
+        {INT, INT, INT, INT, INT, INT, OBJ, OBJ, OBJ},
+        {FLOAT},
+        {},
+    };
+    const std::uint16_t regs[] = {9, 9, 2, 10, 2, 1};
+    const std::uint16_t ins[] = {8, 8, 1, 9, 1, 0};
+    const std::uint8_t rets[] = {LONG, BOOL, OBJ, LONG, FLOAT, LONG};
+    for (std::size_t i = 0; i < bodies.size(); ++i) {
+        shield::container::MethodMeta meta;
+        meta.code_off = static_cast<std::uint32_t>(prog.methods.code_blob.size());
+        meta.code_len = static_cast<std::uint32_t>(bodies[i].size());
+        meta.param_kinds_rel_off =
+            static_cast<std::uint32_t>(prog.methods.param_kinds.size());
+        meta.registers_size = regs[i];
+        meta.ins_size = ins[i];
+        meta.flags = 0x0001;  // static
+        meta.ret_kind = rets[i];
+        meta.param_count = static_cast<std::uint8_t>(kinds[i].size());
+        prog.methods.code_blob.insert(prog.methods.code_blob.end(),
+                                      bodies[i].begin(), bodies[i].end());
+        prog.methods.param_kinds.insert(prog.methods.param_kinds.end(),
+                                        kinds[i].begin(), kinds[i].end());
+        prog.methods.methods.push_back(meta);
+    }
+    prog.methods.method_count = static_cast<std::uint32_t>(bodies.size());
+    prog.methods.param_kinds_len =
+        static_cast<std::uint32_t>(prog.methods.param_kinds.size());
+    prog.methods.code_blob_len =
+        static_cast<std::uint32_t>(prog.methods.code_blob.size());
+    return prog;
+}
+
+int test_fast_and_array_jni_entries(shield::testing::MockJniHarness& jni) {
+    // Registration table: exactly the nine exec* entries plus
+    // nativeInit (and the provider entry), no legacy names.
+    const auto& names = jni.state.registered_method_names;
+    const char* expected[] = {"exec0V",    "exec0J",    "exec0L",
+                              "execFastV", "execFastJ", "execFastL",
+                              "execArrV",  "execArrJ",  "execArrL"};
+    std::size_t exec_count = 0;
+    for (const std::string& name : names) {
+        if (name.rfind("exec", 0) == 0) ++exec_count;
+        CHECK(name != "execBoolean" && name != "execInt" &&
+              name != "execVoid" && name != "execObject");
+    }
+    CHECK(exec_count == 9);
+    for (const char* want : expected) {
+        bool found = false;
+        for (const std::string& name : names) found = found || name == want;
+        CHECK(found);
+    }
+
+    const auto prog = make_entry_test_program();
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    jobject ref_a = jni.make_object();
+    jobject ref_b = jni.make_object();
+
+    // Tier 1 boundary (4 scalars + 2 refs): double NaN payload
+    // bits pass through untouched, entry pays no unboxing JNI.
+    const std::uint64_t nan_bits = 0x7ff8000000000042ull;
+    const std::uint64_t scalars[4] = {
+        static_cast<std::uint64_t>(static_cast<std::int64_t>(-5)), nan_bits,
+        100, 3};  // I=-5, D=NaN payload, J=100, Z=3 (unnormalized)
+    const std::size_t obj_elem_before =
+        jni.state.get_object_array_element_calls;
+    const std::size_t call_obj_before = jni.state.call_object_method_calls;
+    const std::size_t find_class_before = jni.state.find_class_calls;
+    const std::size_t get_method_before = jni.state.get_method_id_calls;
+    const std::size_t refs_before = jni.state.total_local_refs_created;
+    CHECK(interp.execute_jni_fast(&jni.env, prog, 0, nullptr, scalars,
+                                  ref_a, ref_b, res) == shield::Status::kOk);
+    CHECK(res.i64_value == nan_bits);
+    CHECK(jni.state.get_object_array_element_calls == obj_elem_before);
+    CHECK(jni.state.call_object_method_calls == call_obj_before);
+    CHECK(jni.state.find_class_calls == find_class_before);
+    CHECK(jni.state.get_method_id_calls == get_method_before);
+    CHECK(jni.state.total_local_refs_created == refs_before);
+    CHECK(jni.state.live_local_refs == 0);
+
+    // -0.0 double bits and boolean normalization (3 -> 1).
+    const std::uint64_t neg_zero[4] = {0, 0x8000000000000000ull, 0, 3};
+    CHECK(interp.execute_jni_fast(&jni.env, prog, 0, nullptr, neg_zero,
+                                  ref_a, ref_b, res) == shield::Status::kOk);
+    CHECK(res.i64_value == 0x8000000000000000ull);
+    CHECK(interp.execute_jni_fast(&jni.env, prog, 1, nullptr, scalars,
+                                  ref_a, ref_b, res) == shield::Status::kOk);
+    CHECK(res.i64_value == 1);
+    CHECK(res.i32_value == 1);
+
+    // Reference identity through the borrowed slot: the return
+    // mints exactly one owned local reference.
+    const std::size_t refs_before_obj = jni.state.total_local_refs_created;
+    CHECK(interp.execute_jni_fast(&jni.env, prog, 2, nullptr, nullptr,
+                                  ref_a, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.obj_value == ref_a);
+    CHECK(jni.state.total_local_refs_created == refs_before_obj + 1);
+    jni.env.DeleteLocalRef(res.obj_value);
+    CHECK(jni.state.live_local_refs == 0);
+
+    // Float bits arrive sign-extended through int-to-long in the
+    // stub; entry and return normalization keep the low 32 bits.
+    const std::uint64_t float_slot[4] = {0xffffffff80000000ull, 0, 0, 0};
+    CHECK(interp.execute_jni_fast(&jni.env, prog, 4, nullptr, float_slot,
+                                  nullptr, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.i64_value == 0x80000000ull);
+
+    // Tier 0 shape through the register entry.
+    CHECK(interp.execute_jni_fast(&jni.env, prog, 5, nullptr, nullptr,
+                                  nullptr, nullptr, res) ==
+          shield::Status::kOk);
+    CHECK(res.i64_value == 42);
+
+    // Register entry fails closed on a Tier 2 shape.
+    CHECK(interp.execute_jni_fast(&jni.env, prog, 3, nullptr, scalars,
+                                  ref_a, ref_b, res) ==
+          shield::Status::kInvalidArgument);
+    CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+    jni.env.ExceptionClear();
+    CHECK(jni.state.live_local_refs == 0);
+
+    // Tier 2: 6 scalars + 3 refs, one bulk region copy, no
+    // array-length reads, no unboxing calls.
+    jlongArray scalar_array = jni.env.NewLongArray(6);
+    const jlong values[6] = {1, 2, 3, 4, 5, 6};
+    jni.env.SetLongArrayRegion(scalar_array, 0, 6, values);
+    jobjectArray ref_array =
+        jni.make_object_array({ref_a, ref_b, ref_a});
+    const std::size_t region_before = jni.state.get_long_array_region_calls;
+    const std::size_t length_before = jni.state.get_array_length_calls;
+    const std::size_t call_obj_before_arr =
+        jni.state.call_object_method_calls;
+    CHECK(interp.execute_jni_arrays(&jni.env, prog, 3, nullptr,
+                                    scalar_array, ref_array, res) ==
+          shield::Status::kOk);
+    CHECK(res.i64_value == 21);
+    CHECK(jni.state.get_long_array_region_calls == region_before + 1);
+    CHECK(jni.state.get_array_length_calls == length_before);
+    CHECK(jni.state.call_object_method_calls == call_obj_before_arr);
+    jni.env.DeleteLocalRef(scalar_array);
+    CHECK(jni.state.live_local_refs == 0);
+
+    // Reference-only method through the array entry: null scalar
+    // array is accepted and never read.
+    jobjectArray single_ref = jni.make_object_array({ref_b});
+    const std::size_t region_before_ref = jni.state.get_long_array_region_calls;
+    CHECK(interp.execute_jni_arrays(&jni.env, prog, 2, nullptr, nullptr,
+                                    single_ref, res) == shield::Status::kOk);
+    CHECK(res.obj_value == ref_b);
+    CHECK(jni.state.get_long_array_region_calls == region_before_ref);
+    jni.env.DeleteLocalRef(res.obj_value);
+    CHECK(jni.state.live_local_refs == 0);
+
+    // Missing arrays for a method that needs them fail closed.
+    CHECK(interp.execute_jni_arrays(&jni.env, prog, 3, nullptr, nullptr,
+                                    ref_array, res) ==
+          shield::Status::kInvalidArgument);
+    CHECK(jni.env.ExceptionCheck() == JNI_TRUE);
+    jni.env.ExceptionClear();
+    CHECK(jni.state.live_local_refs == 0);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -158,6 +356,7 @@ int main() {
     void* raw_env = nullptr;
     CHECK(jni.vm.GetEnv(&raw_env, JNI_VERSION_1_6) == JNI_OK);
     CHECK(raw_env == &jni.env);
+    if (test_fast_and_array_jni_entries(jni) != 0) return 1;
 
     const auto prog = make_jni_test_program();
     shield::VmpInterpreter interp;

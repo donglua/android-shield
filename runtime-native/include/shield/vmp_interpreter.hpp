@@ -104,7 +104,7 @@ struct ExecuteResult {
 // a newer host tool than the injected native runtime) is
 // identifiable from the crash text alone; protect refuses to
 // inject a libshield.so without this marker.
-inline constexpr const char* kNativeAbiMarker = "shield-native-abi-9";
+inline constexpr const char* kNativeAbiMarker = "shield-native-abi-10";
 
 class VmpInterpreter final {
 public:
@@ -132,6 +132,40 @@ public:
                        jobjectArray args,
                        ExecuteResult& result,
                        std::size_t max_steps = kDefaultMaxSteps) const noexcept;
+
+    // Unboxed register entry (exec0*/execFast*): up to four scalar
+    // slots (raw bit patterns, one per scalar parameter in
+    // declaration order; float bits in the low 32 bits) and up to
+    // two borrowed reference slots. Scalar parameters are
+    // normalized to their declared kind on entry and the scalar
+    // return in ExecuteResult::i64_value is normalized to the
+    // declared return kind (boolean 0/1, byte/short sign-extended,
+    // char zero-extended, float bits in the low 32 bits), so the
+    // stub only re-narrows. Fails closed with kInvalidArgument
+    // when the method needs more slots than this entry carries.
+    Status execute_jni_fast(JNIEnv* env,
+                            const container::VmpProgram& program,
+                            std::uint32_t method_id,
+                            jobject thiz,
+                            const std::uint64_t* scalars,
+                            jobject r0,
+                            jobject r1,
+                            ExecuteResult& result,
+                            std::size_t max_steps = kDefaultMaxSteps) const noexcept;
+
+    // Unboxed array entry (execArr*): scalar slots arrive in a
+    // long[] (one bulk GetLongArrayRegion copy; null when the
+    // method has no scalar parameters) and reference slots in an
+    // Object[] (null when it has no reference parameters). Same
+    // normalization contract as execute_jni_fast.
+    Status execute_jni_arrays(JNIEnv* env,
+                              const container::VmpProgram& program,
+                              std::uint32_t method_id,
+                              jobject thiz,
+                              jlongArray scalars,
+                              jobjectArray refs,
+                              ExecuteResult& result,
+                              std::size_t max_steps = kDefaultMaxSteps) const noexcept;
 };
 
 }  // namespace shield

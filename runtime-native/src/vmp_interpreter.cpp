@@ -2753,4 +2753,268 @@ Status VmpInterpreter::execute_jni(JNIEnv* env,
     return exec_status;
 }
 
+
+namespace {
+
+// Normalize a raw scalar slot to its declared value kind. The
+// stub packs narrow integers sign-extended (char zero-extended)
+// and float raw bits sign-extended through int-to-long, so entry
+// re-derives the canonical register pattern from the low bits;
+// the same normalization on the return channel makes the jlong
+// result exact for every scalar return kind before the stub
+// re-narrows it.
+std::uint64_t normalize_scalar(std::uint64_t raw, std::uint8_t kind) noexcept {
+    switch (kind) {
+        case shld::value_kind::BOOL:
+            return raw & 1u;
+        case shld::value_kind::BYTE:
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                static_cast<std::int8_t>(raw & 0xffu)));
+        case shld::value_kind::CHAR:
+            return raw & 0xffffu;
+        case shld::value_kind::SHORT:
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                static_cast<std::int16_t>(raw & 0xffffu)));
+        case shld::value_kind::INT:
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(
+                static_cast<std::int32_t>(raw & 0xffffffffull)));
+        case shld::value_kind::FLOAT:
+            return raw & 0xffffffffull;
+        default:  // LONG / DOUBLE carry the full 64-bit pattern.
+            return raw;
+    }
+}
+
+struct EntryArgs {
+    // Register entry: scalar slots plus two borrowed references.
+    const std::uint64_t* fast_scalars = nullptr;
+    jobject fast_refs[2] = {nullptr, nullptr};
+    // Array entry: bulk scalar array plus reference array; either
+    // may be null when the method has no parameters of that class.
+    jlongArray scalar_array = nullptr;
+    jobjectArray ref_array = nullptr;
+    bool arrays = false;
+};
+
+Status execute_jni_entry(JNIEnv* env,
+                         const container::VmpProgram& program,
+                         std::uint32_t method_id,
+                         jobject thiz,
+                         const EntryArgs& args,
+                         ExecuteResult& result,
+                         std::size_t max_steps) noexcept {
+    if (env == nullptr) {
+        result.status = Status::kInvalidArgument;
+        return result.status;
+    }
+    const container::MethodMeta* meta = program.methods.find_method(method_id);
+    if (meta == nullptr || meta->registers_size > container::kMaxVmpRegisters ||
+        meta->ins_size > meta->registers_size ||
+        meta->param_kinds_rel_off + meta->param_count >
+            program.methods.param_kinds.size()) {
+        result.status = Status::kInvalidMethod;
+        throw_runtime_exception(env, status_to_string(result.status));
+        return result.status;
+    }
+    // Validate kinds and count the two slot streams before
+    // touching the frame: parameter slots (this + params, wide =
+    // 2) must fit the declared input area, and the register entry
+    // only carries four scalar and two reference slots.
+    std::size_t required = meta->is_static() ? 0 : 1;
+    std::size_t scalar_count = 0;
+    std::size_t ref_count = 0;
+    for (std::uint8_t i = 0; i < meta->param_count; ++i) {
+        const std::uint8_t kind =
+            program.methods.param_kinds[meta->param_kinds_rel_off + i];
+        if (kind > shld::value_kind::DOUBLE) {
+            result.status = Status::kInvalidMethod;
+            throw_runtime_exception(env, status_to_string(result.status));
+            return result.status;
+        }
+        if (kind == shld::value_kind::OBJ) {
+            ++ref_count;
+            required += 1;
+        } else {
+            ++scalar_count;
+            required += (kind == shld::value_kind::LONG ||
+                         kind == shld::value_kind::DOUBLE)
+                            ? 2
+                            : 1;
+        }
+    }
+    if (required > meta->ins_size) {
+        result.status = Status::kInvalidMethod;
+        throw_runtime_exception(env, status_to_string(result.status));
+        return result.status;
+    }
+    if (!args.arrays && (scalar_count > 4 || ref_count > 2)) {
+        result.status = Status::kInvalidArgument;
+        throw_runtime_exception(env, "register entry slot overflow");
+        return result.status;
+    }
+    if (!args.arrays && scalar_count > 0 && args.fast_scalars == nullptr) {
+        result.status = Status::kInvalidArgument;
+        throw_runtime_exception(env, "missing scalar slots");
+        return result.status;
+    }
+    if (args.arrays && scalar_count > 0 && args.scalar_array == nullptr) {
+        result.status = Status::kInvalidArgument;
+        throw_runtime_exception(env, "missing scalar array");
+        return result.status;
+    }
+    if (args.arrays && ref_count > 0 && args.ref_array == nullptr) {
+        result.status = Status::kInvalidArgument;
+        throw_runtime_exception(env, "missing reference array");
+        return result.status;
+    }
+
+    // Bulk-copy the scalar stream in one JNI call. A short array
+    // surfaces as a pending ArrayIndexOutOfBoundsException from
+    // the region copy, which is checked before any slot is read.
+    std::uint64_t stack_scalars[32];
+    std::vector<std::uint64_t> heap_scalars;
+    const std::uint64_t* scalars = args.fast_scalars;
+    if (args.arrays && scalar_count > 0) {
+        std::uint64_t* dst = stack_scalars;
+        if (scalar_count > 32) {
+            heap_scalars.resize(scalar_count);
+            dst = heap_scalars.data();
+        }
+        env->GetLongArrayRegion(args.scalar_array, 0,
+                                static_cast<jsize>(scalar_count),
+                                reinterpret_cast<jlong*>(dst));
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            result.status = Status::kJniException;
+            return result.status;
+        }
+        scalars = dst;
+    }
+
+    Frame frame;
+    frame.init(meta->registers_size);
+    std::size_t reg_idx = meta->registers_size - meta->ins_size;
+    auto fail = [&](Status status, const char* message) {
+        result.status = status;
+        throw_runtime_exception(env, message);
+        Runner cleanup(program, *meta, frame, env, 0, result);
+        return status;
+    };
+    if (!meta->is_static()) {
+        if (reg_idx >= frame.reg_count) {
+            result.fault_register = static_cast<std::int32_t>(reg_idx);
+            result.fault_frame_size = frame.reg_count;
+            return fail(Status::kRegisterOutOfBounds,
+                        "receiver slot out of bounds");
+        }
+        // Borrowed: the caller's reference outlives the frame.
+        frame.store_ref(env, static_cast<std::uint8_t>(reg_idx), thiz,
+                        0, /*borrowed=*/true);
+        ++reg_idx;
+    }
+    std::size_t scalar_idx = 0;
+    std::size_t ref_idx = 0;
+    for (std::uint8_t i = 0; i < meta->param_count; ++i) {
+        const std::uint8_t kind =
+            program.methods.param_kinds[meta->param_kinds_rel_off + i];
+        const bool wide = kind == shld::value_kind::LONG ||
+                          kind == shld::value_kind::DOUBLE;
+        if (reg_idx + (wide ? 2 : 1) > frame.reg_count) {
+            result.fault_register = static_cast<std::int32_t>(reg_idx);
+            result.fault_frame_size = frame.reg_count;
+            return fail(Status::kRegisterOutOfBounds,
+                        "parameter slot out of bounds");
+        }
+        if (kind == shld::value_kind::OBJ) {
+            if (args.arrays) {
+                jobject ref = env->GetObjectArrayElement(
+                    args.ref_array, static_cast<jsize>(ref_idx));
+                if (env->ExceptionCheck() == JNI_TRUE) {
+                    if (ref != nullptr) env->DeleteLocalRef(ref);
+                    result.status = Status::kJniException;
+                    Runner cleanup(program, *meta, frame, env, 0, result);
+                    return result.status;
+                }
+                // The element fetch minted this local reference;
+                // the frame slot owns it now.
+                frame.store_ref(env, static_cast<std::uint8_t>(reg_idx), ref);
+            } else {
+                frame.store_ref(env, static_cast<std::uint8_t>(reg_idx),
+                                args.fast_refs[ref_idx], 0,
+                                /*borrowed=*/true);
+            }
+            ++ref_idx;
+            ++reg_idx;
+        } else {
+            frame.regs[reg_idx].set_raw(
+                normalize_scalar(scalars[scalar_idx], kind), kind);
+            ++scalar_idx;
+            reg_idx += wide ? 2 : 1;
+        }
+    }
+    result.fault_method_id = method_id;
+    Runner runner(program, *meta, frame, env, max_steps, result);
+    const Status exec_status = runner.run();
+    if (exec_status == Status::kOk &&
+        meta->ret_kind != shld::value_kind::VOID &&
+        meta->ret_kind != shld::value_kind::OBJ) {
+        result.i64_value = normalize_scalar(result.i64_value, meta->ret_kind);
+        result.i32_value = static_cast<std::int32_t>(
+            static_cast<std::uint32_t>(result.i64_value & 0xffffffffull));
+    }
+    if (exec_status != Status::kOk && env->ExceptionCheck() != JNI_TRUE) {
+        char message[224];
+        if (result.fault_opcode >= 0) {
+            std::snprintf(message, sizeof(message),
+                          "%s (method=%u pc=%zu opcode=0x%02x reg=%d regs=%zu native=%s)",
+                          status_to_string(exec_status), method_id,
+                          result.fault_pc,
+                          static_cast<unsigned>(result.fault_opcode),
+                          result.fault_register, result.fault_frame_size,
+                          kNativeAbiMarker);
+        } else {
+            std::snprintf(message, sizeof(message), "%s (method=%u native=%s)",
+                          status_to_string(exec_status), method_id,
+                          kNativeAbiMarker);
+        }
+        throw_runtime_exception(env, message);
+    }
+    return exec_status;
+}
+
+}  // namespace
+
+Status VmpInterpreter::execute_jni_fast(JNIEnv* env,
+                                        const container::VmpProgram& program,
+                                        std::uint32_t method_id,
+                                        jobject thiz,
+                                        const std::uint64_t* scalars,
+                                        jobject r0,
+                                        jobject r1,
+                                        ExecuteResult& result,
+                                        std::size_t max_steps) const noexcept {
+    EntryArgs args;
+    args.fast_scalars = scalars;
+    args.fast_refs[0] = r0;
+    args.fast_refs[1] = r1;
+    args.arrays = false;
+    return execute_jni_entry(env, program, method_id, thiz, args, result,
+                             max_steps);
+}
+
+Status VmpInterpreter::execute_jni_arrays(JNIEnv* env,
+                                          const container::VmpProgram& program,
+                                          std::uint32_t method_id,
+                                          jobject thiz,
+                                          jlongArray scalars,
+                                          jobjectArray refs,
+                                          ExecuteResult& result,
+                                          std::size_t max_steps) const noexcept {
+    EntryArgs args;
+    args.scalar_array = scalars;
+    args.ref_array = refs;
+    args.arrays = true;
+    return execute_jni_entry(env, program, method_id, thiz, args, result,
+                             max_steps);
+}
+
 }  // namespace shield

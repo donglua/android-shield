@@ -8,13 +8,19 @@ import java.io.InputStream;
  * Bridge between virtualized method stubs and the native VMP
  * interpreter in {@code libshield.so}.
  *
- * <p>The class name and the ten {@code exec*} signatures are the
+ * <p>The class name and the nine {@code exec*} signatures are the
  * shared contract defined in {@code protocol/shld_spec.toml} and
- * {@code docs/shield-dex.md} section 6.1: generated stubs box their
- * arguments with the JDK {@code valueOf} overloads and dispatch to
- * the entry point matching the original return type, passing the
- * receiver separately so parameterless instance methods need no
- * argument array allocation.
+ * {@code docs/shield-dex.md} section 6.1. Generated stubs pass
+ * scalar arguments unboxed as raw {@code long} bit patterns (float
+ * bits in the low 32 bits) and reference arguments directly, in
+ * three tiers by parameter shape: {@code exec0*} for parameterless
+ * methods, {@code execFast*} for up to four scalars and two
+ * references in registers, and {@code execArr*} with a
+ * {@code long[]} / {@code Object[]} pair (either may be
+ * {@code null} when that parameter class is empty) otherwise. The
+ * return channel is {@code V} (void), {@code J} (every scalar
+ * return kind as a normalized {@code long} bit pattern), or
+ * {@code L} (reference). Tier 0 and Tier 1 allocate nothing.
  *
  * <p>Initialization loads the native library and hands the
  * application class loader to {@link #nativeInit(ClassLoader)},
@@ -73,23 +79,30 @@ public final class VmpRuntime {
         }
     }
 
-    public static native void execVoid(int methodId, Object thiz, Object[] args);
+    public static native void exec0V(int methodId, Object thiz);
 
-    public static native boolean execBoolean(int methodId, Object thiz, Object[] args);
+    public static native long exec0J(int methodId, Object thiz);
 
-    public static native byte execByte(int methodId, Object thiz, Object[] args);
+    public static native Object exec0L(int methodId, Object thiz);
 
-    public static native char execChar(int methodId, Object thiz, Object[] args);
+    public static native void execFastV(int methodId, Object thiz,
+                                        long s0, long s1, long s2, long s3,
+                                        Object r0, Object r1);
 
-    public static native short execShort(int methodId, Object thiz, Object[] args);
+    public static native long execFastJ(int methodId, Object thiz,
+                                        long s0, long s1, long s2, long s3,
+                                        Object r0, Object r1);
 
-    public static native int execInt(int methodId, Object thiz, Object[] args);
+    public static native Object execFastL(int methodId, Object thiz,
+                                          long s0, long s1, long s2, long s3,
+                                          Object r0, Object r1);
 
-    public static native long execLong(int methodId, Object thiz, Object[] args);
+    public static native void execArrV(int methodId, Object thiz,
+                                       long[] scalars, Object[] refs);
 
-    public static native float execFloat(int methodId, Object thiz, Object[] args);
+    public static native long execArrJ(int methodId, Object thiz,
+                                       long[] scalars, Object[] refs);
 
-    public static native double execDouble(int methodId, Object thiz, Object[] args);
-
-    public static native Object execObject(int methodId, Object thiz, Object[] args);
+    public static native Object execArrL(int methodId, Object thiz,
+                                         long[] scalars, Object[] refs);
 }

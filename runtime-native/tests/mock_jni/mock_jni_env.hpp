@@ -75,6 +75,7 @@ struct MockJniState {
     std::atomic<std::size_t> get_array_length_calls{0};
     std::atomic<std::size_t> is_instance_of_calls{0};
     std::atomic<std::size_t> get_object_array_element_calls{0};
+    std::atomic<std::size_t> get_long_array_region_calls{0};
     std::atomic<std::size_t> call_object_method_calls{0};
     std::atomic<std::size_t> get_object_class_calls{0};
     std::atomic<std::size_t> is_same_object_calls{0};
@@ -787,6 +788,7 @@ public:
         };
         jni_table.NewLongArray = [](JNIEnv*, jsize length) -> jlongArray { return reinterpret_cast<jlongArray>(detail::make_mock_array(length, 8, 'J')); };
         jni_table.GetLongArrayRegion = [](JNIEnv*, jlongArray array, jsize start, jsize len, jlong* buf) {
+            ++mock_state_slot()->get_long_array_region_calls;
             auto* a = reinterpret_cast<MockPrimArray*>(array);
             detail::check_region_type(array, 'J');
             if (a != nullptr && buf != nullptr && start >= 0 && len >= 0 &&

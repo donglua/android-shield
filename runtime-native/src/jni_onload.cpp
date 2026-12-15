@@ -131,11 +131,11 @@ jobjectArray native_install_dex(JNIEnv* env, jclass, jbyteArray payload,
     return result;
 }
 
-bool run_method(JNIEnv* env,
-                jint method_id,
-                jobject thiz,
-                jobjectArray args,
-                shield::ExecuteResult& result) {
+// The nine exec* entry points share one dispatch: Tier 0 and
+// Tier 1 go through the unboxed register entry, Tier 2 through
+// the array entry. The J channel returns every scalar return
+// kind as a normalized jlong bit pattern; the stub re-narrows.
+const shield::container::VmpProgram* require_program(JNIEnv* env) {
     const shield::container::VmpProgram* program =
         shield::runtime::loaded_program();
     if (program == nullptr) {
@@ -145,73 +145,107 @@ bool run_method(JNIEnv* env,
                                    shield::runtime::load_status()));
             env->DeleteLocalRef(exc);
         }
-        return false;
     }
-    shield::VmpInterpreter interpreter;
-    const shield::Status status = interpreter.execute_jni(
-        env, *program, static_cast<std::uint32_t>(method_id), thiz, args,
-        result);
-    return status == shield::Status::kOk;
+    return program;
 }
 
-void exec_void(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
-    shield::ExecuteResult result;
-    run_method(env, method_id, thiz, args, result);
+bool run_fast(JNIEnv* env,
+              jint method_id,
+              jobject thiz,
+              const std::uint64_t* scalars,
+              jobject r0,
+              jobject r1,
+              shield::ExecuteResult& result) {
+    const shield::container::VmpProgram* program = require_program(env);
+    if (program == nullptr) return false;
+    shield::VmpInterpreter interpreter;
+    return interpreter.execute_jni_fast(
+               env, *program, static_cast<std::uint32_t>(method_id), thiz,
+               scalars, r0, r1, result) == shield::Status::kOk;
 }
-jboolean exec_boolean(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
-    shield::ExecuteResult result;
-    return run_method(env, method_id, thiz, args, result)
-               ? static_cast<jboolean>(result.i32_value & 1)
-               : JNI_FALSE;
+
+bool run_arrays(JNIEnv* env,
+                jint method_id,
+                jobject thiz,
+                jlongArray scalars,
+                jobjectArray refs,
+                shield::ExecuteResult& result) {
+    const shield::container::VmpProgram* program = require_program(env);
+    if (program == nullptr) return false;
+    shield::VmpInterpreter interpreter;
+    return interpreter.execute_jni_arrays(
+               env, *program, static_cast<std::uint32_t>(method_id), thiz,
+               scalars, refs, result) == shield::Status::kOk;
 }
-jbyte exec_byte(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+
+void exec_0_v(JNIEnv* env, jclass, jint method_id, jobject thiz) {
     shield::ExecuteResult result;
-    return run_method(env, method_id, thiz, args, result)
-               ? static_cast<jbyte>(result.i32_value)
-               : 0;
+    run_fast(env, method_id, thiz, nullptr, nullptr, nullptr, result);
 }
-jchar exec_char(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+jlong exec_0_j(JNIEnv* env, jclass, jint method_id, jobject thiz) {
     shield::ExecuteResult result;
-    return run_method(env, method_id, thiz, args, result)
-               ? static_cast<jchar>(result.i32_value)
-               : 0;
-}
-jshort exec_short(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
-    shield::ExecuteResult result;
-    return run_method(env, method_id, thiz, args, result)
-               ? static_cast<jshort>(result.i32_value)
-               : 0;
-}
-jint exec_int(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
-    shield::ExecuteResult result;
-    return run_method(env, method_id, thiz, args, result) ? result.i32_value : 0;
-}
-jlong exec_long(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
-    shield::ExecuteResult result;
-    return run_method(env, method_id, thiz, args, result)
+    return run_fast(env, method_id, thiz, nullptr, nullptr, nullptr, result)
                ? static_cast<jlong>(result.i64_value)
                : 0;
 }
-jfloat exec_float(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
-    shield::ExecuteResult result;
-    if (!run_method(env, method_id, thiz, args, result)) return 0.0f;
-    const std::uint32_t bits = static_cast<std::uint32_t>(result.i64_value);
-    jfloat value;
-    __builtin_memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-jdouble exec_double(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
-    shield::ExecuteResult result;
-    if (!run_method(env, method_id, thiz, args, result)) return 0.0;
-    jdouble value;
-    __builtin_memcpy(&value, &result.i64_value, sizeof(value));
-    return value;
-}
-jobject exec_object(JNIEnv* env, jclass, jint method_id, jobject thiz, jobjectArray args) {
+jobject exec_0_l(JNIEnv* env, jclass, jint method_id, jobject thiz) {
     shield::ExecuteResult result;
     // obj_value is a local reference owned by the caller frame.
-    return run_method(env, method_id, thiz, args, result) ? result.obj_value
-                                                          : nullptr;
+    return run_fast(env, method_id, thiz, nullptr, nullptr, nullptr, result)
+               ? result.obj_value
+               : nullptr;
+}
+
+void exec_fast_v(JNIEnv* env, jclass, jint method_id, jobject thiz,
+                 jlong s0, jlong s1, jlong s2, jlong s3,
+                 jobject r0, jobject r1) {
+    const std::uint64_t scalars[4] = {
+        static_cast<std::uint64_t>(s0), static_cast<std::uint64_t>(s1),
+        static_cast<std::uint64_t>(s2), static_cast<std::uint64_t>(s3)};
+    shield::ExecuteResult result;
+    run_fast(env, method_id, thiz, scalars, r0, r1, result);
+}
+jlong exec_fast_j(JNIEnv* env, jclass, jint method_id, jobject thiz,
+                  jlong s0, jlong s1, jlong s2, jlong s3,
+                  jobject r0, jobject r1) {
+    const std::uint64_t scalars[4] = {
+        static_cast<std::uint64_t>(s0), static_cast<std::uint64_t>(s1),
+        static_cast<std::uint64_t>(s2), static_cast<std::uint64_t>(s3)};
+    shield::ExecuteResult result;
+    return run_fast(env, method_id, thiz, scalars, r0, r1, result)
+               ? static_cast<jlong>(result.i64_value)
+               : 0;
+}
+jobject exec_fast_l(JNIEnv* env, jclass, jint method_id, jobject thiz,
+                    jlong s0, jlong s1, jlong s2, jlong s3,
+                    jobject r0, jobject r1) {
+    const std::uint64_t scalars[4] = {
+        static_cast<std::uint64_t>(s0), static_cast<std::uint64_t>(s1),
+        static_cast<std::uint64_t>(s2), static_cast<std::uint64_t>(s3)};
+    shield::ExecuteResult result;
+    return run_fast(env, method_id, thiz, scalars, r0, r1, result)
+               ? result.obj_value
+               : nullptr;
+}
+
+void exec_arr_v(JNIEnv* env, jclass, jint method_id, jobject thiz,
+                jlongArray scalars, jobjectArray refs) {
+    shield::ExecuteResult result;
+    run_arrays(env, method_id, thiz, scalars, refs, result);
+}
+jlong exec_arr_j(JNIEnv* env, jclass, jint method_id, jobject thiz,
+                 jlongArray scalars, jobjectArray refs) {
+    shield::ExecuteResult result;
+    return run_arrays(env, method_id, thiz, scalars, refs, result)
+               ? static_cast<jlong>(result.i64_value)
+               : 0;
+}
+jobject exec_arr_l(JNIEnv* env, jclass, jint method_id, jobject thiz,
+                   jlongArray scalars, jobjectArray refs) {
+    shield::ExecuteResult result;
+    return run_arrays(env, method_id, thiz, scalars, refs, result)
+               ? result.obj_value
+               : nullptr;
 }
 
 }  // namespace
@@ -233,27 +267,29 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     static const JNINativeMethod kMethods[] = {
         {"nativeInit", "(Ljava/lang/ClassLoader;)V",
          reinterpret_cast<void*>(&native_init)},
-        {"execVoid", "(ILjava/lang/Object;[Ljava/lang/Object;)V",
-         reinterpret_cast<void*>(&exec_void)},
-        {"execBoolean", "(ILjava/lang/Object;[Ljava/lang/Object;)Z",
-         reinterpret_cast<void*>(&exec_boolean)},
-        {"execByte", "(ILjava/lang/Object;[Ljava/lang/Object;)B",
-         reinterpret_cast<void*>(&exec_byte)},
-        {"execChar", "(ILjava/lang/Object;[Ljava/lang/Object;)C",
-         reinterpret_cast<void*>(&exec_char)},
-        {"execShort", "(ILjava/lang/Object;[Ljava/lang/Object;)S",
-         reinterpret_cast<void*>(&exec_short)},
-        {"execInt", "(ILjava/lang/Object;[Ljava/lang/Object;)I",
-         reinterpret_cast<void*>(&exec_int)},
-        {"execLong", "(ILjava/lang/Object;[Ljava/lang/Object;)J",
-         reinterpret_cast<void*>(&exec_long)},
-        {"execFloat", "(ILjava/lang/Object;[Ljava/lang/Object;)F",
-         reinterpret_cast<void*>(&exec_float)},
-        {"execDouble", "(ILjava/lang/Object;[Ljava/lang/Object;)D",
-         reinterpret_cast<void*>(&exec_double)},
-        {"execObject",
-         "(ILjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-         reinterpret_cast<void*>(&exec_object)},
+        {"exec0V", "(ILjava/lang/Object;)V",
+         reinterpret_cast<void*>(&exec_0_v)},
+        {"exec0J", "(ILjava/lang/Object;)J",
+         reinterpret_cast<void*>(&exec_0_j)},
+        {"exec0L", "(ILjava/lang/Object;)Ljava/lang/Object;",
+         reinterpret_cast<void*>(&exec_0_l)},
+        {"execFastV",
+         "(ILjava/lang/Object;JJJJLjava/lang/Object;Ljava/lang/Object;)V",
+         reinterpret_cast<void*>(&exec_fast_v)},
+        {"execFastJ",
+         "(ILjava/lang/Object;JJJJLjava/lang/Object;Ljava/lang/Object;)J",
+         reinterpret_cast<void*>(&exec_fast_j)},
+        {"execFastL",
+         "(ILjava/lang/Object;JJJJLjava/lang/Object;Ljava/lang/Object;)"
+         "Ljava/lang/Object;",
+         reinterpret_cast<void*>(&exec_fast_l)},
+        {"execArrV", "(ILjava/lang/Object;[J[Ljava/lang/Object;)V",
+         reinterpret_cast<void*>(&exec_arr_v)},
+        {"execArrJ", "(ILjava/lang/Object;[J[Ljava/lang/Object;)J",
+         reinterpret_cast<void*>(&exec_arr_j)},
+        {"execArrL",
+         "(ILjava/lang/Object;[J[Ljava/lang/Object;)Ljava/lang/Object;",
+         reinterpret_cast<void*>(&exec_arr_l)},
     };
     const jint registered = env->RegisterNatives(
         bridge, kMethods,
