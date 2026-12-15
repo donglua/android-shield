@@ -938,10 +938,12 @@ fn remap_code(
 }
 
 fn remap_class_data(
+    class_def_index: usize,
     data: &mut ClassData,
     table: &RemapTable,
     call_sites: usize,
     method_handles: usize,
+    discard_code: &BTreeSet<(usize, u32)>,
 ) -> Result<(), RemapError> {
     for field in data
         .static_fields
@@ -957,9 +959,12 @@ fn remap_class_data(
         .iter_mut()
         .chain(data.virtual_methods.iter_mut())
     {
+        let discarded = discard_code.contains(&(class_def_index, method.method_idx));
         method.method_idx = map_index(&table.methods, "method_ids", method.method_idx)?;
-        if let Some(code) = &mut method.code {
-            remap_code(code, table, call_sites, method_handles)?;
+        if !discarded {
+            if let Some(code) = &mut method.code {
+                remap_code(code, table, call_sites, method_handles)?;
+            }
         }
     }
     data.direct_methods.sort_by_key(|m| m.method_idx);
@@ -988,6 +993,32 @@ pub fn remap_dex_dropping_strings(
     additions: &SymbolAdditions,
     drop_strings: &BTreeSet<u32>,
 ) -> Result<RemapOutcome, RemapError> {
+    remap_dex_impl(dex, additions, drop_strings, &BTreeSet::new())
+}
+
+/// Like [`remap_dex_dropping_strings`], but the code of methods in
+/// `discard_code` (`(class_def_index, method_idx)` pairs) is left
+/// unrewritten and excluded from the `21c` const-string check:
+/// the caller replaces that code wholesale before writing (stub
+/// replacement after virtualization), so strings referenced only
+/// by discarded code may be dropped even though the stale
+/// operands still name them. Writing the outcome without
+/// replacing every discarded method's code would corrupt the DEX.
+pub fn remap_dex_reclaiming_strings(
+    dex: &DexFile,
+    additions: &SymbolAdditions,
+    drop_strings: &BTreeSet<u32>,
+    discard_code: &BTreeSet<(usize, u32)>,
+) -> Result<RemapOutcome, RemapError> {
+    remap_dex_impl(dex, additions, drop_strings, discard_code)
+}
+
+fn remap_dex_impl(
+    dex: &DexFile,
+    additions: &SymbolAdditions,
+    drop_strings: &BTreeSet<u32>,
+    discard_code: &BTreeSet<(usize, u32)>,
+) -> Result<RemapOutcome, RemapError> {
     if dex.header.link_size != 0
         || dex
             .map_list
@@ -997,14 +1028,14 @@ pub fn remap_dex_dropping_strings(
         return Err(RemapError::UnsupportedDexFeature);
     }
     let tables = build_tables(dex, additions, drop_strings)?;
-    rules::check_const_string_remap(dex, &tables.table.strings).map_err(|_| {
-        RemapError::DexIndexOverflow {
+    rules::check_const_string_remap_excluding(dex, &tables.table.strings, discard_code).map_err(
+        |_| RemapError::DexIndexOverflow {
             table: "string_ids (const-string 21c)",
             current: dex.strings.len(),
             added: tables.strings.len().saturating_sub(dex.strings.len()),
             limit: 65_536,
-        }
-    })?;
+        },
+    )?;
     let table = tables.table;
     let call_sites_len = dex.call_sites.len();
     let method_handles_len = dex.method_handles.len();
@@ -1033,8 +1064,17 @@ pub fn remap_dex_dropping_strings(
             }
         }
     }
-    for data in out.class_data.iter_mut().flatten() {
-        remap_class_data(data, &table, call_sites_len, method_handles_len)?;
+    for (class_def_index, data) in out.class_data.iter_mut().enumerate() {
+        if let Some(data) = data {
+            remap_class_data(
+                class_def_index,
+                data,
+                &table,
+                call_sites_len,
+                method_handles_len,
+                discard_code,
+            )?;
+        }
     }
     for directory in out.annotations.iter_mut().flatten() {
         if let Some(set) = &mut directory.class_annotations {
@@ -1451,6 +1491,141 @@ mod tests {
             &BTreeSet::from([hello_idx]),
         )
         .is_err());
+    }
+
+    #[test]
+    fn reclaiming_discarded_code_strings_recovers_const_string_overflow() {
+        // String table over 64K entries; retained code const-strings
+        // index 65535 and discarded (to-be-stubbed) code references
+        // 200 early entries. Bridge injection alone pushes the
+        // retained operand past the 21c limit.
+        let mut values: Vec<String> = [
+            "<init>",
+            "I",
+            "Lcom/example/A;",
+            "Ljava/lang/Object;",
+            "V",
+            "run",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        values.extend((0..65_540).map(|i| format!("s{i:06}")));
+        let strings: Vec<StringId> = values.iter().map(|v| string_id(v)).collect();
+        let target_value = values[65_535].clone();
+        let mut run_insns: Vec<u16> = Vec::new();
+        for i in 0..200u16 {
+            run_insns.extend_from_slice(&[0x001a, 6 + i]);
+        }
+        run_insns.extend_from_slice(&[0x1012, 0x000f]);
+        let code = |insns| CodeItem {
+            registers_size: 1,
+            ins_size: 0,
+            outs_size: 0,
+            debug_info_off: 0,
+            debug_info: None,
+            insns,
+            tries: vec![],
+            handlers: vec![],
+        };
+        let dex = DexFile::new(
+            header(),
+            vec![],
+            strings,
+            vec![
+                TypeId { descriptor_idx: 1 },
+                TypeId { descriptor_idx: 2 },
+                TypeId { descriptor_idx: 3 },
+                TypeId { descriptor_idx: 4 },
+            ],
+            vec![
+                ProtoId {
+                    shorty_idx: 1,
+                    return_type_idx: 0,
+                    parameters_off: 0,
+                    parameters: vec![],
+                },
+                ProtoId {
+                    shorty_idx: 4,
+                    return_type_idx: 3,
+                    parameters_off: 0,
+                    parameters: vec![],
+                },
+            ],
+            vec![],
+            vec![
+                MethodId {
+                    class_idx: 1,
+                    proto_idx: 1,
+                    name_idx: 0,
+                },
+                MethodId {
+                    class_idx: 1,
+                    proto_idx: 0,
+                    name_idx: 5,
+                },
+            ],
+            vec![ClassDef {
+                class_idx: 1,
+                access_flags: 0x1,
+                superclass_idx: 2,
+                interfaces_off: 0,
+                interfaces: vec![],
+                source_file_idx: NO_INDEX,
+                annotations_off: 0,
+                class_data_off: 1,
+                static_values_off: 0,
+                static_values: None,
+            }],
+            vec![Some(ClassData {
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![
+                    EncodedMethod {
+                        method_idx: 0,
+                        access_flags: 0x1_0001,
+                        code_off: 1,
+                        code: Some(code(vec![0x001a, 65_535, 0x000e])),
+                    },
+                    EncodedMethod {
+                        method_idx: 1,
+                        access_flags: 0x9,
+                        code_off: 1,
+                        code: Some(code(run_insns)),
+                    },
+                ],
+                virtual_methods: vec![],
+            })],
+            vec![None],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let additions = bridge_symbol_additions_for("Lcom/shield/rt/VmpRuntime;", &["I"], &[]);
+        assert!(matches!(
+            remap_dex(&dex, &additions).unwrap_err(),
+            RemapError::DexIndexOverflow {
+                table: "string_ids (const-string 21c)",
+                ..
+            }
+        ));
+        let drop: BTreeSet<u32> = (6..206).collect();
+        // Dropping without discarding the referencing code fails.
+        assert!(remap_dex_dropping_strings(&dex, &additions, &drop).is_err());
+        let outcome =
+            remap_dex_reclaiming_strings(&dex, &additions, &drop, &BTreeSet::from([(0, 1)]))
+                .unwrap();
+        let retained = &outcome.dex.class_data[0].as_ref().unwrap().direct_methods[0]
+            .code
+            .as_ref()
+            .unwrap()
+            .insns;
+        assert!((retained[1] as usize) < 65_536);
+        assert_eq!(
+            outcome.dex.string(retained[1] as u32),
+            Some(target_value.as_str())
+        );
+        assert!(outcome.dex.strings.len() < dex.strings.len());
     }
 
     #[test]

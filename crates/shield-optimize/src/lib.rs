@@ -829,6 +829,20 @@ pub fn analyze_with(dexes: &[DexFile], context: &AnalyzeContext) -> OptimizePlan
     }
 }
 
+/// String indices referenced by nothing in `dex` once the code
+/// (including debug info) of `method_indices` is gone, while the
+/// methods themselves, their annotations, and every ID table stay.
+/// This is the set stub replacement makes reclaimable: a
+/// virtualized method's const-strings live on in the payload, so
+/// entries no retained structure names can leave the string
+/// table. Unscannable retained code yields an empty set.
+pub fn strings_unreferenced_without_code(
+    dex: &DexFile,
+    method_indices: &HashSet<u32>,
+) -> Vec<u32> {
+    unreferenced_strings(dex, method_indices).0
+}
+
 /// Strings referenced by nothing in `dex` once `removed_methods`
 /// (method indices) are gone.
 fn unreferenced_strings(dex: &DexFile, removed_methods: &HashSet<u32>) -> (Vec<u32>, usize) {

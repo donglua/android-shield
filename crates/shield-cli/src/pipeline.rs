@@ -38,7 +38,7 @@ use shield_dex::extractor::{
 use shield_dex::model::DexFile;
 use shield_dex::remap::{
     bridge_symbol_additions_for, bridge_symbols_for, remap_dex, remap_dex_dropping_strings,
-    RemapError, RemapOutcome, SymbolAdditions,
+    remap_dex_reclaiming_strings, RemapError, RemapOutcome, SymbolAdditions,
 };
 use shield_dex::rules::{
     check_dex_features, check_eligibility, check_invoke_super_interface,
@@ -1183,14 +1183,57 @@ pub fn protect(
             }));
             let return_refs: Vec<&str> = returns.iter().map(String::as_str).collect();
             let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            match remap_dex(
-                &dex_files[dex_index],
-                &bridge_symbol_additions_for(
-                    isa::bridge::CLASS_DESCRIPTOR,
-                    &return_refs,
-                    &param_refs,
-                ),
-            ) {
+            let additions = bridge_symbol_additions_for(
+                isa::bridge::CLASS_DESCRIPTOR,
+                &return_refs,
+                &param_refs,
+            );
+            // On index overflow, retry once reclaiming the strings
+            // only virtualized code references: stub replacement
+            // discards that code (the payload carries its strings),
+            // so those entries can leave the table and pull
+            // retained `const-string` operands back under the 21c
+            // limit. A DEX that still overflows is skipped whole,
+            // exactly as without the retry.
+            let remapped = remap_dex(&dex_files[dex_index], &additions).or_else(|error| {
+                if !matches!(error, RemapError::DexIndexOverflow { .. }) {
+                    return Err(error);
+                }
+                let discard: std::collections::BTreeSet<(usize, u32)> = dex_pending
+                    .iter()
+                    .map(|item| (item.selected.class_def_index, item.selected.method_idx))
+                    .collect();
+                let method_indices: std::collections::HashSet<u32> =
+                    discard.iter().map(|&(_, method_idx)| method_idx).collect();
+                let drop: std::collections::BTreeSet<u32> =
+                    shield_optimize::strings_unreferenced_without_code(
+                        &dex_files[dex_index],
+                        &method_indices,
+                    )
+                    .into_iter()
+                    .collect();
+                if drop.is_empty() {
+                    return Err(error);
+                }
+                match remap_dex_reclaiming_strings(
+                    &dex_files[dex_index],
+                    &additions,
+                    &drop,
+                    &discard,
+                ) {
+                    Ok(outcome) => {
+                        report.warnings.push(format!(
+                            "{dex_entry}: index overflow recovered by reclaiming {} strings unreferenced after virtualization ({} -> {} string_ids)",
+                            drop.len(),
+                            dex_files[dex_index].strings.len(),
+                            outcome.dex.strings.len()
+                        ));
+                        Ok(outcome)
+                    }
+                    Err(_) => Err(error),
+                }
+            });
+            match remapped {
                 Ok(outcome) => remap_outcomes.push(Some(outcome)),
                 Err(error @ RemapError::DexIndexOverflow { .. }) => {
                     report.warnings.push(format!(
@@ -2875,6 +2918,209 @@ mod tests {
         assert_eq!(cov.per_dex[1].dex_entry, "classes2.dex");
         assert_eq!(cov.per_dex[1].skipped_methods, 2);
         assert!(coverage_summary(&report).contains("DEX_INDEX_OVERFLOW 2"));
+        assert!(verify(&signed, None, false).unwrap().contains("verify: ok"));
+    }
+
+    /// DEX whose string table exceeds 64K entries: a retained
+    /// constructor const-strings the entry at index 65535, and a
+    /// virtualizable method const-strings 200 early entries.
+    /// Bridge-symbol injection alone pushes the retained operand
+    /// past the 21c limit; reclaiming the strings only the
+    /// virtualized code references pulls it back under.
+    fn string_overflow_dex() -> Vec<u8> {
+        use shield_dex::header::{DexHeader, ENDIAN_TAG, HEADER_SIZE, NO_INDEX};
+        use shield_dex::model::{
+            ClassData, ClassDef, CodeItem, EncodedMethod, MethodId, ProtoId, StringId, TypeId,
+        };
+        let mut values: Vec<String> = [
+            "<init>",
+            "I",
+            "Lcom/example/Calc;",
+            "Ljava/lang/Object;",
+            "V",
+            "add",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        values.extend((0..65_540).map(|i| format!("s{i:06}")));
+        let strings: Vec<StringId> = values
+            .iter()
+            .map(|value| StringId {
+                data_offset: 0,
+                utf16_size: value.len() as u32,
+                mutf8: value.as_bytes().to_vec(),
+                value: value.clone(),
+            })
+            .collect();
+        // Fillers start at index 6; the retained operand is 65535.
+        let target = 65_535u16;
+        let mut add_insns: Vec<u16> = Vec::new();
+        for i in 0..200u16 {
+            add_insns.extend_from_slice(&[0x001a, 6 + i]); // const-string v0, filler
+        }
+        add_insns.extend_from_slice(&[0x1012, 0x000f]); // const/4 v0, 1; return v0
+        let code = |registers_size, ins_size, insns| CodeItem {
+            registers_size,
+            ins_size,
+            outs_size: 0,
+            debug_info_off: 0,
+            debug_info: None,
+            insns,
+            tries: vec![],
+            handlers: vec![],
+        };
+        let dex = DexFile::new(
+            DexHeader {
+                version: 35,
+                checksum: 0,
+                signature: [0; 20],
+                file_size: 0,
+                header_size: HEADER_SIZE as u32,
+                endian_tag: ENDIAN_TAG,
+                link_size: 0,
+                link_off: 0,
+                map_off: 0,
+                string_ids_size: 0,
+                string_ids_off: 0,
+                type_ids_size: 0,
+                type_ids_off: 0,
+                proto_ids_size: 0,
+                proto_ids_off: 0,
+                field_ids_size: 0,
+                field_ids_off: 0,
+                method_ids_size: 0,
+                method_ids_off: 0,
+                class_defs_size: 0,
+                class_defs_off: 0,
+                data_size: 0,
+                data_off: 0,
+            },
+            vec![],
+            strings,
+            vec![
+                TypeId { descriptor_idx: 1 },
+                TypeId { descriptor_idx: 2 },
+                TypeId { descriptor_idx: 3 },
+                TypeId { descriptor_idx: 4 },
+            ],
+            vec![
+                ProtoId {
+                    shorty_idx: 1,
+                    return_type_idx: 0,
+                    parameters_off: 0,
+                    parameters: vec![],
+                },
+                ProtoId {
+                    shorty_idx: 4,
+                    return_type_idx: 3,
+                    parameters_off: 0,
+                    parameters: vec![],
+                },
+            ],
+            vec![],
+            vec![
+                MethodId {
+                    class_idx: 1,
+                    proto_idx: 1,
+                    name_idx: 0,
+                },
+                MethodId {
+                    class_idx: 1,
+                    proto_idx: 0,
+                    name_idx: 5,
+                },
+            ],
+            vec![ClassDef {
+                class_idx: 1,
+                access_flags: 0x1,
+                superclass_idx: 2,
+                interfaces_off: 0,
+                interfaces: vec![],
+                source_file_idx: NO_INDEX,
+                annotations_off: 0,
+                class_data_off: 1,
+                static_values_off: 0,
+                static_values: None,
+            }],
+            vec![Some(ClassData {
+                static_fields: vec![],
+                instance_fields: vec![],
+                direct_methods: vec![
+                    EncodedMethod {
+                        method_idx: 0,
+                        access_flags: 0x1_0001,
+                        code_off: 1,
+                        code: Some(code(1, 1, vec![0x001a, target, 0x000e])),
+                    },
+                    EncodedMethod {
+                        method_idx: 1,
+                        access_flags: 0x9,
+                        code_off: 1,
+                        code: Some(code(1, 0, add_insns)),
+                    },
+                ],
+                virtual_methods: vec![],
+            })],
+            vec![None],
+            vec![],
+            vec![],
+            vec![],
+        );
+        write_dex(&dex).unwrap()
+    }
+
+    #[test]
+    fn protect_recovers_string_overflow_dex_by_reclaiming_strings() {
+        // classes2.dex has >64K strings and a retained const-string
+        // operand at the 21c boundary: bridge injection alone
+        // overflows it, reclaiming strings only virtualized code
+        // references recovers the DEX instead of skipping it whole.
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                [3, 0, 8, 0].repeat(16),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new(
+                "classes2.dex",
+                CompressionMethod::Deflated,
+                string_overflow_dex(),
+            ),
+        ])
+        .unwrap();
+        let config = Config::parse(
+            "version: 1\nmode: fast\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+        )
+        .unwrap();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: Vec::new(),
+            seed: Some(42),
+        };
+        let (signed, report) = protect(&apk, &options).unwrap();
+        assert!(
+            report
+                .protected
+                .iter()
+                .any(|m| m.dex_entry == "classes2.dex" && m.method_name == "add"),
+            "protected: {:?}, warnings: {:?}",
+            report.protected,
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("classes2.dex") && w.contains("index overflow recovered")),
+            "{:?}",
+            report.warnings
+        );
         assert!(verify(&signed, None, false).unwrap().contains("verify: ok"));
     }
 

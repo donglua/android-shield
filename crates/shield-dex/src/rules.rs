@@ -1493,8 +1493,24 @@ pub fn estimate_stub_additions_for(
 /// the DEX references; a short remap table is treated as overflow
 /// rather than guessed.
 pub fn check_const_string_remap(dex: &DexFile, string_remap: &[u32]) -> Result<(), SkipReason> {
-    for data in dex.class_data.iter().flatten() {
+    check_const_string_remap_excluding(dex, string_remap, &std::collections::BTreeSet::new())
+}
+
+/// Like [`check_const_string_remap`], but methods in `discard`
+/// (`(class_def_index, method_idx)` pairs) are not scanned: their
+/// code is about to be replaced wholesale (stub replacement), so
+/// their operands never reach the written DEX.
+pub fn check_const_string_remap_excluding(
+    dex: &DexFile,
+    string_remap: &[u32],
+    discard: &std::collections::BTreeSet<(usize, u32)>,
+) -> Result<(), SkipReason> {
+    for (class_def_index, data) in dex.class_data.iter().enumerate() {
+        let Some(data) = data else { continue };
         for method in data.direct_methods.iter().chain(&data.virtual_methods) {
+            if discard.contains(&(class_def_index, method.method_idx)) {
+                continue;
+            }
             let Some(code) = &method.code else {
                 continue;
             };
