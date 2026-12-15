@@ -738,6 +738,98 @@ pub fn is_generated_class_name(class_name: &str) -> bool {
     })
 }
 
+/// Parent map (superclass + direct interfaces) for every defined
+/// class across `dexes`, keyed by dotted class name.
+fn class_parents(dexes: &[&DexFile]) -> std::collections::HashMap<String, Vec<String>> {
+    let mut parents: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for dex in dexes {
+        for class_def in &dex.class_defs {
+            let Some(desc) = dex.type_descriptor(class_def.class_idx) else {
+                continue;
+            };
+            let cls = normalize_class_name(desc);
+            let entry = parents.entry(cls).or_default();
+            if class_def.superclass_idx != crate::header::NO_INDEX {
+                if let Some(sup) = dex.type_descriptor(class_def.superclass_idx) {
+                    entry.push(normalize_class_name(sup));
+                }
+            }
+            for &iface_idx in &class_def.interfaces {
+                if let Some(iface) = dex.type_descriptor(u32::from(iface_idx)) {
+                    entry.push(normalize_class_name(iface));
+                }
+            }
+        }
+    }
+    parents
+}
+
+/// Classes whose inheritance chain (superclass or interfaces,
+/// transitively, across MultiDex files) reaches one of `roots`.
+/// R8 original names are honoured for every step, so a renamed
+/// class or interface still matches its root. Cycles terminate.
+fn inheritance_closure(
+    dexes: &[&DexFile],
+    roots: &[&str],
+    r8: Option<&R8Mapping>,
+) -> std::collections::HashSet<String> {
+    use std::collections::{HashMap, HashSet};
+    let parents = class_parents(dexes);
+    fn reaches(
+        cls: &str,
+        parents: &HashMap<String, Vec<String>>,
+        roots: &[&str],
+        r8: Option<&R8Mapping>,
+        memo: &mut HashMap<String, bool>,
+        visiting: &mut HashSet<String>,
+    ) -> bool {
+        if let Some(&hit) = memo.get(cls) {
+            return hit;
+        }
+        if roots.contains(&cls)
+            || r8
+                .and_then(|m| m.original_class(cls))
+                .is_some_and(|orig| roots.contains(&orig))
+        {
+            memo.insert(cls.to_string(), true);
+            return true;
+        }
+        if !visiting.insert(cls.to_string()) {
+            return false;
+        }
+        let hit = parents.get(cls).is_some_and(|list| {
+            list.iter()
+                .any(|p| reaches(p, parents, roots, r8, memo, visiting))
+        });
+        visiting.remove(cls);
+        memo.insert(cls.to_string(), hit);
+        hit
+    }
+    let mut memo: HashMap<String, bool> = HashMap::new();
+    let mut visiting: HashSet<String> = HashSet::new();
+    parents
+        .keys()
+        .filter(|cls| reaches(cls, &parents, roots, r8, &mut memo, &mut visiting))
+        .cloned()
+        .collect()
+}
+
+/// True if `name` or any enclosing `$`-outer class is in `set`.
+fn in_closure(set: &std::collections::HashSet<String>, name: &str) -> bool {
+    let name = normalize_class_name(name);
+    let mut cur = name.as_str();
+    loop {
+        if set.contains(cur) {
+            return true;
+        }
+        let Some((outer, _)) = cur.rsplit_once('$') else {
+            return false;
+        };
+        cur = outer;
+    }
+}
+
 /// Cross-MultiDex UI inheritance closure for `scope: core`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutoExcludeIndex {
@@ -747,84 +839,15 @@ pub struct AutoExcludeIndex {
 impl AutoExcludeIndex {
     /// Build the UI class closure across all DEX files of an APK.
     pub fn build(dexes: &[&DexFile], r8: Option<&R8Mapping>) -> Self {
-        use std::collections::{HashMap, HashSet};
-
-        let mut parents: HashMap<String, Vec<String>> = HashMap::new();
-        for dex in dexes {
-            for class_def in &dex.class_defs {
-                let Some(desc) = dex.type_descriptor(class_def.class_idx) else {
-                    continue;
-                };
-                let cls = normalize_class_name(desc);
-                let entry = parents.entry(cls).or_default();
-                if class_def.superclass_idx != crate::header::NO_INDEX {
-                    if let Some(sup) = dex.type_descriptor(class_def.superclass_idx) {
-                        entry.push(normalize_class_name(sup));
-                    }
-                }
-                for &iface_idx in &class_def.interfaces {
-                    if let Some(iface) = dex.type_descriptor(u32::from(iface_idx)) {
-                        entry.push(normalize_class_name(iface));
-                    }
-                }
-            }
+        Self {
+            ui_classes: inheritance_closure(dexes, UI_ROOT_TYPES, r8),
         }
-
-        fn reaches_ui(
-            cls: &str,
-            parents: &HashMap<String, Vec<String>>,
-            r8: Option<&R8Mapping>,
-            memo: &mut HashMap<String, bool>,
-            visiting: &mut HashSet<String>,
-        ) -> bool {
-            if let Some(&hit) = memo.get(cls) {
-                return hit;
-            }
-            if UI_ROOT_TYPES.contains(&cls)
-                || r8
-                    .and_then(|m| m.original_class(cls))
-                    .is_some_and(|orig| UI_ROOT_TYPES.contains(&orig))
-            {
-                memo.insert(cls.to_string(), true);
-                return true;
-            }
-            if !visiting.insert(cls.to_string()) {
-                return false;
-            }
-            let hit = parents
-                .get(cls)
-                .is_some_and(|list| list.iter().any(|p| reaches_ui(p, parents, r8, memo, visiting)));
-            visiting.remove(cls);
-            memo.insert(cls.to_string(), hit);
-            hit
-        }
-
-        let mut memo: HashMap<String, bool> = HashMap::new();
-        let mut visiting: HashSet<String> = HashSet::new();
-        let all_classes: Vec<String> = parents.keys().cloned().collect();
-        let mut ui_classes = HashSet::new();
-        for cls in all_classes {
-            if reaches_ui(&cls, &parents, r8, &mut memo, &mut visiting) {
-                ui_classes.insert(cls);
-            }
-        }
-        Self { ui_classes }
     }
 
     /// True if `dex_class_name` or any enclosing `$`-outer class
     /// inherits from a UI root type.
     pub fn is_ui_class(&self, dex_class_name: &str) -> bool {
-        let name = normalize_class_name(dex_class_name);
-        let mut cur = name.as_str();
-        loop {
-            if self.ui_classes.contains(cur) {
-                return true;
-            }
-            let Some((outer, _)) = cur.rsplit_once('$') else {
-                return false;
-            };
-            cur = outer;
-        }
+        in_closure(&self.ui_classes, dex_class_name)
     }
 
     /// True if `scope: core` automatically excludes this class (UI
@@ -913,6 +936,78 @@ pub fn is_compose_method(class_name: &str, params: &str, composable_annotated: b
         || composable_annotated
 }
 
+/// Flutter embedding package prefix. Flutter framework code is a
+/// built-in exclusion at the same level as AndroidX and Compose:
+/// the embedding, plugin-common channel codecs, platform-view and
+/// texture plumbing run on per-frame / per-message hot paths and
+/// bridge into native code, so they stay plain DEX and are never
+/// virtualized, regardless of scope or explicit include rules.
+pub const FLUTTER_PACKAGE_PREFIX: &str = "io.flutter.";
+
+/// Does a dotted class name belong to the Flutter framework
+/// (`io.flutter.*`, including `io.flutter.plugins.*` registrants
+/// and first-party plugins)? Accepts descriptors and dotted names.
+/// The prefix boundary keeps lookalikes such as
+/// `io.flutterexample.*` and `com.example.io.flutter.*` out.
+pub fn is_flutter_class_name(class_name: &str) -> bool {
+    normalize_class_name(class_name).starts_with(FLUTTER_PACKAGE_PREFIX)
+}
+
+/// Flutter plugin entry-point interfaces. A class implementing one
+/// of these — directly, through a sub-interface, or by extending a
+/// plugin base class — is engine glue invoked by the framework
+/// (plugin registration, activity attach/detach, method-channel
+/// dispatch, platform-view creation), wherever its own package
+/// lives: third-party plugins and host-app channel handlers are
+/// not under `io.flutter.*`, so the package prefix alone cannot
+/// identify them.
+pub const FLUTTER_PLUGIN_INTERFACES: &[&str] = &[
+    "io.flutter.embedding.engine.plugins.FlutterPlugin",
+    "io.flutter.embedding.engine.plugins.activity.ActivityAware",
+    "io.flutter.plugin.common.MethodChannel$MethodCallHandler",
+    "io.flutter.plugin.platform.PlatformViewFactory",
+];
+
+/// Cross-MultiDex closure of classes implementing a Flutter
+/// plugin entry-point interface ([`FLUTTER_PLUGIN_INTERFACES`]).
+/// Built unconditionally (not only for `scope: core`): the
+/// exclusion is built-in like AndroidX/Compose.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlutterExcludeIndex {
+    plugin_classes: std::collections::HashSet<String>,
+}
+
+impl FlutterExcludeIndex {
+    /// Build the plugin class closure across all DEX files of an APK.
+    pub fn build(dexes: &[&DexFile], r8: Option<&R8Mapping>) -> Self {
+        Self {
+            plugin_classes: inheritance_closure(dexes, FLUTTER_PLUGIN_INTERFACES, r8),
+        }
+    }
+
+    /// True if `dex_class_name` or any enclosing `$`-outer class
+    /// implements a Flutter plugin entry-point interface. The
+    /// outer check covers anonymous/inner channel handlers
+    /// declared inside a plugin class.
+    pub fn is_plugin_class(&self, dex_class_name: &str) -> bool {
+        in_closure(&self.plugin_classes, dex_class_name)
+    }
+}
+
+/// Is this class Flutter code that must stay plain DEX? True for
+/// `io.flutter.*` framework classes and for plugin/handler classes
+/// identified by [`FlutterExcludeIndex`], by DEX or R8 original name.
+pub fn is_flutter_excluded(
+    class_name: &str,
+    original_class_name: Option<&str>,
+    index: &FlutterExcludeIndex,
+) -> bool {
+    is_flutter_class_name(class_name)
+        || original_class_name.is_some_and(is_flutter_class_name)
+        || index.is_plugin_class(class_name)
+        || original_class_name.is_some_and(|orig| index.is_plugin_class(orig))
+}
+
 /// Result of Pass 1 rule matching with exclusion accounting and
 /// per-rule hit counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -928,6 +1023,11 @@ pub struct SelectionOutcome {
     /// `androidx_excluded` instead, so this covers business
     /// `@Composable` code outside `androidx.*`.
     pub compose_excluded: usize,
+    /// Methods that matched rules (and were not excluded by user
+    /// rules) but were kept plain by the built-in Flutter
+    /// exclusion (`io.flutter.*` plus classes implementing a
+    /// Flutter plugin entry-point interface).
+    pub flutter_excluded: usize,
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion.
     pub auto_excluded: usize,
@@ -1015,7 +1115,7 @@ pub fn select_methods_with_stats(
     rules: &RuleSet,
     r8: Option<&R8Mapping>,
 ) -> SelectionOutcome {
-    select_methods_with_options(dex, rules, r8, None)
+    select_methods_with_options(dex, rules, r8, None, None)
 }
 
 /// Full Pass 1 selection with optional `scope: core` automatic UI
@@ -1027,20 +1127,37 @@ pub fn select_methods_with_stats(
 /// 3. Built-in AndroidX exclusion (`androidx.*`) — always plain
 ///    (`androidx_excluded`), explicit include does not override.
 /// 4. Built-in Compose exclusion — always plain (`compose_excluded`).
-/// 5. Optional `auto_exclude` (`scope: core`) — skipped unless the
+/// 5. Built-in Flutter exclusion (`io.flutter.*` and Flutter
+///    plugin-interface implementers) — always plain
+///    (`flutter_excluded`), explicit include does not override.
+/// 6. Optional `auto_exclude` (`scope: core`) — skipped unless the
 ///    method was explicitly marked by an annotation rule (`via_annotation`).
-/// 6. `(annotations ∪ include)` selection.
+/// 7. `(annotations ∪ include)` selection.
 pub fn select_methods_with_options(
     dex: &DexFile,
     rules: &RuleSet,
     r8: Option<&R8Mapping>,
     auto_exclude: Option<&AutoExcludeIndex>,
+    flutter_exclude: Option<&FlutterExcludeIndex>,
 ) -> SelectionOutcome {
+    // Without a cross-MultiDex index (single-DEX callers, tests),
+    // build one from this DEX alone: direct interface
+    // implementers are still identified, only a plugin base class
+    // defined in another DEX would be missed.
+    let owned_flutter;
+    let flutter_exclude = match flutter_exclude {
+        Some(index) => index,
+        None => {
+            owned_flutter = FlutterExcludeIndex::build(&[dex], r8);
+            &owned_flutter
+        }
+    };
     let (annotation_hits, annotation_rule_hits) = annotation_method_hits_with_counts(dex, rules);
     let composable_hits = composable_annotation_hits(dex);
     let mut selected = Vec::new();
     let mut androidx_excluded = 0usize;
     let mut compose_excluded = 0usize;
+    let mut flutter_excluded = 0usize;
     let mut auto_excluded = 0usize;
     let mut include_hits = vec![0usize; rules.include.len()];
     let mut exclude_hits = vec![0usize; rules.exclude.len()];
@@ -1169,11 +1286,13 @@ pub fn select_methods_with_options(
                 &class_name,
                 &params,
                 composable_hits.contains(&method.method_idx),
-            ) || original_class
-                .as_deref()
-                .is_some_and(is_compose_class_name);
+            ) || original_class.as_deref().is_some_and(is_compose_class_name);
             if compose {
                 compose_excluded += 1;
+                continue;
+            }
+            if is_flutter_excluded(&class_name, original_class.as_deref(), flutter_exclude) {
+                flutter_excluded += 1;
                 continue;
             }
             if !via_annotation
@@ -1200,6 +1319,7 @@ pub fn select_methods_with_options(
         selected,
         androidx_excluded,
         compose_excluded,
+        flutter_excluded,
         auto_excluded,
         include_hits,
         exclude_hits,
@@ -1669,10 +1789,7 @@ mod tests {
     fn unsupported_opcodes_skip() {
         // invoke-custom, const-method-type. (monitor-enter/exit
         // are supported and stay eligible.)
-        for insns in [
-            vec![0x00fc, 0, 0, 0x000e],
-            vec![0x00ff, 0, 0x000e],
-        ] {
+        for insns in [vec![0x00fc, 0, 0, 0x000e], vec![0x00ff, 0, 0x000e]] {
             let c = code(2, insns);
             assert_eq!(
                 check_eligibility("run", 0, Some(&c)),
@@ -2314,7 +2431,7 @@ com.example.Unrenamed -> com.example.Unrenamed:
         let mut dex = fixture_dex();
         dex.strings[0].value = "Lcom/shield/rt/VmpRuntime;".to_string();
         let rules = RuleSet::parse(&[], &["*"], &[]).unwrap();
-        let outcome = select_methods_with_options(&dex, &rules, None, None);
+        let outcome = select_methods_with_options(&dex, &rules, None, None, None);
         assert_eq!(outcome.selected.len(), 1);
         assert_eq!(outcome.selected[0].class_name, "com.example.Plain");
         assert_eq!(outcome.compose_excluded, 0);
@@ -2429,7 +2546,7 @@ com.example.Unrenamed -> com.example.Unrenamed:
         // Include com.acme.* without annotations: PayActivity (3 methods) + PayActivity$1 (1)
         // are auto-excluded; PayViewModel (1 method) survives.
         let rules_no_ann = RuleSet::parse(&[], &["com.acme.*"], &[]).unwrap();
-        let out = select_methods_with_options(&dex2, &rules_no_ann, None, Some(&index));
+        let out = select_methods_with_options(&dex2, &rules_no_ann, None, Some(&index), None);
         assert_eq!(out.auto_excluded, 4);
         assert_eq!(out.selected.len(), 1);
         assert_eq!(out.selected[0].class_name, "com.acme.PayViewModel");
@@ -2437,7 +2554,7 @@ com.example.Unrenamed -> com.example.Unrenamed:
         // @VmpProtect on PayActivity bypasses core auto-exclude, unless user exclude blocks it.
         let rules_with_ann =
             RuleSet::parse(&["com.example.VmpProtect"], &["com.acme.*"], &[]).unwrap();
-        let out = select_methods_with_options(&dex2, &rules_with_ann, None, Some(&index));
+        let out = select_methods_with_options(&dex2, &rules_with_ann, None, Some(&index), None);
         assert_eq!(out.auto_excluded, 2); // PayActivity#c (synthetic) + PayActivity$1#run
         assert_eq!(out.selected.len(), 3); // PayActivity#a, PayActivity#b, PayViewModel#run
         assert_eq!(out.annotation_rule_hits, vec![2]);
@@ -2448,7 +2565,7 @@ com.example.Unrenamed -> com.example.Unrenamed:
             &["com.acme.PayActivity#a(*)"],
         )
         .unwrap();
-        let out = select_methods_with_options(&dex2, &rules_user_excl, None, Some(&index));
+        let out = select_methods_with_options(&dex2, &rules_user_excl, None, Some(&index), None);
         assert_eq!(out.selected.len(), 2);
         assert_eq!(out.exclude_hits, vec![1]);
     }
@@ -2463,7 +2580,7 @@ com.example.Unrenamed -> com.example.Unrenamed:
             &["com.example.ui.ComposableSingletons$HomeKt#a(*)"],
         )
         .unwrap();
-        let out = select_methods_with_options(&dex, &rules, None, None);
+        let out = select_methods_with_options(&dex, &rules, None, None, None);
         // Method `a` was matched by user exclude, so only `b` + `c` count as compose_excluded.
         assert_eq!(out.compose_excluded, 2);
         assert_eq!(out.include_hits, vec![3, 0]);
@@ -2512,5 +2629,150 @@ com.example.Unrenamed -> com.example.Unrenamed:
         let outcome = select_methods_with_stats(&dex, &rules, None);
         assert!(outcome.selected.is_empty());
         assert_eq!(outcome.androidx_excluded, 2);
+    }
+
+    /// Append a type descriptor to a fixture DEX, returning its
+    /// type index (for superclass/interface wiring).
+    fn add_type(dex: &mut DexFile, descriptor: &str) -> u16 {
+        dex.strings.push(StringId {
+            data_offset: 0,
+            utf16_size: descriptor.len() as u32,
+            mutf8: descriptor.as_bytes().to_vec(),
+            value: descriptor.to_string(),
+        });
+        dex.types.push(TypeId {
+            descriptor_idx: (dex.strings.len() - 1) as u32,
+        });
+        (dex.types.len() - 1) as u16
+    }
+
+    #[test]
+    fn flutter_package_excluded_from_selection() {
+        assert!(is_flutter_class_name(
+            "io.flutter.embedding.engine.FlutterEngine"
+        ));
+        assert!(is_flutter_class_name(
+            "Lio/flutter/plugin/common/MethodChannel;"
+        ));
+        assert!(is_flutter_class_name(
+            "io.flutter.plugins.GeneratedPluginRegistrant"
+        ));
+        assert!(!is_flutter_class_name("io.flutterexample.Helper"));
+        assert!(!is_flutter_class_name("com.example.io.flutter.Helper"));
+
+        // Explicit include of the Flutter package does not override
+        // the built-in exclusion.
+        let mut dex = fixture_dex();
+        dex.strings[0].value = "Lio/flutter/embedding/engine/FlutterEngine;".to_string();
+        let rules = RuleSet::parse(&[], &["io.flutter.*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.flutter_excluded, 3);
+
+        // User exclude takes counting precedence, as with AndroidX.
+        let rules = RuleSet::parse(
+            &[],
+            &["io.flutter.*"],
+            &["io.flutter.embedding.engine.FlutterEngine#a(*)"],
+        )
+        .unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.flutter_excluded, 2);
+    }
+
+    #[test]
+    fn flutter_plugin_interfaces_excluded_from_selection() {
+        // Every plugin entry-point interface identifies its
+        // implementers, whatever package they live in (third-party
+        // plugins, host channel handlers).
+        for iface in FLUTTER_PLUGIN_INTERFACES {
+            let mut dex = fixture_dex();
+            let descriptor = format!("L{};", iface.replace('.', "/"));
+            let iface_idx = add_type(&mut dex, &descriptor);
+            dex.class_defs[0].interfaces = vec![iface_idx];
+            let rules = RuleSet::parse(&[], &["a.b.c"], &[]).unwrap();
+            let outcome = select_methods_with_stats(&dex, &rules, None);
+            assert!(outcome.selected.is_empty(), "{iface}");
+            assert_eq!(outcome.flutter_excluded, 3, "{iface}");
+        }
+
+        // Indirect: subclass of a plugin base class, and an inner
+        // handler class nested in it, are excluded too.
+        let mut dex = fixture_dex();
+        let iface_idx = add_type(
+            &mut dex,
+            "Lio/flutter/embedding/engine/plugins/FlutterPlugin;",
+        );
+        dex.class_defs[0].interfaces = vec![iface_idx];
+        dex.class_defs[1].superclass_idx = 0; // Plain extends a.b.c
+        let rules = RuleSet::parse(&[], &["com.example.*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.flutter_excluded, 1);
+
+        let mut dex = fixture_dex();
+        let iface_idx = add_type(
+            &mut dex,
+            "Lio/flutter/plugin/common/MethodChannel$MethodCallHandler;",
+        );
+        dex.class_defs[0].interfaces = vec![iface_idx];
+        dex.strings[2].value = "La/b/c$1;".to_string();
+        let rules = RuleSet::parse(&[], &["a.b.c$1"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.flutter_excluded, 1);
+
+        // A plain class implementing an unrelated interface stays
+        // selectable.
+        let mut dex = fixture_dex();
+        let iface_idx = add_type(&mut dex, "Lcom/example/Callback;");
+        dex.class_defs[0].interfaces = vec![iface_idx];
+        let rules = RuleSet::parse(&[], &["a.b.c"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert_eq!(outcome.selected.len(), 3);
+        assert_eq!(outcome.flutter_excluded, 0);
+    }
+
+    #[test]
+    fn flutter_plugin_closure_crosses_dex_and_r8_names() {
+        // Plugin base class in one DEX, subclass in another: the
+        // cross-MultiDex index still identifies the subclass.
+        let mut dex1 = fixture_dex();
+        let iface_idx = add_type(
+            &mut dex1,
+            "Lio/flutter/embedding/engine/plugins/activity/ActivityAware;",
+        );
+        dex1.class_defs[0].interfaces = vec![iface_idx];
+        let mut dex2 = fixture_dex();
+        let base_idx = add_type(&mut dex2, "La/b/c;");
+        dex2.class_defs[1].superclass_idx = u32::from(base_idx);
+        let index = FlutterExcludeIndex::build(&[&dex1, &dex2], None);
+        assert!(index.is_plugin_class("com.example.Plain"));
+        let rules = RuleSet::parse(&[], &["com.example.*"], &[]).unwrap();
+        let outcome = select_methods_with_options(&dex2, &rules, None, None, Some(&index));
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.flutter_excluded, 1);
+
+        // R8-renamed framework class and plugin interface are
+        // recognised through their original names.
+        let mapping = R8Mapping::parse(
+            "io.flutter.embedding.engine.FlutterEngine -> a.b.c:\n\
+             io.flutter.embedding.engine.plugins.FlutterPlugin -> x.y.z:\n",
+        )
+        .unwrap();
+        let dex = fixture_dex();
+        let rules = RuleSet::parse(&[], &["a.b.c"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, Some(&mapping));
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.flutter_excluded, 3);
+
+        let mut dex = fixture_dex();
+        let iface_idx = add_type(&mut dex, "Lx/y/z;");
+        dex.class_defs[0].interfaces = vec![iface_idx];
+        let rules = RuleSet::parse(&[], &["a.b.c"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, Some(&mapping));
+        assert!(outcome.selected.is_empty());
+        assert_eq!(outcome.flutter_excluded, 3);
     }
 }

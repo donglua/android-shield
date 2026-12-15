@@ -112,12 +112,12 @@ if [ "$cmd" = protect ]; then
             printf 'not json' >"$report" ;;
         *beta*)
             cat >"$report" <<'JSON'
-{"coverage": {"total_methods": 50, "selected_methods": 50, "protected_methods": 50, "skipped_methods": 0, "not_selected_methods": 0, "androidx_excluded_methods": 0, "compose_excluded_methods": 0, "auto_excluded_methods": 0, "skip_reasons": []}}
+{"coverage": {"total_methods": 50, "selected_methods": 50, "protected_methods": 50, "skipped_methods": 0, "not_selected_methods": 0, "androidx_excluded_methods": 0, "compose_excluded_methods": 0, "flutter_excluded_methods": 0, "auto_excluded_methods": 0, "skip_reasons": []}}
 JSON
             ;;
         *)
             cat >"$report" <<'JSON'
-{"coverage": {"total_methods": 100, "selected_methods": 80, "protected_methods": 60, "skipped_methods": 20, "not_selected_methods": 20, "androidx_excluded_methods": 7, "compose_excluded_methods": 5, "auto_excluded_methods": 15, "skip_reasons": [{"reason": "native", "count": 12}, {"reason": "tiny", "count": 8}]}}
+{"coverage": {"total_methods": 100, "selected_methods": 80, "protected_methods": 60, "skipped_methods": 20, "not_selected_methods": 20, "androidx_excluded_methods": 7, "compose_excluded_methods": 5, "flutter_excluded_methods": 3, "auto_excluded_methods": 15, "skip_reasons": [{"reason": "native", "count": 12}, {"reason": "tiny", "count": 8}]}}
 JSON
             ;;
     esac
@@ -234,7 +234,7 @@ check_contains "success separator" "$case_out" "$separator"
 check_contains "alpha row" "$case_out" "60/100 (60.0%)"
 check_contains "beta row" "$case_out" "50/50 (100.0%)"
 check_contains "success total" "$case_out" \
-    "TOTAL 3 samples: virtualized 170/250 (68.0% of total, 81.0% of 210 selected), skipped 40, not selected 40 (androidx excluded 14, compose excluded 10, auto excluded 30)"
+    "TOTAL 3 samples: virtualized 170/250 (68.0% of total, 81.0% of 210 selected), skipped 40, not selected 40 (androidx excluded 14, compose excluded 10, flutter excluded 6, auto excluded 30)"
 check_contains "success skip reasons" "$case_out" \
     "skip reasons (all samples): native=24, tiny=16"
 check_contains "success summary path" "$case_out" \
@@ -249,7 +249,7 @@ check_json "success summary samples" "$tmp/success-out/summary.json" \
 check_json "success summary statuses" "$tmp/success-out/summary.json" \
     "all(s['protect'] == 'ok' and s['verify'] == 'ok' for s in d['samples'])"
 check_json "success summary totals" "$tmp/success-out/summary.json" \
-    "d['totals'] == {'total_methods': 250, 'selected_methods': 210, 'protected_methods': 170, 'skipped_methods': 40, 'not_selected_methods': 40, 'androidx_excluded_methods': 14, 'compose_excluded_methods': 10, 'auto_excluded_methods': 30}"
+    "d['totals'] == {'total_methods': 250, 'selected_methods': 210, 'protected_methods': 170, 'skipped_methods': 40, 'not_selected_methods': 40, 'androidx_excluded_methods': 14, 'compose_excluded_methods': 10, 'flutter_excluded_methods': 6, 'auto_excluded_methods': 30}"
 check_json "success summary percents" "$tmp/success-out/summary.json" \
     "d['protected_percent_of_total'] == 68.0 and d['protected_percent_of_selected'] == 80.95"
 check_json "success summary skip reasons" "$tmp/success-out/summary.json" \

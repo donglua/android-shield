@@ -204,7 +204,8 @@ for line in open(results_path):
         for key in ("total_methods", "selected_methods", "protected_methods",
                     "skipped_methods", "not_selected_methods",
                     "androidx_excluded_methods",
-                    "compose_excluded_methods", "auto_excluded_methods"):
+                    "compose_excluded_methods", "flutter_excluded_methods",
+                    "auto_excluded_methods"):
             totals[key] += cov.get(key, 0)
         for entry in cov.get("skip_reasons", []):
             reason_totals[entry.get("reason", "?")] += entry.get("count", 0)
@@ -214,8 +215,8 @@ def pct(part, whole):
     return 100.0 * part / whole if whole else 0.0
 
 print()
-print(f"{'sample':<40} {'protect':<8} {'verify':<7} {'virtualized':<16} {'skipped':<8} {'androidx-excl':<13} {'compose-excl':<12} {'auto-excl':<10} top skip reasons")
-print("-" * 130)
+print(f"{'sample':<40} {'protect':<8} {'verify':<7} {'virtualized':<16} {'skipped':<8} {'androidx-excl':<13} {'compose-excl':<12} {'flutter-excl':<12} {'auto-excl':<10} top skip reasons")
+print("-" * 143)
 for row in rows:
     cov = row["coverage"] or {}
     virt = "-"
@@ -226,13 +227,13 @@ for row in rows:
         for e in (cov.get("skip_reasons") or [])[:3]
     ) or "-"
     print(f"{row['sample']:<40} {row['protect']:<8} {row['verify']:<7} {virt:<16} "
-          f"{cov.get('skipped_methods', '-'):<8} {cov.get('androidx_excluded_methods', '-'):<13} {cov.get('compose_excluded_methods', '-'):<12} {cov.get('auto_excluded_methods', '-'):<10} {reasons}")
-print("-" * 130)
+          f"{cov.get('skipped_methods', '-'):<8} {cov.get('androidx_excluded_methods', '-'):<13} {cov.get('compose_excluded_methods', '-'):<12} {cov.get('flutter_excluded_methods', '-'):<12} {cov.get('auto_excluded_methods', '-'):<10} {reasons}")
+print("-" * 143)
 print(f"TOTAL {len(rows)} samples: virtualized {totals['protected_methods']}/{totals['total_methods']} "
       f"({pct(totals['protected_methods'], totals['total_methods']):.1f}% of total, "
       f"{pct(totals['protected_methods'], totals['selected_methods']):.1f}% of {totals['selected_methods']} selected), "
       f"skipped {totals['skipped_methods']}, not selected {totals['not_selected_methods']} "
-      f"(androidx excluded {totals['androidx_excluded_methods']}, compose excluded {totals['compose_excluded_methods']}, auto excluded {totals['auto_excluded_methods']})")
+      f"(androidx excluded {totals['androidx_excluded_methods']}, compose excluded {totals['compose_excluded_methods']}, flutter excluded {totals['flutter_excluded_methods']}, auto excluded {totals['auto_excluded_methods']})")
 if reason_totals:
     print("skip reasons (all samples): " + ", ".join(
         f"{reason}={count}" for reason, count in reason_totals.most_common(5)))

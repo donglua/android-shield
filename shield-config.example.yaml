@@ -14,7 +14,7 @@
 #   all  — 全量 / 自定义：include 与 annotations 均为空时选中整 APK（*）；
 #          填写了 include 或 annotations 时仅保护所写规则
 #
-# 优先级：系统强制排除（com.shield.rt.* + androidx.* + Compose）> exclude（CLI --exclude 追加）
+# 优先级：系统强制排除（com.shield.rt.* + androidx.* + Compose + Flutter）> exclude（CLI --exclude 追加）
 #         > core 自动排除（annotations 打标可绕过）> scope 基线 ∪ include ∪ annotations
 # 规则语法：类名通配[#方法名通配[(参数描述符)返回值描述符]]，见 docs/architecture.md §5
 
