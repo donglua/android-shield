@@ -3461,6 +3461,7 @@ int test_vmp_dispatch_static_clinit_once() {
 
 int test_vmp_dispatch_super_and_virtual_share_pool_entry() {
     shield::testing::MockJniHarness jni;
+    jni.state.superclass_by_name["x/SubVirt"] = "x/Base";
     DispatchFixture fx;
     const std::uint32_t base = fx.add_type("Lx/Base;");
     const std::uint32_t sub = fx.add_type("Lx/SubVirt;");
@@ -3716,6 +3717,64 @@ int test_vmp_dispatch_cross_frame_exception() {
     return 0;
 }
 
+int test_vmp_dispatch_super_ancestor_override_routes_to_parent() {
+    shield::testing::MockJniHarness jni;
+    jni.state.superclass_by_name["x/Child"] = "x/Parent";
+    jni.state.superclass_by_name["x/Parent"] = "x/GrandParent";
+    jni.state.superclass_by_name["x/ChildPlain"] = "x/ParentPlain";
+    jni.state.superclass_by_name["x/ParentPlain"] = "x/GrandParent";
+    jni.jni_table.CallNonvirtualIntMethodA =
+        [](JNIEnv*, jobject, jclass clazz, jmethodID, const jvalue*) -> jint {
+        auto* mock_cls = static_cast<shield::testing::MockClassObject*>(clazz);
+        if (mock_cls != nullptr) {
+            shield::testing::mock_state_slot()->last_nonvirtual_owner =
+                mock_cls->name;
+        }
+        return 77;
+    };
+
+    DispatchFixture fx;
+    const std::uint32_t grand = fx.add_type("Lx/GrandParent;");
+    const std::uint32_t parent = fx.add_type("Lx/Parent;");
+    const std::uint32_t child = fx.add_type("Lx/Child;");
+    const std::uint32_t child_plain = fx.add_type("Lx/ChildPlain;");
+    // ParentPlain is unvirtualized, so it is omitted from entries.
+    fx.add_slice(0, false, {{grand, 0}, {parent, 1}, {child, 2}});
+    fx.add_pool_method(grand, "m", "()I", 0, 1);
+    fx.add_method(2, 1, 0, grand, code_const_return(10));        // 0: GrandParent.m
+    fx.add_method(2, 1, 0, parent, code_const_return(20));       // 1: Parent.m
+    fx.add_method(2, 1, 0, child,
+                  code_invoke_return(shld::opcode::INVOKE_SUPER, 0, 1,
+                                     true));                     // 2: Child calls super(GrandParent.m)
+    fx.add_method(2, 1, 0, child_plain,
+                  code_invoke_return(shld::opcode::INVOKE_SUPER, 0, 1,
+                                     true));                     // 3: ChildPlain calls super(GrandParent.m)
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    const std::uint64_t no_scalars[4] = {0, 0, 0, 0};
+
+    // Child -> Parent.m() (20), not GrandParent.m() (10), zero JNI calls after warm-up.
+    jobject c = jni.make_typed_object("x/Child", 1);
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 2, c, no_scalars, nullptr,
+                                  nullptr, res) == shield::Status::kOk);
+    CHECK(res.i32_value == 20);
+    const std::size_t super_after_first = jni.state.get_superclass_calls;
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 2, c, no_scalars, nullptr,
+                                  nullptr, res) == shield::Status::kOk);
+    CHECK(res.i32_value == 20);
+    CHECK(jni.state.get_superclass_calls == super_after_first);
+
+    // ChildPlain -> ParentPlain.m() is not virtualized: must fall back to JNI.
+    jobject cp = jni.make_typed_object("x/ChildPlain", 2);
+    CHECK(interp.execute_jni_fast(&jni.env, fx.prog, 3, cp, no_scalars, nullptr,
+                                  nullptr, res) == shield::Status::kOk);
+    CHECK(res.i32_value == 77);
+    CHECK(jni.state.last_nonvirtual_owner == "x/ParentPlain");
+    return 0;
+}
+
 int test_pic_multi_site_no_thrash_and_worker_thread_retire() {
     shield::testing::MockJniHarness jni;
     DispatchFixture fx;
@@ -3914,6 +3973,9 @@ int main() {
         return 1;
     }
     if (test_vmp_dispatch_recursion_depth_guard() != 0) {
+        return 1;
+    }
+    if (test_vmp_dispatch_super_ancestor_override_routes_to_parent() != 0) {
         return 1;
     }
     if (test_pic_multi_site_no_thrash_and_worker_thread_retire() != 0) {

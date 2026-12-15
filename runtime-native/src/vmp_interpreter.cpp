@@ -2397,14 +2397,17 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
 }
 
 // 32-set x 2-way thread-local polymorphic inline cache for
-// invoke-virtual / invoke-interface direct dispatch. Each slot
-// maps (program_id, dispatch_idx, loader_gen, recv_cls) to a
-// target VMP method id or kPicJniFallback. Evicted or stale
-// global refs are deleted immediately when env is live; on thread
-// exit the destructor pushes remaining global refs onto the
-// process-wide retire queue so short-lived worker threads never
-// leak class refs.
+// invoke-virtual / invoke-interface and invoke-super direct
+// dispatch. Virtual/interface slots map (program_id,
+// dispatch_idx, loader_gen, recv_cls) to a target VMP method id
+// or kPicJniFallback; invoke-super slots map (program_id,
+// dispatch_idx | kSuperTag, declaring_class_idx, loader_gen)
+// with cls == nullptr. Evicted or stale global refs are deleted
+// immediately when env is live; on thread exit the destructor
+// pushes remaining global refs onto the process-wide retire
+// queue so short-lived worker threads never leak class refs.
 constexpr std::uint32_t kPicJniFallback = 0xfffffffeu;
+constexpr std::uint32_t kPicSuperTag = 0x80000000u;
 
 struct PicSlot {
     std::uint64_t program_id = 0;
@@ -2491,13 +2494,140 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
     const std::uint32_t dispatch_idx = method.dispatch_idx_plus_1 - 1;
     std::uint32_t target_id = container::DispatchSlice::kNoVmpMethod;
 
-    if (op == INVOKE_STATIC || op == INVOKE_DIRECT || op == INVOKE_SUPER) {
-        // Exact target: the receiver's runtime class does not
-        // participate, so a pool entry shared between
-        // invoke-super and invoke-virtual cannot cross-wire.
+    if (op == INVOKE_STATIC || op == INVOKE_DIRECT) {
+        // Exact target: static and direct calls never depend on
+        // the receiver's runtime class.
         target_id = slice.exact_owner_vmp_id;
         if (target_id == container::DispatchSlice::kNoVmpMethod) {
             return false;
+        }
+    } else if (op == INVOKE_SUPER) {
+        if ((slice.flags &
+             container::DispatchSlice::kDispatchMonomorphicFinal) != 0 &&
+            slice.exact_owner_vmp_id !=
+                container::DispatchSlice::kNoVmpMethod) {
+            target_id = slice.exact_owner_vmp_id;
+        } else {
+            const std::uint32_t super_key = dispatch_idx | kPicSuperTag;
+            const std::uint64_t loader_gen =
+                runtime::app_class_loader_generation();
+            ThreadPicTable& pic = thread_pic_table();
+            const std::size_t set_idx = ThreadPicTable::set_index(
+                program_.program_id, super_key, meta_.declaring_class_idx);
+            PicSlot* set = pic.sets[set_idx];
+            bool resolved = false;
+            for (std::size_t w = 0; w < ThreadPicTable::kWays; ++w) {
+                PicSlot& slot = set[w];
+                if (!slot.valid) continue;
+                if (slot.loader_gen != loader_gen && slot.cls != nullptr) {
+                    env_->DeleteGlobalRef(slot.cls);
+                    slot.cls = nullptr;
+                    slot.valid = false;
+                    continue;
+                }
+                if (slot.program_id == program_.program_id &&
+                    slot.dispatch_key == super_key &&
+                    slot.extra_key == meta_.declaring_class_idx &&
+                    slot.loader_gen == loader_gen) {
+                    target_id = slot.target_vmp_id;
+                    resolved = true;
+                    break;
+                }
+            }
+            if (!resolved) {
+                runtime::drain_retired_global_refs(env_);
+                target_id = kPicJniFallback;
+                const runtime::ResolutionHandle& owner_cls =
+                    resolve_class(method.owner_type_idx);
+                if (!owner_cls) {
+                    if (env_->ExceptionCheck() == JNI_TRUE) {
+                        env_->ExceptionClear();
+                    }
+                    return false;
+                }
+                bool owner_is_iface = false;
+                const runtime::ResolutionHandle is_iface_mid =
+                    runtime::resolve_method_cached(
+                        env_, false, "java/lang/Class", "isInterface", "()Z");
+                if (is_iface_mid) {
+                    owner_is_iface =
+                        env_->CallBooleanMethodA(
+                            owner_cls.cls(), is_iface_mid.mid(), nullptr) ==
+                        JNI_TRUE;
+                    if (env_->ExceptionCheck() == JNI_TRUE) {
+                        env_->ExceptionClear();
+                        owner_is_iface = false;
+                    }
+                }
+                if (owner_is_iface) {
+                    target_id =
+                        slice.exact_owner_vmp_id !=
+                                container::DispatchSlice::kNoVmpMethod
+                            ? slice.exact_owner_vmp_id
+                            : kPicJniFallback;
+                } else {
+                    const runtime::ResolutionHandle& declaring_cls =
+                        resolve_class(meta_.declaring_class_idx);
+                    if (!declaring_cls) {
+                        if (env_->ExceptionCheck() == JNI_TRUE) {
+                            env_->ExceptionClear();
+                        }
+                        return false;
+                    }
+                    jclass super_cls = env_->GetSuperclass(declaring_cls.cls());
+                    if (env_->ExceptionCheck() == JNI_TRUE) {
+                        env_->ExceptionClear();
+                    }
+                    if (super_cls != nullptr) {
+                        if (env_->IsSameObject(super_cls, owner_cls.cls()) ==
+                            JNI_TRUE) {
+                            target_id =
+                                slice.exact_owner_vmp_id !=
+                                        container::DispatchSlice::kNoVmpMethod
+                                    ? slice.exact_owner_vmp_id
+                                    : kPicJniFallback;
+                        } else {
+                            for (std::uint32_t i = 0; i < slice.entry_len;
+                                 ++i) {
+                                const container::DispatchEntry& entry =
+                                    program_.dispatch
+                                        .entries[slice.entries_start + i];
+                                const runtime::ResolutionHandle& entry_cls =
+                                    resolve_class(entry.receiver_type_idx);
+                                const bool match =
+                                    entry_cls &&
+                                    env_->IsSameObject(super_cls,
+                                                       entry_cls.cls()) ==
+                                        JNI_TRUE;
+                                if (env_->ExceptionCheck() == JNI_TRUE) {
+                                    env_->ExceptionClear();
+                                }
+                                if (match) {
+                                    target_id = entry.target_vmp_id;
+                                    break;
+                                }
+                            }
+                        }
+                        env_->DeleteLocalRef(super_cls);
+                    }
+                }
+                const std::uint8_t way =
+                    pic.victims[set_idx]++ & (ThreadPicTable::kWays - 1);
+                PicSlot& victim = set[way];
+                if (victim.cls != nullptr) {
+                    env_->DeleteGlobalRef(victim.cls);
+                    victim.cls = nullptr;
+                }
+                victim.program_id = program_.program_id;
+                victim.dispatch_key = super_key;
+                victim.extra_key = meta_.declaring_class_idx;
+                victim.loader_gen = loader_gen;
+                victim.target_vmp_id = target_id;
+                victim.valid = true;
+            }
+            if (target_id == kPicJniFallback) {
+                return false;
+            }
         }
     } else {
         // INVOKE_VIRTUAL / INVOKE_INTERFACE; receiver was
