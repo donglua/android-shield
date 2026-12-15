@@ -2490,6 +2490,16 @@ ThreadPicTable& thread_pic_table() noexcept {
     return table;
 }
 
+struct ClinitKey {
+    std::uint64_t program_id = 0;
+    std::uint32_t class_idx = 0;
+    bool operator==(const ClinitKey& other) const noexcept {
+        return program_id == other.program_id && class_idx == other.class_idx;
+    }
+};
+
+thread_local InlineList<ClinitKey, 4> g_clinit_in_progress;
+
 bool Runner::invoke_vmp_direct(std::uint8_t op,
                                const container::PoolMethodEntry& method,
                                const container::DispatchSlice& slice,
@@ -2786,8 +2796,10 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
         // First direct static call initializes the declaring
         // class through JNI resolution (GetStaticMethodID runs
         // <clinit>); the bitmap then makes later calls JNI-free.
-        // A failed initialization leaves the bit clear so the
-        // next call retries and rethrows, as ART would.
+        // A re-entrant static call from inside <clinit> on the
+        // same thread must not publish clinit_done before the
+        // outermost <clinit> finishes, and a failed initialization
+        // leaves the bit clear so the next call retries.
         const std::uint32_t class_idx = target->declaring_class_idx;
         const bool initialized =
             program_.clinit_done != nullptr &&
@@ -2795,6 +2807,18 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
             program_.clinit_done[class_idx].load(
                 std::memory_order_acquire) != 0;
         if (!initialized) {
+            const ClinitKey key{program_.program_id, class_idx};
+            const bool reentrant = g_clinit_in_progress.contains(key);
+            struct ClinitGuard {
+                ClinitKey key;
+                bool active = false;
+                ~ClinitGuard() {
+                    if (active) g_clinit_in_progress.remove_value(key);
+                }
+            } clinit_guard{key, !reentrant};
+            if (!reentrant) {
+                g_clinit_in_progress.push_back(key);
+            }
             const runtime::ResolutionHandle resolved =
                 runtime::resolve_method_cached(
                     env_, true, type_findclass_name(class_idx),
@@ -2804,7 +2828,7 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
                 if (jni_failed(flow)) return true;
                 return false;
             }
-            if (program_.clinit_done != nullptr &&
+            if (!reentrant && program_.clinit_done != nullptr &&
                 class_idx < program_.clinit_done_size) {
                 program_.clinit_done[class_idx].store(
                     1, std::memory_order_release);
