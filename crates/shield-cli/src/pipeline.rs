@@ -44,8 +44,8 @@ use shield_dex::remap::{
 };
 use shield_dex::rules::{
     check_dex_features, check_eligibility, check_invoke_super_interface,
-    estimate_stub_additions_for_signatures, select_methods_with_options, AutoExcludeIndex,
-    FlutterExcludeIndex, IndexCapacity, R8Mapping, SelectedMethod, SkipReason,
+    estimate_stub_additions_for_signatures, select_methods_with_indexes, AutoExcludeIndex,
+    FlutterExcludeIndex, HotPathExcludeIndex, IndexCapacity, R8Mapping, SelectedMethod, SkipReason,
 };
 use shield_dex::shld_emit::emit_sections_with_dispatch;
 use shield_dex::stub::{generate_stub, StubSpec};
@@ -138,6 +138,11 @@ pub struct DexCoverage {
     /// exclusion (`io.flutter.*` plus Flutter plugin-interface
     /// implementers; subset of `not_selected_methods`).
     pub flutter_excluded_methods: usize,
+    /// Rule-matched methods kept plain by the built-in hot-path
+    /// exclusion (ConstraintLayout solver reference closure,
+    /// adapter classes, View / Fragment / Activity entry-point
+    /// signatures; subset of `not_selected_methods`).
+    pub hotpath_excluded_methods: usize,
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion (subset of `not_selected_methods`).
     pub auto_excluded_methods: usize,
@@ -152,7 +157,8 @@ pub struct DexCoverage {
     /// `total_methods`.
     pub plaintext_methods: usize,
     /// All defined methods classified as built-in framework code
-    /// (runtime bridge, AndroidX, Compose, Flutter/plugin glue),
+    /// (runtime bridge, AndroidX, Compose, Flutter/plugin glue,
+    /// ConstraintLayout solver reference closure),
     /// matched by rules or not: the framework bucket. Framework
     /// volume is kept out of the own-code denominator below.
     pub framework_methods: usize,
@@ -201,6 +207,10 @@ pub struct CoverageReport {
     /// exclusion (`io.flutter.*` plus Flutter plugin-interface
     /// implementers; subset of `not_selected_methods`).
     pub flutter_excluded_methods: usize,
+    /// Rule-matched methods kept plain by the built-in hot-path
+    /// exclusion (see [`DexCoverage::hotpath_excluded_methods`];
+    /// subset of `not_selected_methods`).
+    pub hotpath_excluded_methods: usize,
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion (subset of `not_selected_methods`).
     pub auto_excluded_methods: usize,
@@ -987,6 +997,7 @@ pub fn protect(
     let mut dex_androidx_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_compose_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_flutter_excluded: Vec<usize> = vec![0; dex_files.len()];
+    let mut dex_hotpath_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_auto_excluded: Vec<usize> = vec![0; dex_files.len()];
     let mut dex_framework: Vec<usize> = vec![0; dex_files.len()];
     let mut total_include_hits = vec![0usize; effective.rules.include.len()];
@@ -1004,18 +1015,24 @@ pub fn protect(
         // AndroidX/Compose), so its plugin-interface closure is
         // built for every scope, across all DEX files.
         let flutter_exclude = FlutterExcludeIndex::build(&dex_refs, options.r8_mapping);
+        // Built-in hot-path exclusion is likewise unconditional:
+        // solver reference closure and UI entry points are
+        // identified across all DEX files for every scope.
+        let hotpath_exclude = HotPathExcludeIndex::build(&dex_refs, options.r8_mapping);
         for (dex_index, dex) in dex_files.iter().enumerate() {
             let dex_entry = &dex_names[dex_index];
-            let outcome = select_methods_with_options(
+            let outcome = select_methods_with_indexes(
                 dex,
                 &effective.rules,
                 options.r8_mapping,
                 auto_exclude.as_ref(),
                 Some(&flutter_exclude),
+                Some(&hotpath_exclude),
             );
             dex_androidx_excluded[dex_index] = outcome.androidx_excluded;
             dex_compose_excluded[dex_index] = outcome.compose_excluded;
             dex_flutter_excluded[dex_index] = outcome.flutter_excluded;
+            dex_hotpath_excluded[dex_index] = outcome.hotpath_excluded;
             dex_auto_excluded[dex_index] = outcome.auto_excluded;
             dex_framework[dex_index] = outcome.framework_methods;
             for (slot, count) in total_include_hits
@@ -1722,6 +1739,7 @@ pub fn protect(
             androidx_excluded: &dex_androidx_excluded,
             compose_excluded: &dex_compose_excluded,
             flutter_excluded: &dex_flutter_excluded,
+            hotpath_excluded: &dex_hotpath_excluded,
             auto_excluded: &dex_auto_excluded,
             framework: &dex_framework,
         },
@@ -1768,6 +1786,7 @@ struct DexCounts<'a> {
     androidx_excluded: &'a [usize],
     compose_excluded: &'a [usize],
     flutter_excluded: &'a [usize],
+    hotpath_excluded: &'a [usize],
     auto_excluded: &'a [usize],
     framework: &'a [usize],
 }
@@ -1796,6 +1815,7 @@ fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> CoverageRep
             androidx_excluded_methods: counts.androidx_excluded.get(i).copied().unwrap_or(0),
             compose_excluded_methods: counts.compose_excluded.get(i).copied().unwrap_or(0),
             flutter_excluded_methods: counts.flutter_excluded.get(i).copied().unwrap_or(0),
+            hotpath_excluded_methods: counts.hotpath_excluded.get(i).copied().unwrap_or(0),
             auto_excluded_methods: counts.auto_excluded.get(i).copied().unwrap_or(0),
             extracted_dex: report
                 .dex_encrypt
@@ -1872,6 +1892,7 @@ fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> CoverageRep
         androidx_excluded_methods: per_dex.iter().map(|d| d.androidx_excluded_methods).sum(),
         compose_excluded_methods: per_dex.iter().map(|d| d.compose_excluded_methods).sum(),
         flutter_excluded_methods: per_dex.iter().map(|d| d.flutter_excluded_methods).sum(),
+        hotpath_excluded_methods: per_dex.iter().map(|d| d.hotpath_excluded_methods).sum(),
         auto_excluded_methods: per_dex.iter().map(|d| d.auto_excluded_methods).sum(),
         extracted_methods: per_dex.iter().map(|d| d.extracted_methods).sum(),
         plaintext_methods: per_dex.iter().map(|d| d.plaintext_methods).sum(),
@@ -1890,9 +1911,9 @@ fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> CoverageRep
 /// selection scope is explainable without opening `report.json`.
 pub fn rules_summary(report: &ProtectReport) -> String {
     let builtin = if report.scope == "core" {
-        " (built-in: runtime, androidx, compose, flutter, UI inheritance, generated)"
+        " (built-in: runtime, androidx, compose, flutter, hotpath, UI inheritance, generated)"
     } else {
-        " (built-in: runtime, androidx, compose, flutter)"
+        " (built-in: runtime, androidx, compose, flutter, hotpath)"
     };
     format!(
         "rules ({}, scope={}): include [{}]\nrules ({}, scope={}): exclude [{}]{}\n",
@@ -1917,7 +1938,7 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         .map(|r| format!("{} {}", r.reason, r.count))
         .collect();
     format!(
-        "coverage: framework excluded {}, own virtualized {}/{} ({:.1}% of own), own plaintext {} ({:.1}% of own), own extracted {}; virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), extracted {} ({:.1}%), plaintext {} ({:.1}%), skipped {}, not selected {} (androidx excluded {}, compose excluded {}, flutter excluded {}, auto excluded {}){}\n",
+        "coverage: framework excluded {}, own virtualized {}/{} ({:.1}% of own), own plaintext {} ({:.1}% of own), own extracted {}; virtualized {}/{} methods ({:.1}% of total, {:.1}% of {} selected), extracted {} ({:.1}%), plaintext {} ({:.1}%), skipped {}, not selected {} (androidx excluded {}, compose excluded {}, flutter excluded {}, hotpath excluded {}, auto excluded {}){}\n",
         cov.framework_methods,
         cov.own_virtualized_methods,
         cov.own_methods,
@@ -1939,6 +1960,7 @@ pub fn coverage_summary(report: &ProtectReport) -> String {
         cov.androidx_excluded_methods,
         cov.compose_excluded_methods,
         cov.flutter_excluded_methods,
+        cov.hotpath_excluded_methods,
         cov.auto_excluded_methods,
         if top.is_empty() {
             String::new()
@@ -2132,7 +2154,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
+                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"hotpath_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
                 json_escape(&d.dex_entry),
                 d.total_methods,
                 d.selected_methods,
@@ -2142,6 +2164,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
                 d.androidx_excluded_methods,
                 d.compose_excluded_methods,
                 d.flutter_excluded_methods,
+                d.hotpath_excluded_methods,
                 d.auto_excluded_methods,
                 d.extracted_dex,
                 d.extracted_methods,
@@ -2160,7 +2183,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
         })
         .collect();
     format!(
-        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
+        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"hotpath_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
         cov.total_methods,
         cov.selected_methods,
         cov.protected_methods,
@@ -2169,6 +2192,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
         cov.androidx_excluded_methods,
         cov.compose_excluded_methods,
         cov.flutter_excluded_methods,
+        cov.hotpath_excluded_methods,
         cov.auto_excluded_methods,
         cov.extracted_methods,
         cov.plaintext_methods,
@@ -2829,6 +2853,9 @@ mod tests {
         assert_eq!(cov.own_virtualized_percent_of_own(), 100.0);
         assert!(coverage_summary(&report).contains("own virtualized 2/2"));
         assert!(report_json(&report).contains("\"own_plaintext_methods\": 0"));
+        assert_eq!(cov.hotpath_excluded_methods, 0);
+        assert!(coverage_summary(&report).contains("hotpath excluded 0"));
+        assert!(report_json(&report).contains("\"hotpath_excluded_methods\": 0"));
         assert_eq!(cov.per_dex.len(), 1);
         assert_eq!(cov.per_dex[0].dex_entry, "classes.dex");
         assert!(coverage_summary(&report).contains("virtualized 2/2"));

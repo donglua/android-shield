@@ -774,8 +774,17 @@ fn inheritance_closure(
     roots: &[&str],
     r8: Option<&R8Mapping>,
 ) -> std::collections::HashSet<String> {
+    closure_from_parents(&class_parents(dexes), roots, r8)
+}
+
+/// [`inheritance_closure`] over a prebuilt parent map, so callers
+/// needing several closures over the same DEX set build it once.
+fn closure_from_parents(
+    parents: &std::collections::HashMap<String, Vec<String>>,
+    roots: &[&str],
+    r8: Option<&R8Mapping>,
+) -> std::collections::HashSet<String> {
     use std::collections::{HashMap, HashSet};
-    let parents = class_parents(dexes);
     fn reaches(
         cls: &str,
         parents: &HashMap<String, Vec<String>>,
@@ -810,7 +819,7 @@ fn inheritance_closure(
     let mut visiting: HashSet<String> = HashSet::new();
     parents
         .keys()
-        .filter(|cls| reaches(cls, &parents, roots, r8, &mut memo, &mut visiting))
+        .filter(|cls| reaches(cls, parents, roots, r8, &mut memo, &mut visiting))
         .cloned()
         .collect()
 }
@@ -1008,6 +1017,787 @@ pub fn is_flutter_excluded(
         || original_class_name.is_some_and(|orig| index.is_plugin_class(orig))
 }
 
+/// ConstraintLayout packages whose defined classes seed the
+/// hot-path reference closure. The widget classes keep their names
+/// in release builds (layout inflation), while the solver internals
+/// they drive are renamed by R8 and therefore escape the
+/// `androidx.*` package exclusion; they are recovered through the
+/// reference graph instead of by name.
+pub const CONSTRAINT_LAYOUT_PACKAGE_PREFIX: &str = "androidx.constraintlayout.";
+
+/// Maximum reference-graph depth followed from a
+/// [`CONSTRAINT_LAYOUT_PACKAGE_PREFIX`] seed class. The solver
+/// graph (widget container, widgets, anchors, linear system,
+/// rows, variables) sits a few hops from the widget classes; the
+/// cap is a backstop so a pathological reference chain cannot
+/// pull an unbounded part of the program into the exclusion.
+pub const HOTPATH_REFERENCE_MAX_DEPTH: usize = 8;
+
+/// Framework `View` types a custom view may extend directly.
+/// The chain from a defined class to `android.view.View` usually
+/// dead-ends at an undefined framework widget (`TextView`,
+/// `ViewGroup`, ...), so those names are roots in their own
+/// right; defined intermediate library views chain through to
+/// one of them.
+pub const VIEW_ROOT_TYPES: &[&str] = &[
+    "android.view.View",
+    "android.view.ViewGroup",
+    "android.view.SurfaceView",
+    "android.view.TextureView",
+    "android.opengl.GLSurfaceView",
+    "android.webkit.WebView",
+    "android.widget.TextView",
+    "android.widget.EditText",
+    "android.widget.Button",
+    "android.widget.CompoundButton",
+    "android.widget.CheckBox",
+    "android.widget.RadioButton",
+    "android.widget.Switch",
+    "android.widget.ToggleButton",
+    "android.widget.CheckedTextView",
+    "android.widget.AutoCompleteTextView",
+    "android.widget.MultiAutoCompleteTextView",
+    "android.widget.ImageView",
+    "android.widget.ImageButton",
+    "android.widget.ProgressBar",
+    "android.widget.SeekBar",
+    "android.widget.RatingBar",
+    "android.widget.FrameLayout",
+    "android.widget.LinearLayout",
+    "android.widget.RelativeLayout",
+    "android.widget.TableLayout",
+    "android.widget.TableRow",
+    "android.widget.GridLayout",
+    "android.widget.ScrollView",
+    "android.widget.HorizontalScrollView",
+    "android.widget.ListView",
+    "android.widget.GridView",
+    "android.widget.AbsListView",
+    "android.widget.Spinner",
+    "android.widget.AdapterView",
+    "android.widget.VideoView",
+    "android.widget.MediaController",
+    "android.widget.ViewAnimator",
+    "android.widget.ViewSwitcher",
+    "android.widget.ViewFlipper",
+    "android.widget.ImageSwitcher",
+    "android.widget.TextSwitcher",
+    "android.widget.StackView",
+    "android.widget.SearchView",
+    "android.widget.Toolbar",
+    "android.widget.Space",
+    "android.widget.Chronometer",
+    "android.widget.DigitalClock",
+    "android.widget.TextClock",
+    "android.widget.QuickContactBadge",
+    "android.widget.ZoomButton",
+    "android.widget.ZoomControls",
+    "android.widget.TwoLineListItem",
+    "android.widget.SlidingDrawer",
+    "android.widget.DialerFilter",
+    "android.widget.AnalogClock",
+    "android.widget.CalendarView",
+    "android.widget.DatePicker",
+    "android.widget.TimePicker",
+    "android.widget.NumberPicker",
+    "android.widget.ExpandableListView",
+    "android.inputmethodservice.KeyboardView",
+    "android.gesture.GestureOverlayView",
+    "android.media.tv.TvView",
+    "android.appwidget.AppWidgetHostView",
+];
+
+/// Adapter types whose subclasses are excluded as a whole class:
+/// pager and recycler adapters / holders / layout managers are
+/// framework-invoked glue on per-frame measure, layout, bind,
+/// and page-populate paths, and R8 may rename their override
+/// methods (the abstract supertype is library code), so a
+/// method-name list alone cannot identify every hot method.
+pub const ADAPTER_ROOT_TYPES: &[&str] = &[
+    "androidx.viewpager.widget.PagerAdapter",
+    "androidx.fragment.app.FragmentPagerAdapter",
+    "androidx.fragment.app.FragmentStatePagerAdapter",
+    "androidx.recyclerview.widget.RecyclerView$Adapter",
+    "androidx.recyclerview.widget.RecyclerView$ViewHolder",
+    "androidx.recyclerview.widget.RecyclerView$LayoutManager",
+    "androidx.recyclerview.widget.RecyclerView$ItemDecoration",
+    "androidx.recyclerview.widget.RecyclerView$ItemAnimator",
+    "android.widget.BaseAdapter",
+    "android.widget.CursorAdapter",
+    "android.widget.SimpleCursorAdapter",
+    "android.widget.ArrayAdapter",
+    "android.widget.SimpleAdapter",
+    "android.widget.Adapter",
+    "android.widget.ListAdapter",
+    "android.widget.SpinnerAdapter",
+    // CoordinatorLayout behaviors run inside measure / layout.
+    "androidx.coordinatorlayout.widget.CoordinatorLayout$Behavior",
+    // Generated view / data binding implementations run their
+    // binding expressions on the layout path.
+    "androidx.viewbinding.ViewBinding",
+    "androidx.databinding.ViewDataBinding",
+];
+
+/// Fragment root types; only lifecycle entry methods of their
+/// subclasses are hot-path excluded, not the whole class.
+pub const FRAGMENT_ROOT_TYPES: &[&str] = &[
+    "androidx.fragment.app.Fragment",
+    "android.app.Fragment",
+    "android.support.v4.app.Fragment",
+    "androidx.fragment.app.DialogFragment",
+    "androidx.fragment.app.ListFragment",
+    "android.app.DialogFragment",
+    "android.app.ListFragment",
+    "android.preference.PreferenceFragment",
+];
+
+/// Activity root types; only lifecycle entry methods of their
+/// subclasses are hot-path excluded, not the whole class.
+pub const ACTIVITY_ROOT_TYPES: &[&str] = &[
+    "android.app.Activity",
+    "android.app.ListActivity",
+    "android.app.ExpandableListActivity",
+    "android.preference.PreferenceActivity",
+    "android.accounts.AccountAuthenticatorActivity",
+    "android.app.ActivityGroup",
+    "android.app.AliasActivity",
+    "android.app.LauncherActivity",
+];
+
+/// One framework override signature: `(name, params, return)`.
+/// Override names of framework methods survive R8 renaming, and
+/// the parameter descriptor pins the exact overload, so a
+/// same-named business helper with a different signature is not
+/// matched.
+type HotSignature = (&'static str, &'static str, &'static str);
+
+/// Measure / layout / draw / scroll / touch entry points of a
+/// `View` subclass, invoked by the framework on every frame.
+pub const VIEW_HOT_METHODS: &[HotSignature] = &[
+    ("onMeasure", "(II)", "V"),
+    ("measure", "(II)", "V"),
+    ("onLayout", "(ZIIII)", "V"),
+    ("layout", "(IIII)", "V"),
+    ("onDraw", "(Landroid/graphics/Canvas;)", "V"),
+    ("dispatchDraw", "(Landroid/graphics/Canvas;)", "V"),
+    ("draw", "(Landroid/graphics/Canvas;)", "V"),
+    ("onSizeChanged", "(IIII)", "V"),
+    ("computeScroll", "()", "V"),
+    ("onAttachedToWindow", "()", "V"),
+    ("onDetachedFromWindow", "()", "V"),
+    ("onFinishInflate", "()", "V"),
+    ("onWindowVisibilityChanged", "(I)", "V"),
+    ("onVisibilityChanged", "(Landroid/view/View;I)", "V"),
+    ("onFocusChanged", "(ZILandroid/graphics/Rect;)", "V"),
+    ("onWindowFocusChanged", "(Z)", "V"),
+    ("dispatchTouchEvent", "(Landroid/view/MotionEvent;)", "Z"),
+    ("onTouchEvent", "(Landroid/view/MotionEvent;)", "Z"),
+    ("onInterceptTouchEvent", "(Landroid/view/MotionEvent;)", "Z"),
+    ("dispatchKeyEvent", "(Landroid/view/KeyEvent;)", "Z"),
+    ("onKeyDown", "(ILandroid/view/KeyEvent;)", "Z"),
+    ("onKeyUp", "(ILandroid/view/KeyEvent;)", "Z"),
+    ("invalidate", "()", "V"),
+    ("invalidate", "(Landroid/graphics/Rect;)", "V"),
+    ("invalidate", "(IIII)", "V"),
+    ("requestLayout", "()", "V"),
+    (
+        "onConfigurationChanged",
+        "(Landroid/content/res/Configuration;)",
+        "V",
+    ),
+    ("onRtlPropertiesChanged", "(I)", "V"),
+    ("onOverScrolled", "(IIZZ)", "V"),
+    ("onScrollChanged", "(IIII)", "V"),
+    ("onHoverEvent", "(Landroid/view/MotionEvent;)", "Z"),
+    ("onGenericMotionEvent", "(Landroid/view/MotionEvent;)", "Z"),
+];
+
+/// Lifecycle entry points of a Fragment subclass, invoked by
+/// the fragment manager during page populate / resume.
+pub const FRAGMENT_HOT_METHODS: &[HotSignature] = &[
+    ("onAttach", "(Landroid/content/Context;)", "V"),
+    ("onAttach", "(Landroid/app/Activity;)", "V"),
+    ("onCreate", "(Landroid/os/Bundle;)", "V"),
+    (
+        "onCreateView",
+        "(Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;)",
+        "Landroid/view/View;",
+    ),
+    (
+        "onViewCreated",
+        "(Landroid/view/View;Landroid/os/Bundle;)",
+        "V",
+    ),
+    ("onActivityCreated", "(Landroid/os/Bundle;)", "V"),
+    ("onViewStateRestored", "(Landroid/os/Bundle;)", "V"),
+    ("onStart", "()", "V"),
+    ("onResume", "()", "V"),
+    ("onPause", "()", "V"),
+    ("onStop", "()", "V"),
+    ("onDestroyView", "()", "V"),
+    ("onDestroy", "()", "V"),
+    ("onDetach", "()", "V"),
+    ("onSaveInstanceState", "(Landroid/os/Bundle;)", "V"),
+    ("onActivityResult", "(IILandroid/content/Intent;)", "V"),
+    (
+        "onRequestPermissionsResult",
+        "(I[Ljava/lang/String;[I)",
+        "V",
+    ),
+    (
+        "onConfigurationChanged",
+        "(Landroid/content/res/Configuration;)",
+        "V",
+    ),
+    ("onHiddenChanged", "(Z)", "V"),
+    ("setUserVisibleHint", "(Z)", "V"),
+    ("onCreateAnimator", "(IZI)", "Landroid/animation/Animator;"),
+    (
+        "onCreateAnimation",
+        "(IZI)",
+        "Landroid/view/animation/Animation;",
+    ),
+];
+
+/// Lifecycle entry points of an Activity subclass, invoked by
+/// the framework on the startup path.
+pub const ACTIVITY_HOT_METHODS: &[HotSignature] = &[
+    ("onCreate", "(Landroid/os/Bundle;)", "V"),
+    ("onPostCreate", "(Landroid/os/Bundle;)", "V"),
+    ("onStart", "()", "V"),
+    ("onRestart", "()", "V"),
+    ("onResume", "()", "V"),
+    ("onPostResume", "()", "V"),
+    ("onPause", "()", "V"),
+    ("onStop", "()", "V"),
+    ("onDestroy", "()", "V"),
+    ("onSaveInstanceState", "(Landroid/os/Bundle;)", "V"),
+    ("onRestoreInstanceState", "(Landroid/os/Bundle;)", "V"),
+    ("onNewIntent", "(Landroid/content/Intent;)", "V"),
+    ("onActivityResult", "(IILandroid/content/Intent;)", "V"),
+    (
+        "onRequestPermissionsResult",
+        "(I[Ljava/lang/String;[I)",
+        "V",
+    ),
+    (
+        "onConfigurationChanged",
+        "(Landroid/content/res/Configuration;)",
+        "V",
+    ),
+    ("onWindowFocusChanged", "(Z)", "V"),
+    ("onBackPressed", "()", "V"),
+    ("onKeyDown", "(ILandroid/view/KeyEvent;)", "Z"),
+    ("onKeyUp", "(ILandroid/view/KeyEvent;)", "Z"),
+    ("dispatchTouchEvent", "(Landroid/view/MotionEvent;)", "Z"),
+    ("onTouchEvent", "(Landroid/view/MotionEvent;)", "Z"),
+    ("onCreateOptionsMenu", "(Landroid/view/Menu;)", "Z"),
+    ("onPrepareOptionsMenu", "(Landroid/view/Menu;)", "Z"),
+    ("onOptionsItemSelected", "(Landroid/view/MenuItem;)", "Z"),
+];
+
+/// Pager-adapter override signatures used to recognise a pager
+/// adapter class even when its supertype chain was renamed past
+/// recognition. Two distinct hits are required.
+const PAGER_ADAPTER_SIGNATURES: &[HotSignature] = &[
+    (
+        "instantiateItem",
+        "(Landroid/view/ViewGroup;I)",
+        "Ljava/lang/Object;",
+    ),
+    (
+        "destroyItem",
+        "(Landroid/view/ViewGroup;ILjava/lang/Object;)",
+        "V",
+    ),
+    ("finishUpdate", "(Landroid/view/ViewGroup;)", "V"),
+    ("startUpdate", "(Landroid/view/ViewGroup;)", "V"),
+    (
+        "setPrimaryItem",
+        "(Landroid/view/ViewGroup;ILjava/lang/Object;)",
+        "V",
+    ),
+    (
+        "isViewFromObject",
+        "(Landroid/view/View;Ljava/lang/Object;)",
+        "Z",
+    ),
+    ("getItemPosition", "(Ljava/lang/Object;)", "I"),
+    ("getCount", "()", "I"),
+];
+
+fn signature_matches(
+    signatures: &[HotSignature],
+    method_name: &str,
+    params: &str,
+    return_type: &str,
+) -> bool {
+    signatures
+        .iter()
+        .any(|(name, p, r)| *name == method_name && *p == params && *r == return_type)
+}
+
+/// Class name carried by a type descriptor (`Lcom/example/Foo;`
+/// or an array of it), `None` for primitives.
+fn descriptor_class_name(descriptor: &str) -> Option<String> {
+    let inner = descriptor.trim_start_matches('[');
+    if inner.starts_with('L') && inner.ends_with(';') && inner.len() > 2 {
+        Some(normalize_class_name(inner))
+    } else {
+        None
+    }
+}
+
+/// Types a proto references (parameters and return).
+fn proto_class_names(dex: &DexFile, proto_idx: u32, out: &mut Vec<String>) {
+    let Some(proto) = dex.protos.get(proto_idx as usize) else {
+        return;
+    };
+    if let Some(desc) = dex.type_descriptor(proto.return_type_idx) {
+        if let Some(name) = descriptor_class_name(desc) {
+            out.push(name);
+        }
+    }
+    for &param_idx in &proto.parameters {
+        if let Some(desc) = dex.type_descriptor(u32::from(param_idx)) {
+            if let Some(name) = descriptor_class_name(desc) {
+                out.push(name);
+            }
+        }
+    }
+}
+
+/// Parameter descriptor list (`(II)`) and return descriptor of a
+/// proto, for signature matching.
+fn proto_signature(dex: &DexFile, proto_idx: u32) -> Option<(String, String)> {
+    let proto = dex.protos.get(proto_idx as usize)?;
+    let return_type = dex.type_descriptor(proto.return_type_idx)?.to_string();
+    let mut params = String::from("(");
+    for &param_idx in &proto.parameters {
+        params.push_str(dex.type_descriptor(u32::from(param_idx))?);
+    }
+    params.push(')');
+    Some((params, return_type))
+}
+
+/// Every type one defined class references: superclass and
+/// interfaces, field types, method signature types, and the
+/// type / field-owner / method-owner operands of its code.
+/// String, call-site, and method-handle operands carry no class
+/// reference the closure follows.
+fn referenced_class_names(dex: &DexFile, class_def_index: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(class_def) = dex.class_defs.get(class_def_index) else {
+        return out;
+    };
+    if class_def.superclass_idx != crate::header::NO_INDEX {
+        if let Some(desc) = dex.type_descriptor(class_def.superclass_idx) {
+            if let Some(name) = descriptor_class_name(desc) {
+                out.push(name);
+            }
+        }
+    }
+    for &iface_idx in &class_def.interfaces {
+        if let Some(desc) = dex.type_descriptor(u32::from(iface_idx)) {
+            if let Some(name) = descriptor_class_name(desc) {
+                out.push(name);
+            }
+        }
+    }
+    let Some(Some(data)) = dex.class_data.get(class_def_index) else {
+        return out;
+    };
+    for field in data.static_fields.iter().chain(&data.instance_fields) {
+        if let Some(field_id) = dex.fields.get(field.field_idx as usize) {
+            if let Some(desc) = dex.type_descriptor(u32::from(field_id.type_idx)) {
+                if let Some(name) = descriptor_class_name(desc) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    for method in data.direct_methods.iter().chain(&data.virtual_methods) {
+        if let Some(method_id) = dex.methods.get(method.method_idx as usize) {
+            proto_class_names(dex, u32::from(method_id.proto_idx), &mut out);
+        }
+        let Some(code) = &method.code else {
+            continue;
+        };
+        let Ok(insns) = opcode::scan(&code.insns) else {
+            continue;
+        };
+        for insn in insns {
+            if insn.payload.is_some() {
+                continue;
+            }
+            let Ok(operands) = opcode::index_operands(&code.insns, insn.pc) else {
+                continue;
+            };
+            for (kind, index) in operands {
+                match kind {
+                    opcode::IndexKind::Type => {
+                        if let Some(desc) = dex.type_descriptor(index) {
+                            if let Some(name) = descriptor_class_name(desc) {
+                                out.push(name);
+                            }
+                        }
+                    }
+                    opcode::IndexKind::Field => {
+                        if let Some(field_id) = dex.fields.get(index as usize) {
+                            if let Some(desc) = dex.type_descriptor(u32::from(field_id.class_idx)) {
+                                if let Some(name) = descriptor_class_name(desc) {
+                                    out.push(name);
+                                }
+                            }
+                            if let Some(desc) = dex.type_descriptor(u32::from(field_id.type_idx)) {
+                                if let Some(name) = descriptor_class_name(desc) {
+                                    out.push(name);
+                                }
+                            }
+                        }
+                    }
+                    opcode::IndexKind::Method => {
+                        if let Some(method_id) = dex.methods.get(index as usize) {
+                            if let Some(desc) = dex.type_descriptor(u32::from(method_id.class_idx))
+                            {
+                                if let Some(name) = descriptor_class_name(desc) {
+                                    out.push(name);
+                                }
+                            }
+                            proto_class_names(dex, u32::from(method_id.proto_idx), &mut out);
+                        }
+                    }
+                    opcode::IndexKind::Proto => {
+                        proto_class_names(dex, index, &mut out);
+                    }
+                    opcode::IndexKind::String
+                    | opcode::IndexKind::CallSite
+                    | opcode::IndexKind::MethodHandle => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Packages the reference closure never enters: platform and
+/// already-excluded library code. A renamed library internal
+/// (the solver case) carries none of these prefixes, which is
+/// exactly why it needs the closure.
+fn reference_closure_stops_at(class_name: &str) -> bool {
+    class_name.starts_with("android.")
+        || class_name.starts_with("java.")
+        || class_name.starts_with("javax.")
+        || class_name.starts_with("jdk.")
+        || class_name.starts_with("kotlin.")
+        || class_name.starts_with("kotlinx.")
+        || is_androidx_class_name(class_name)
+        || is_flutter_class_name(class_name)
+        || is_runtime_class_name(class_name)
+}
+
+/// Built-in hot-path exclusion index, unconditional like the
+/// AndroidX / Compose / Flutter layers: framework-invoked
+/// measure / layout / draw, page-populate, bind, and lifecycle
+/// entry points stay plain DEX in every scope, because the
+/// interpreter amplifies exactly the code the framework calls
+/// per frame and during startup. Explicit include rules and
+/// annotation marks do not override it.
+///
+/// Identification is by inheritance closure (cross-MultiDex,
+/// R8 original names honoured), by exact framework override
+/// signature, and — for the ConstraintLayout solver internals
+/// R8 renames out of `androidx.*` — by a bounded reference
+/// closure from the kept widget classes. Whole-class exclusion
+/// is limited to solver-closure and adapter classes; View,
+/// Fragment, and Activity subclasses lose only their listed
+/// entry-point methods, so business logic elsewhere in those
+/// classes stays selectable, and a business class merely
+/// referenced by a View subclass is not pulled in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotPathExcludeIndex {
+    /// Renamed ConstraintLayout solver internals (whole class,
+    /// framework bucket).
+    solver_classes: std::collections::HashSet<String>,
+    /// Pager / recycler adapter, holder, and layout-manager
+    /// classes (whole class, own code).
+    adapter_classes: std::collections::HashSet<String>,
+    view_classes: std::collections::HashSet<String>,
+    fragment_classes: std::collections::HashSet<String>,
+    activity_classes: std::collections::HashSet<String>,
+}
+
+impl HotPathExcludeIndex {
+    /// Build the index across all DEX files of an APK.
+    pub fn build(dexes: &[&DexFile], r8: Option<&R8Mapping>) -> Self {
+        let parents = class_parents(dexes);
+        let mut index = Self {
+            solver_classes: std::collections::HashSet::new(),
+            adapter_classes: closure_from_parents(&parents, ADAPTER_ROOT_TYPES, r8),
+            view_classes: closure_from_parents(&parents, VIEW_ROOT_TYPES, r8),
+            fragment_classes: closure_from_parents(&parents, FRAGMENT_ROOT_TYPES, r8),
+            activity_classes: closure_from_parents(&parents, ACTIVITY_ROOT_TYPES, r8),
+        };
+        index.add_signature_detected_classes(dexes);
+        index.add_solver_reference_closure(dexes, r8);
+        index
+    }
+
+    /// Recognise adapter / view / fragment classes whose
+    /// inheritance chain R8 renamed past the root names, from
+    /// distinctive override-signature combinations. A single
+    /// coincidental signature is never enough.
+    fn add_signature_detected_classes(&mut self, dexes: &[&DexFile]) {
+        for dex in dexes {
+            for (class_def_index, class_def) in dex.class_defs.iter().enumerate() {
+                let Some(Some(data)) = dex.class_data.get(class_def_index) else {
+                    continue;
+                };
+                let Some(desc) = dex.type_descriptor(class_def.class_idx) else {
+                    continue;
+                };
+                let class_name = normalize_class_name(desc);
+                let mut pager_hits = 0usize;
+                let mut view_hits = 0usize;
+                let mut recycler_create = false;
+                let mut recycler_bind = false;
+                let mut recycler_count = false;
+                let mut layout_manager_hits = 0usize;
+                let mut fragment_create_view = false;
+                let mut fragment_view_created = false;
+                let mut fragment_destroy_view = false;
+                for method in data.direct_methods.iter().chain(&data.virtual_methods) {
+                    let Some(method_id) = dex.methods.get(method.method_idx as usize) else {
+                        continue;
+                    };
+                    let Some(method_name) = dex.string(method_id.name_idx) else {
+                        continue;
+                    };
+                    // Only names that can contribute to a
+                    // combination pay for signature resolution.
+                    if !matches!(
+                        method_name,
+                        "instantiateItem"
+                            | "destroyItem"
+                            | "finishUpdate"
+                            | "startUpdate"
+                            | "setPrimaryItem"
+                            | "isViewFromObject"
+                            | "getItemPosition"
+                            | "getCount"
+                            | "onCreateViewHolder"
+                            | "onBindViewHolder"
+                            | "getItemCount"
+                            | "onLayoutChildren"
+                            | "canScrollVertically"
+                            | "canScrollHorizontally"
+                            | "onMeasure"
+                            | "onLayout"
+                            | "onDraw"
+                            | "dispatchDraw"
+                            | "onSizeChanged"
+                            | "computeScroll"
+                            | "onCreateView"
+                            | "onViewCreated"
+                            | "onDestroyView"
+                    ) {
+                        continue;
+                    }
+                    let Some((params, return_type)) =
+                        proto_signature(dex, u32::from(method_id.proto_idx))
+                    else {
+                        continue;
+                    };
+                    if signature_matches(
+                        PAGER_ADAPTER_SIGNATURES,
+                        method_name,
+                        &params,
+                        &return_type,
+                    ) {
+                        pager_hits += 1;
+                    }
+                    if signature_matches(VIEW_HOT_METHODS, method_name, &params, &return_type)
+                        && matches!(
+                            method_name,
+                            "onMeasure"
+                                | "onLayout"
+                                | "onDraw"
+                                | "dispatchDraw"
+                                | "onSizeChanged"
+                                | "computeScroll"
+                        )
+                    {
+                        view_hits += 1;
+                    }
+                    match method_name {
+                        "onCreateViewHolder"
+                            if params == "(Landroid/view/ViewGroup;I)"
+                                && return_type.starts_with('L') =>
+                        {
+                            recycler_create = true;
+                        }
+                        "onBindViewHolder"
+                            if return_type == "V"
+                                && (params.ends_with("I)")
+                                    || params.ends_with("Ljava/util/List;)"))
+                                && params.starts_with("(L") =>
+                        {
+                            recycler_bind = true;
+                        }
+                        "getItemCount" if params == "()" && return_type == "I" => {
+                            recycler_count = true;
+                        }
+                        "onLayoutChildren" if return_type == "V" && params.starts_with("(L") => {
+                            layout_manager_hits += 1;
+                        }
+                        "canScrollVertically" | "canScrollHorizontally"
+                            if params == "()" && return_type == "Z" =>
+                        {
+                            layout_manager_hits += 1;
+                        }
+                        "onCreateView"
+                            if signature_matches(
+                                FRAGMENT_HOT_METHODS,
+                                method_name,
+                                &params,
+                                &return_type,
+                            ) =>
+                        {
+                            fragment_create_view = true;
+                        }
+                        "onViewCreated"
+                            if signature_matches(
+                                FRAGMENT_HOT_METHODS,
+                                method_name,
+                                &params,
+                                &return_type,
+                            ) =>
+                        {
+                            fragment_view_created = true;
+                        }
+                        "onDestroyView" if params == "()" && return_type == "V" => {
+                            fragment_destroy_view = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if pager_hits >= 2
+                    || (recycler_create && recycler_bind && recycler_count)
+                    || layout_manager_hits >= 2
+                {
+                    self.adapter_classes.insert(class_name.clone());
+                }
+                if view_hits >= 2 {
+                    self.view_classes.insert(class_name.clone());
+                }
+                if fragment_create_view && (fragment_view_created || fragment_destroy_view) {
+                    self.fragment_classes.insert(class_name);
+                }
+            }
+        }
+    }
+
+    /// Bounded reference closure from the kept ConstraintLayout
+    /// widget classes into the renamed solver internals. Only
+    /// defined classes are entered, platform / already-excluded
+    /// packages stop the walk, and depth is capped at
+    /// [`HOTPATH_REFERENCE_MAX_DEPTH`]. Library widget code
+    /// cannot reference application business classes, so the
+    /// reachable set is library internals; the depth cap bounds
+    /// even a pathological graph.
+    fn add_solver_reference_closure(&mut self, dexes: &[&DexFile], r8: Option<&R8Mapping>) {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        // Defined class name -> (dex index, class_def index).
+        let mut defined: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (dex_index, dex) in dexes.iter().enumerate() {
+            for (class_def_index, class_def) in dex.class_defs.iter().enumerate() {
+                if let Some(desc) = dex.type_descriptor(class_def.class_idx) {
+                    defined
+                        .entry(normalize_class_name(desc))
+                        .or_default()
+                        .push((dex_index, class_def_index));
+                }
+            }
+        }
+        let is_seed = |name: &str| {
+            name.starts_with(CONSTRAINT_LAYOUT_PACKAGE_PREFIX)
+                || r8
+                    .and_then(|m| m.original_class(name))
+                    .is_some_and(|orig| orig.starts_with(CONSTRAINT_LAYOUT_PACKAGE_PREFIX))
+        };
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        for name in defined.keys() {
+            if is_seed(name) && visited.insert(name.clone()) {
+                queue.push_back((name.clone(), 0));
+            }
+        }
+        while let Some((name, depth)) = queue.pop_front() {
+            if depth >= HOTPATH_REFERENCE_MAX_DEPTH {
+                continue;
+            }
+            let Some(locations) = defined.get(&name) else {
+                continue;
+            };
+            for &(dex_index, class_def_index) in locations {
+                for referenced in referenced_class_names(dexes[dex_index], class_def_index) {
+                    if !defined.contains_key(&referenced)
+                        || reference_closure_stops_at(&referenced)
+                        || !visited.insert(referenced.clone())
+                    {
+                        continue;
+                    }
+                    self.solver_classes.insert(referenced.clone());
+                    queue.push_back((referenced, depth + 1));
+                }
+            }
+        }
+    }
+
+    /// True if the class is a renamed ConstraintLayout solver
+    /// internal (whole-class exclusion, framework bucket).
+    pub fn is_solver_class(&self, class_name: &str, original_class_name: Option<&str>) -> bool {
+        in_closure(&self.solver_classes, class_name)
+            || original_class_name.is_some_and(|orig| in_closure(&self.solver_classes, orig))
+    }
+
+    /// True if this method is a hot-path entry point that must
+    /// stay plain DEX: a solver-closure or adapter class method
+    /// (whole class), or a listed View / Fragment / Activity
+    /// entry-point signature on a subclass of the respective
+    /// root type.
+    pub fn is_hotpath_method(
+        &self,
+        class_name: &str,
+        original_class_name: Option<&str>,
+        method_name: &str,
+        params: &str,
+        return_type: &str,
+    ) -> bool {
+        let databinding = {
+            let name = normalize_class_name(class_name);
+            name.starts_with("databinding.") || name.contains(".databinding.")
+        };
+        if databinding
+            || self.is_solver_class(class_name, original_class_name)
+            || in_closure(&self.adapter_classes, class_name)
+            || original_class_name.is_some_and(|orig| in_closure(&self.adapter_classes, orig))
+        {
+            return true;
+        }
+        let in_set = |set: &std::collections::HashSet<String>| {
+            set.contains(&normalize_class_name(class_name))
+                || original_class_name.is_some_and(|orig| set.contains(&normalize_class_name(orig)))
+        };
+        (in_set(&self.view_classes)
+            && signature_matches(VIEW_HOT_METHODS, method_name, params, return_type))
+            || (in_set(&self.fragment_classes)
+                && signature_matches(FRAGMENT_HOT_METHODS, method_name, params, return_type))
+            || (in_set(&self.activity_classes)
+                && signature_matches(ACTIVITY_HOT_METHODS, method_name, params, return_type))
+    }
+}
+
 /// Result of Pass 1 rule matching with exclusion accounting and
 /// per-rule hit counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1028,11 +1818,20 @@ pub struct SelectionOutcome {
     /// exclusion (`io.flutter.*` plus classes implementing a
     /// Flutter plugin entry-point interface).
     pub flutter_excluded: usize,
+    /// Methods that matched rules (and were not excluded by user
+    /// rules) but were kept plain by the built-in hot-path
+    /// exclusion (ConstraintLayout solver reference closure,
+    /// adapter classes, View / Fragment / Activity entry-point
+    /// signatures). Solver-closure methods are also part of the
+    /// framework bucket; the UI entry points are own code kept
+    /// plain.
+    pub hotpath_excluded: usize,
     /// Methods kept plain by `scope: core` UI-inheritance and
     /// generated-code auto-exclusion.
     pub auto_excluded: usize,
     /// All defined methods classified as built-in framework code
-    /// (runtime bridge, AndroidX, Compose, Flutter/plugin glue),
+    /// (runtime bridge, AndroidX, Compose, Flutter/plugin glue,
+    /// ConstraintLayout solver reference closure),
     /// whether or not any rule matched them. This is the
     /// framework bucket of coverage accounting: it is excluded
     /// from the own-code denominator so framework volume cannot
@@ -1137,9 +1936,14 @@ pub fn select_methods_with_stats(
 /// 5. Built-in Flutter exclusion (`io.flutter.*` and Flutter
 ///    plugin-interface implementers) — always plain
 ///    (`flutter_excluded`), explicit include does not override.
-/// 6. Optional `auto_exclude` (`scope: core`) — skipped unless the
+/// 6. Built-in hot-path exclusion ([`HotPathExcludeIndex`]:
+///    ConstraintLayout solver reference closure, adapter
+///    classes, View / Fragment / Activity entry-point
+///    signatures) — always plain (`hotpath_excluded`), explicit
+///    include and annotation marks do not override.
+/// 7. Optional `auto_exclude` (`scope: core`) — skipped unless the
 ///    method was explicitly marked by an annotation rule (`via_annotation`).
-/// 7. `(annotations ∪ include)` selection.
+/// 8. `(annotations ∪ include)` selection.
 pub fn select_methods_with_options(
     dex: &DexFile,
     rules: &RuleSet,
@@ -1147,10 +1951,24 @@ pub fn select_methods_with_options(
     auto_exclude: Option<&AutoExcludeIndex>,
     flutter_exclude: Option<&FlutterExcludeIndex>,
 ) -> SelectionOutcome {
-    // Without a cross-MultiDex index (single-DEX callers, tests),
-    // build one from this DEX alone: direct interface
-    // implementers are still identified, only a plugin base class
-    // defined in another DEX would be missed.
+    select_methods_with_indexes(dex, rules, r8, auto_exclude, flutter_exclude, None)
+}
+
+/// [`select_methods_with_options`] with a caller-built
+/// cross-MultiDex [`HotPathExcludeIndex`].
+pub fn select_methods_with_indexes(
+    dex: &DexFile,
+    rules: &RuleSet,
+    r8: Option<&R8Mapping>,
+    auto_exclude: Option<&AutoExcludeIndex>,
+    flutter_exclude: Option<&FlutterExcludeIndex>,
+    hotpath_exclude: Option<&HotPathExcludeIndex>,
+) -> SelectionOutcome {
+    // Without cross-MultiDex indexes (single-DEX callers, tests),
+    // build them from this DEX alone: direct implementers and
+    // same-DEX solver internals are still identified, only a
+    // base class or solver class defined in another DEX would be
+    // missed.
     let owned_flutter;
     let flutter_exclude = match flutter_exclude {
         Some(index) => index,
@@ -1159,12 +1977,21 @@ pub fn select_methods_with_options(
             &owned_flutter
         }
     };
+    let owned_hotpath;
+    let hotpath_exclude = match hotpath_exclude {
+        Some(index) => index,
+        None => {
+            owned_hotpath = HotPathExcludeIndex::build(&[dex], r8);
+            &owned_hotpath
+        }
+    };
     let (annotation_hits, annotation_rule_hits) = annotation_method_hits_with_counts(dex, rules);
     let composable_hits = composable_annotation_hits(dex);
     let mut selected = Vec::new();
     let mut androidx_excluded = 0usize;
     let mut compose_excluded = 0usize;
     let mut flutter_excluded = 0usize;
+    let mut hotpath_excluded = 0usize;
     let mut auto_excluded = 0usize;
     let mut framework_methods = 0usize;
     let mut include_hits = vec![0usize; rules.include.len()];
@@ -1229,7 +2056,8 @@ pub fn select_methods_with_options(
                     composable_hits.contains(&method.method_idx),
                 )
                 || original_class.as_deref().is_some_and(is_compose_class_name)
-                || is_flutter_excluded(&class_name, original_class.as_deref(), flutter_exclude);
+                || is_flutter_excluded(&class_name, original_class.as_deref(), flutter_exclude)
+                || hotpath_exclude.is_solver_class(&class_name, original_class.as_deref());
             if framework {
                 framework_methods += 1;
             }
@@ -1321,6 +2149,16 @@ pub fn select_methods_with_options(
                 flutter_excluded += 1;
                 continue;
             }
+            if hotpath_exclude.is_hotpath_method(
+                &class_name,
+                original_class.as_deref(),
+                method_name,
+                &params,
+                return_type,
+            ) {
+                hotpath_excluded += 1;
+                continue;
+            }
             if !via_annotation
                 && auto_exclude
                     .is_some_and(|idx| idx.is_excluded(&class_name, original_class.as_deref()))
@@ -1346,6 +2184,7 @@ pub fn select_methods_with_options(
         androidx_excluded,
         compose_excluded,
         flutter_excluded,
+        hotpath_excluded,
         auto_excluded,
         framework_methods,
         include_hits,
@@ -2761,5 +3600,609 @@ com.example.Unrenamed -> com.example.Unrenamed:
         let outcome = select_methods_with_stats(&dex, &rules, Some(&mapping));
         assert!(outcome.selected.is_empty());
         assert_eq!(outcome.flutter_excluded, 3);
+    }
+    /// One synthetic class for [`synthetic_dex`]: descriptor,
+    /// superclass descriptor, field type descriptors, and methods
+    /// as `(name, params, return, code references)`.
+    struct SyntheticClass {
+        descriptor: &'static str,
+        superclass: Option<&'static str>,
+        fields: Vec<&'static str>,
+        methods: Vec<SyntheticMethod>,
+    }
+
+    struct SyntheticMethod {
+        name: &'static str,
+        params: &'static str,
+        return_type: &'static str,
+        /// Types / method owners referenced from the code stream
+        /// (`new-instance` / `invoke-virtual` operands).
+        code_types: Vec<&'static str>,
+        code_methods: Vec<(&'static str, &'static str)>,
+    }
+
+    fn syn_method(
+        name: &'static str,
+        params: &'static str,
+        return_type: &'static str,
+    ) -> SyntheticMethod {
+        SyntheticMethod {
+            name,
+            params,
+            return_type,
+            code_types: Vec::new(),
+            code_methods: Vec::new(),
+        }
+    }
+
+    fn syn_class(
+        descriptor: &'static str,
+        superclass: Option<&'static str>,
+        methods: Vec<SyntheticMethod>,
+    ) -> SyntheticClass {
+        SyntheticClass {
+            descriptor,
+            superclass,
+            fields: Vec::new(),
+            methods,
+        }
+    }
+
+    /// Build a DEX from synthetic class specs, interning every
+    /// string / type / proto / field / method the specs mention.
+    fn synthetic_dex(classes: Vec<SyntheticClass>) -> DexFile {
+        use std::collections::HashMap;
+        let mut strings: Vec<StringId> = Vec::new();
+        let mut string_ids: HashMap<String, u32> = HashMap::new();
+        fn intern_string(
+            strings: &mut Vec<StringId>,
+            string_ids: &mut HashMap<String, u32>,
+            value: &str,
+        ) -> u32 {
+            if let Some(&idx) = string_ids.get(value) {
+                return idx;
+            }
+            let idx = strings.len() as u32;
+            string_ids.insert(value.to_string(), idx);
+            strings.push(StringId {
+                data_offset: 0,
+                utf16_size: value.len() as u32,
+                mutf8: value.as_bytes().to_vec(),
+                value: value.to_string(),
+            });
+            idx
+        }
+        let mut types: Vec<TypeId> = Vec::new();
+        let mut type_ids: HashMap<String, u32> = HashMap::new();
+        // Pre-intern in a first pass through a helper closure
+        // would borrow-conflict; collect descriptors first.
+        let mut descriptors: Vec<String> = Vec::new();
+        let collect = |desc: &str, descriptors: &mut Vec<String>| {
+            if !descriptors.iter().any(|d| d == desc) {
+                descriptors.push(desc.to_string());
+            }
+        };
+        fn split_params(params: &str) -> Vec<String> {
+            let inner = params.trim_start_matches('(').trim_end_matches(')');
+            let mut out = Vec::new();
+            let mut rest = inner;
+            while !rest.is_empty() {
+                let mut end = 0;
+                while rest[end..].starts_with('[') {
+                    end += 1;
+                }
+                if rest[end..].starts_with('L') {
+                    end += rest[end..].find(';').expect("descriptor") + 1;
+                } else {
+                    end += 1;
+                }
+                out.push(rest[..end].to_string());
+                rest = &rest[end..];
+            }
+            out
+        }
+        for class in &classes {
+            collect(class.descriptor, &mut descriptors);
+            if let Some(sup) = class.superclass {
+                collect(sup, &mut descriptors);
+            }
+            for field in &class.fields {
+                collect(field, &mut descriptors);
+            }
+            for method in &class.methods {
+                collect(method.return_type, &mut descriptors);
+                for param in split_params(method.params) {
+                    collect(&param, &mut descriptors);
+                }
+                for ty in &method.code_types {
+                    collect(ty, &mut descriptors);
+                }
+                for (owner, _) in &method.code_methods {
+                    collect(owner, &mut descriptors);
+                }
+            }
+        }
+        for desc in &descriptors {
+            let descriptor_idx = intern_string(&mut strings, &mut string_ids, desc);
+            type_ids.insert(desc.clone(), types.len() as u32);
+            types.push(TypeId { descriptor_idx });
+        }
+        let mut protos: Vec<ProtoId> = Vec::new();
+        let mut proto_ids: HashMap<(String, String), u32> = HashMap::new();
+        #[allow(clippy::too_many_arguments)]
+        fn proto_for(
+            params: &str,
+            return_type: &str,
+            protos: &mut Vec<ProtoId>,
+            proto_ids: &mut HashMap<(String, String), u32>,
+            type_ids: &HashMap<String, u32>,
+            strings: &mut Vec<StringId>,
+            string_ids: &mut HashMap<String, u32>,
+        ) -> u32 {
+            let key = (params.to_string(), return_type.to_string());
+            if let Some(&idx) = proto_ids.get(&key) {
+                return idx;
+            }
+            let shorty_idx = intern_string(strings, string_ids, "V");
+            let idx = protos.len() as u32;
+            proto_ids.insert(key, idx);
+            protos.push(ProtoId {
+                shorty_idx,
+                return_type_idx: type_ids[return_type],
+                parameters_off: 0,
+                parameters: split_params(params)
+                    .iter()
+                    .map(|param| type_ids[param.as_str()] as u16)
+                    .collect(),
+            });
+            idx
+        }
+        let mut fields: Vec<crate::model::FieldId> = Vec::new();
+        let mut methods: Vec<MethodId> = Vec::new();
+        let mut method_ids: HashMap<(String, String, String, String), u32> = HashMap::new();
+        let mut class_defs: Vec<ClassDef> = Vec::new();
+        let mut class_data: Vec<Option<ClassData>> = Vec::new();
+        for class in &classes {
+            let mut encoded_fields = Vec::new();
+            for (i, field_type) in class.fields.iter().enumerate() {
+                let name_idx = intern_string(&mut strings, &mut string_ids, &format!("f{i}"));
+                encoded_fields.push(crate::model::EncodedField {
+                    field_idx: fields.len() as u32,
+                    access_flags: 0x1,
+                });
+                fields.push(crate::model::FieldId {
+                    class_idx: type_ids[class.descriptor] as u16,
+                    type_idx: type_ids[*field_type] as u16,
+                    name_idx,
+                });
+            }
+            let mut encoded_methods = Vec::new();
+            for method in &class.methods {
+                let proto_idx = proto_for(
+                    method.params,
+                    method.return_type,
+                    &mut protos,
+                    &mut proto_ids,
+                    &type_ids,
+                    &mut strings,
+                    &mut string_ids,
+                );
+                let name_idx = intern_string(&mut strings, &mut string_ids, method.name);
+                let key = (
+                    class.descriptor.to_string(),
+                    method.name.to_string(),
+                    method.params.to_string(),
+                    method.return_type.to_string(),
+                );
+                let method_idx = *method_ids.entry(key).or_insert_with(|| {
+                    methods.push(MethodId {
+                        class_idx: type_ids[class.descriptor] as u16,
+                        proto_idx: proto_idx as u16,
+                        name_idx,
+                    });
+                    (methods.len() - 1) as u32
+                });
+                let mut insns: Vec<u16> = Vec::new();
+                for ty in &method.code_types {
+                    insns.push(0x0022); // new-instance v0, type
+                    insns.push(type_ids[*ty] as u16);
+                }
+                for (owner, name) in &method.code_methods {
+                    let owner_proto = proto_for(
+                        "()",
+                        "V",
+                        &mut protos,
+                        &mut proto_ids,
+                        &type_ids,
+                        &mut strings,
+                        &mut string_ids,
+                    );
+                    let owner_name_idx = intern_string(&mut strings, &mut string_ids, name);
+                    let owner_key = (
+                        owner.to_string(),
+                        name.to_string(),
+                        "()".to_string(),
+                        "V".to_string(),
+                    );
+                    let owner_method_idx = *method_ids.entry(owner_key).or_insert_with(|| {
+                        methods.push(MethodId {
+                            class_idx: type_ids[*owner] as u16,
+                            proto_idx: owner_proto as u16,
+                            name_idx: owner_name_idx,
+                        });
+                        (methods.len() - 1) as u32
+                    });
+                    insns.push(0x106e); // invoke-virtual {v0}, method
+                    insns.push(owner_method_idx as u16);
+                    insns.push(0x0000);
+                }
+                insns.push(0x000e); // return-void
+                encoded_methods.push(EncodedMethod {
+                    method_idx,
+                    access_flags: 0x1,
+                    code_off: 0,
+                    code: Some(code(1, insns)),
+                });
+            }
+            class_defs.push(ClassDef {
+                class_idx: type_ids[class.descriptor],
+                access_flags: 0x1,
+                superclass_idx: class
+                    .superclass
+                    .map(|sup| type_ids[sup])
+                    .unwrap_or(crate::header::NO_INDEX),
+                interfaces_off: 0,
+                interfaces: vec![],
+                source_file_idx: crate::header::NO_INDEX,
+                annotations_off: 0,
+                class_data_off: 0,
+                static_values_off: 0,
+                static_values: None,
+            });
+            class_data.push(Some(ClassData {
+                static_fields: vec![],
+                instance_fields: encoded_fields,
+                direct_methods: vec![],
+                virtual_methods: encoded_methods,
+            }));
+        }
+        let annotations = vec![None; class_defs.len()];
+        DexFile::new(
+            header(),
+            vec![],
+            strings,
+            types,
+            protos,
+            fields,
+            methods,
+            class_defs,
+            class_data,
+            annotations,
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    #[test]
+    fn hotpath_solver_reference_closure_is_bounded() {
+        // Kept widget seed referencing renamed solver internals
+        // by field type (s1.a, chain head d1), by code method
+        // owner, and by code type operand (s1.c). The chain
+        // d1..d9 walks past the depth cap at d9.
+        let mut seed = syn_class(
+            "Landroidx/constraintlayout/widget/ConstraintLayout;",
+            Some("Landroid/view/ViewGroup;"),
+            vec![SyntheticMethod {
+                code_methods: vec![("Ls1/a;", "solve")],
+                ..syn_method("onMeasure", "(II)", "V")
+            }],
+        );
+        seed.fields = vec!["Ls1/a;", "Ld1;"];
+        let mut classes = vec![
+            seed,
+            {
+                let mut class = syn_class(
+                    "Ls1/a;",
+                    Some("Ljava/lang/Object;"),
+                    vec![
+                        syn_method("solve", "()", "V"),
+                        SyntheticMethod {
+                            code_types: vec!["Ls1/c;"],
+                            ..syn_method("work", "()", "V")
+                        },
+                    ],
+                );
+                class.fields = vec!["Ls1/b;"];
+                class
+            },
+            syn_class(
+                "Ls1/b;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("work", "()", "V")],
+            ),
+            syn_class(
+                "Ls1/c;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("work", "()", "V")],
+            ),
+            // Business code referenced from a custom view's
+            // onMeasure: not pulled into any closure.
+            syn_class(
+                "Lcom/example/Business;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("run", "()", "V")],
+            ),
+            // Referenced only by a non-seed AndroidX class: the
+            // reference closure seeds at ConstraintLayout only.
+            syn_class(
+                "Lcom/example/Helper;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("run", "()", "V")],
+            ),
+            {
+                let mut class = syn_class(
+                    "Landroidx/core/Foo;",
+                    Some("Ljava/lang/Object;"),
+                    vec![syn_method("run", "()", "V")],
+                );
+                class.fields = vec!["Lcom/example/Helper;"];
+                class
+            },
+            syn_class(
+                "Lcom/example/MyView;",
+                Some("Landroid/widget/TextView;"),
+                vec![
+                    SyntheticMethod {
+                        code_methods: vec![("Lcom/example/Business;", "run")],
+                        ..syn_method("onMeasure", "(II)", "V")
+                    },
+                    syn_method("business", "()", "V"),
+                ],
+            ),
+        ];
+        for depth in 1..=9usize {
+            let descriptor: &'static str = Box::leak(format!("Ld{depth};").into_boxed_str());
+            let mut class = syn_class(
+                descriptor,
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("work", "()", "V")],
+            );
+            if depth < 9 {
+                let next: &'static str = Box::leak(format!("Ld{};", depth + 1).into_boxed_str());
+                class.fields = vec![next];
+            }
+            classes.push(class);
+        }
+        let dex = synthetic_dex(classes);
+        let index = HotPathExcludeIndex::build(&[&dex], None);
+        assert!(index.is_solver_class("s1.a", None));
+        assert!(index.is_solver_class("s1.b", None));
+        assert!(index.is_solver_class("s1.c", None));
+        assert!(index.is_solver_class("d8", None));
+        assert!(!index.is_solver_class("d9", None), "depth cap");
+        assert!(!index.is_solver_class("com.example.Business", None));
+        assert!(!index.is_solver_class("com.example.Helper", None));
+
+        let rules = RuleSet::parse(&[], &["*"], &[]).unwrap();
+        let outcome = select_methods_with_indexes(&dex, &rules, None, None, None, Some(&index));
+        // AndroidX seed + core class; solver s1 (4 methods) and
+        // chain d1..d8 (8) plus MyView.onMeasure are hot-path.
+        assert_eq!(outcome.androidx_excluded, 2);
+        assert_eq!(outcome.hotpath_excluded, 13);
+        // Framework bucket: the 2 AndroidX methods plus the 12
+        // solver-closure methods, matched or not.
+        assert_eq!(outcome.framework_methods, 14);
+        let selected: Vec<&str> = outcome
+            .selected
+            .iter()
+            .map(|m| m.class_name.as_str())
+            .collect();
+        assert_eq!(selected.len(), 4, "{selected:?}");
+        assert!(selected.contains(&"com.example.Business"));
+        assert!(selected.contains(&"com.example.Helper"));
+        assert!(selected.contains(&"com.example.MyView"));
+        assert!(selected.contains(&"d9"));
+        // Three buckets partition the 19 defined methods:
+        // framework 14 + own selected 4 + own plain (onMeasure) 1.
+        assert_eq!(outcome.framework_methods + outcome.selected.len() + 1, 19);
+    }
+
+    #[test]
+    fn hotpath_ui_entry_points_and_adapters() {
+        let dex = synthetic_dex(vec![
+            syn_class(
+                "Lcom/example/BaseView;",
+                Some("Landroid/view/ViewGroup;"),
+                vec![syn_method("helperBase", "()", "V")],
+            ),
+            syn_class(
+                "Lcom/example/MyView;",
+                Some("Lcom/example/BaseView;"),
+                vec![
+                    syn_method("onMeasure", "(II)", "V"),
+                    syn_method("onLayout", "(ZIIII)", "V"),
+                    syn_method("onDraw", "(Landroid/graphics/Canvas;)", "V"),
+                    syn_method("computeScroll", "()", "V"),
+                    syn_method("onSizeChanged", "(IIII)", "V"),
+                    syn_method("helper", "()", "V"),
+                    // Same name, different signature: business.
+                    syn_method("onMeasure", "(I)", "V"),
+                    syn_method("onDraw", "()", "V"),
+                ],
+            ),
+            // A single coincidental signature on a plain class
+            // is not enough to classify it as a view.
+            syn_class(
+                "Lcom/example/Plain;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("onMeasure", "(II)", "V")],
+            ),
+            // Two framework view signatures identify a view
+            // whose inheritance chain was renamed away.
+            syn_class(
+                "Lq/view;",
+                Some("Lq/base;"),
+                vec![
+                    syn_method("onMeasure", "(II)", "V"),
+                    syn_method("onLayout", "(ZIIII)", "V"),
+                ],
+            ),
+            syn_class(
+                "Lcom/example/MyFragment;",
+                Some("Landroidx/fragment/app/Fragment;"),
+                vec![
+                    syn_method("onCreate", "(Landroid/os/Bundle;)", "V"),
+                    syn_method(
+                        "onCreateView",
+                        "(Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;)",
+                        "Landroid/view/View;",
+                    ),
+                    syn_method("onResume", "()", "V"),
+                    syn_method("business", "()", "V"),
+                ],
+            ),
+            syn_class(
+                "Lcom/example/MyActivity;",
+                Some("Landroid/app/Activity;"),
+                vec![
+                    syn_method("onCreate", "(Landroid/os/Bundle;)", "V"),
+                    syn_method("onResume", "()", "V"),
+                    syn_method("business", "()", "V"),
+                ],
+            ),
+            // Pager adapter subclass: whole class, including a
+            // renamed override no name list could identify.
+            syn_class(
+                "Lcom/example/MyPagerAdapter;",
+                Some("Landroidx/viewpager/widget/PagerAdapter;"),
+                vec![
+                    syn_method("getCount", "()", "I"),
+                    syn_method(
+                        "instantiateItem",
+                        "(Landroid/view/ViewGroup;I)",
+                        "Ljava/lang/Object;",
+                    ),
+                    syn_method("x", "()", "V"),
+                ],
+            ),
+            // Renamed pager adapter supertype: signature
+            // combination identifies the class.
+            syn_class(
+                "Lq/a;",
+                Some("Lq/b;"),
+                vec![
+                    syn_method("finishUpdate", "(Landroid/view/ViewGroup;)", "V"),
+                    syn_method(
+                        "instantiateItem",
+                        "(Landroid/view/ViewGroup;I)",
+                        "Ljava/lang/Object;",
+                    ),
+                    syn_method("x", "()", "V"),
+                ],
+            ),
+            syn_class(
+                "Lcom/example/MyAdapter;",
+                Some("Landroidx/recyclerview/widget/RecyclerView$Adapter;"),
+                vec![
+                    syn_method("onBindViewHolder", "(Lcom/example/Holder;I)", "V"),
+                    syn_method("x", "()", "V"),
+                ],
+            ),
+            syn_class(
+                "Lcom/example/Holder;",
+                Some("Landroidx/recyclerview/widget/RecyclerView$ViewHolder;"),
+                vec![syn_method("bind", "()", "V")],
+            ),
+            // Renamed recycler supertype: create + bind + count.
+            syn_class(
+                "Lr/a;",
+                Some("Lr/b;"),
+                vec![
+                    syn_method(
+                        "onCreateViewHolder",
+                        "(Landroid/view/ViewGroup;I)",
+                        "Lcom/example/Holder;",
+                    ),
+                    syn_method("onBindViewHolder", "(Lcom/example/Holder;I)", "V"),
+                    syn_method("getItemCount", "()", "I"),
+                    syn_method("x", "()", "V"),
+                ],
+            ),
+            // Generated binding implementation and a
+            // CoordinatorLayout behavior: whole class.
+            syn_class(
+                "Lcom/example/databinding/MainBinding;",
+                Some("Landroidx/databinding/ViewDataBinding;"),
+                vec![
+                    syn_method("executeBindings", "()", "V"),
+                    syn_method("x", "()", "V"),
+                ],
+            ),
+            syn_class(
+                "Lcom/example/MyBehavior;",
+                Some("Landroidx/coordinatorlayout/widget/CoordinatorLayout$Behavior;"),
+                vec![
+                    syn_method("onLayoutChild", "()", "Z"),
+                    syn_method("x", "()", "V"),
+                ],
+            ),
+        ]);
+        let rules = RuleSet::parse(&[], &["*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert_eq!(outcome.hotpath_excluded, 29);
+        assert_eq!(outcome.framework_methods, 0);
+        let selected: Vec<String> = outcome
+            .selected
+            .iter()
+            .map(|m| format!("{}#{}", m.class_name, m.method_name))
+            .collect();
+        assert_eq!(selected.len(), 7, "{selected:?}");
+        assert!(selected.contains(&"com.example.MyView#helper".to_string()));
+        assert!(selected.contains(&"com.example.Plain#onMeasure".to_string()));
+        assert!(selected.contains(&"com.example.MyFragment#business".to_string()));
+        assert!(selected.contains(&"com.example.MyActivity#business".to_string()));
+
+        // User exclude takes counting precedence over hot-path.
+        let rules = RuleSet::parse(&[], &["*"], &["com.example.MyView#onMeasure(II)"]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert_eq!(outcome.hotpath_excluded, 28);
+        assert_eq!(outcome.selected.len(), 7);
+    }
+
+    #[test]
+    fn hotpath_solver_closure_crosses_dex() {
+        let mut seed = syn_class(
+            "Landroidx/constraintlayout/widget/ConstraintLayout;",
+            Some("Landroid/view/ViewGroup;"),
+            vec![syn_method("onMeasure", "(II)", "V")],
+        );
+        seed.fields = vec!["Ls1/a;"];
+        let dex1 = synthetic_dex(vec![seed]);
+        let dex2 = synthetic_dex(vec![
+            syn_class(
+                "Ls1/a;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("work", "()", "V")],
+            ),
+            // Inner class of a solver class is excluded too.
+            syn_class(
+                "Ls1/a$1;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("work", "()", "V")],
+            ),
+            syn_class(
+                "Lcom/example/Business;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("run", "()", "V")],
+            ),
+        ]);
+        let index = HotPathExcludeIndex::build(&[&dex1, &dex2], None);
+        let rules = RuleSet::parse(&[], &["*"], &[]).unwrap();
+        let outcome = select_methods_with_indexes(&dex2, &rules, None, None, None, Some(&index));
+        assert_eq!(outcome.hotpath_excluded, 2);
+        assert_eq!(outcome.framework_methods, 2);
+        assert_eq!(outcome.selected.len(), 1);
+        assert_eq!(outcome.selected[0].class_name, "com.example.Business");
     }
 }
