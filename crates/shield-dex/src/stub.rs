@@ -452,15 +452,13 @@ fn push_invoke_static(insns: &mut Vec<u16>, method_idx: u32, regs: &[u8]) -> Res
     for (i, reg) in regs.iter().enumerate().take(4) {
         packed |= u16::from(*reg) << (4 * i);
     }
-    if regs.len() == 5 {
-        packed |= u16::from(regs[4]) << 12;
-    }
     // invoke-static {vC, vD, vE, vF, vG}, meth@BBBB (35c):
-    // first unit is A|G|op, where A is the argument count.
+    // unit 0 = A|G|op (A = arg count, G = 5th arg when A == 5),
+    // unit 2 = F|E|D|C.
     let fifth = if regs.len() == 5 { regs[4] } else { 0 };
     insns.push(0x0071 | ((regs.len() as u16) << 12) | (u16::from(fifth) << 8));
     insns.push(checked_index(method_idx)?);
-    insns.push(packed & 0x0fff);
+    insns.push(packed);
     Ok(())
 }
 
@@ -914,8 +912,9 @@ mod tests {
         assert!(code.insns.windows(2).any(|w| w == [0x6223, 40]));
         assert!(code.insns.contains(&0x0312)); // const/4 v3, 0
         assert!(!code.insns.windows(2).any(|w| w == [0x6323, 41]));
-        // Five aput-wide stores, then execArrJ.
+        // Five aput-wide stores, then invoke-static {v0, v1, v2, v3} execArrJ.
         assert_eq!(code.insns.iter().filter(|unit| **unit == 0x044c).count(), 5);
+        assert!(code.insns.windows(3).any(|w| w == [0x4071, 121, 0x3210]));
         assert_eq!(method_indices(&code), vec![121]);
     }
 
@@ -936,6 +935,7 @@ mod tests {
         assert!(code.insns.windows(2).any(|w| w == [0x6323, 41]));
         assert!(!code.insns.windows(2).any(|w| w == [0x6223, 40]));
         assert_eq!(code.insns.iter().filter(|unit| **unit == 0x044d).count(), 3);
+        assert!(code.insns.windows(3).any(|w| w == [0x4071, 122, 0x3210]));
         assert_eq!(method_indices(&code), vec![122]); // execArrL
         assert_eq!(&code.insns[code.insns.len() - 3..], &[0x001f, 42, 0x0011]);
     }
@@ -988,6 +988,16 @@ mod tests {
         );
         assert!(needs.object_array && !needs.long_array);
         assert_eq!(needs.methods("Lcom/shield/rt/VmpRuntime;").len(), 1);
+    }
+
+    #[test]
+    fn invoke_static_35c_encodes_four_and_five_registers() {
+        let mut four = Vec::new();
+        push_invoke_static(&mut four, 121, &[0, 1, 2, 3]).unwrap();
+        assert_eq!(four, vec![0x4071, 121, 0x3210]);
+        let mut five = Vec::new();
+        push_invoke_static(&mut five, 122, &[1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(five, vec![0x5571, 122, 0x4321]);
     }
 
     #[test]
