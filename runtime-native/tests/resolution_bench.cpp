@@ -3,8 +3,10 @@
 // Scenarios against the mock JNI harness:
 //   A) in-method loop: invoke-virtual + iget + sget +
 //      invoke-static per iteration, one execute() call;
-//   B) entry path: repeated execute_jni() with two boxed int
-//      parameters (unboxing) and a trivial body;
+//   B) entry path: repeated execute_jni_fast() (two int scalars
+//      in registers) and execute_jni_arrays() (six scalars + three
+//      references) with trivial bodies; zero-unboxing JNI counts
+//      are asserted, not just printed;
 //   1A) verified scalar + 16-case SWITCH hot loop on the
 //      wire_op computed-goto path;
 //   1B) int[] loop of MOVE_OBJ + ARRAY_LEN + AGET + APUT with
@@ -298,7 +300,10 @@ int main(int argc, char** argv) {
         print_counters("A resolution calls (5 runs):", before, after);
     }
 
-    // Scenario B: static method (int,int) -> int via execute_jni.
+    // Scenario B (fast): static method (int,int) -> int via the
+    // unboxed register entry. Steady state must pay no unboxing
+    // JNI at all: no array-element fetches, no method calls, no
+    // resolution, no local references.
     {
         std::vector<std::uint8_t> code;
         code.push_back(shld::opcode::ADD_I32);
@@ -311,22 +316,27 @@ int main(int argc, char** argv) {
                                     shld::value_kind::INT};
         add_pools(prog);
 
-        jobjectArray args =
-            jni.make_object_array({jni.make_int(40), jni.make_int(2)});
-        if (interp.execute_jni(&jni.env, prog, 0, nullptr, args, res) !=
+        const std::uint64_t scalars[4] = {40, 2, 0, 0};
+        if (interp.execute_jni_fast(&jni.env, prog, 0, nullptr, scalars,
+                                    nullptr, nullptr, res) !=
                 shield::Status::kOk ||
-            res.i32_value != 42) {
-            std::cerr << "scenario B warm-up failed\n";
+            res.i64_value != 42) {
+            std::cerr << "scenario B fast warm-up failed\n";
             return 1;
         }
         const Counters before = snapshot(jni.state);
+        const std::size_t obj_elem_before =
+            jni.state.get_object_array_element_calls;
+        const std::size_t call_obj_before = jni.state.call_object_method_calls;
+        const std::size_t refs_before = jni.state.total_local_refs_created;
         std::vector<double> samples;
         for (int run = 0; run < 5; ++run) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < entry_iters; ++i) {
-                if (interp.execute_jni(&jni.env, prog, 0, nullptr, args,
-                                       res) != shield::Status::kOk) {
-                    std::cerr << "scenario B failed\n";
+                if (interp.execute_jni_fast(&jni.env, prog, 0, nullptr,
+                                            scalars, nullptr, nullptr,
+                                            res) != shield::Status::kOk) {
+                    std::cerr << "scenario B fast failed\n";
                     return 1;
                 }
             }
@@ -335,11 +345,102 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double, std::milli>(t1 - t0).count());
         }
         const Counters after = snapshot(jni.state);
-        std::cout << "B entry iters=" << entry_iters << " runs=5 median_ms="
-                  << median_ms(samples)
+        std::cout << "B-fast entry iters=" << entry_iters
+                  << " runs=5 median_ms=" << median_ms(samples)
                   << " ns_per_call=" << median_ms(samples) * 1e6 / entry_iters
-                  << " result=" << res.i32_value << '\n';
-        print_counters("B resolution calls (5 runs):", before, after);
+                  << " result=" << res.i64_value << '\n';
+        print_counters("B-fast resolution calls (5 runs):", before, after);
+        const std::size_t obj_elem =
+            jni.state.get_object_array_element_calls - obj_elem_before;
+        const std::size_t call_obj =
+            jni.state.call_object_method_calls - call_obj_before;
+        const std::size_t refs_created =
+            jni.state.total_local_refs_created - refs_before;
+        std::cout << "B-fast unboxing calls (5 runs): GetObjectArrayElement="
+                  << obj_elem << " CallObjectMethod=" << call_obj
+                  << " local_refs_created=" << refs_created << '\n';
+        if (obj_elem != 0 || call_obj != 0 || refs_created != 0 ||
+            after.find_class != before.find_class ||
+            after.get_method != before.get_method) {
+            std::cerr << "scenario B fast zero-unboxing gate failed\n";
+            return 1;
+        }
+    }
+
+    // Scenario B (arrays): static method (int x6, Object x3) ->
+    // long via the array entry. Scalars arrive in one bulk region
+    // copy per call; no unboxing calls, no array-length reads.
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::ADD_I32);
+        code.insert(code.end(), {0, 1, 2});
+        for (std::uint8_t reg = 3; reg <= 6; ++reg) {
+            code.push_back(shld::opcode::ADD_I32);
+            code.insert(code.end(), {0, 0, reg});
+        }
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        auto prog = make_program(10, 9, code, 0x0001);
+        prog.methods.methods[0].param_count = 9;
+        prog.methods.param_kinds = {
+            shld::value_kind::INT, shld::value_kind::INT,
+            shld::value_kind::INT, shld::value_kind::INT,
+            shld::value_kind::INT, shld::value_kind::INT,
+            shld::value_kind::OBJ, shld::value_kind::OBJ,
+            shld::value_kind::OBJ};
+        add_pools(prog);
+
+        jlongArray scalar_array = jni.env.NewLongArray(6);
+        const jlong values[6] = {1, 2, 3, 4, 5, 6};
+        jni.env.SetLongArrayRegion(scalar_array, 0, 6, values);
+        jobject ref = jni.make_object();
+        jobjectArray ref_array = jni.make_object_array({ref, ref, ref});
+        if (interp.execute_jni_arrays(&jni.env, prog, 0, nullptr,
+                                      scalar_array, ref_array, res) !=
+                shield::Status::kOk ||
+            res.i64_value != 21) {
+            std::cerr << "scenario B arrays warm-up failed\n";
+            return 1;
+        }
+        const std::size_t region_before =
+            jni.state.get_long_array_region_calls;
+        const std::size_t length_before = jni.state.get_array_length_calls;
+        const std::size_t call_obj_before = jni.state.call_object_method_calls;
+        std::vector<double> samples;
+        for (int run = 0; run < 5; ++run) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < entry_iters; ++i) {
+                if (interp.execute_jni_arrays(&jni.env, prog, 0, nullptr,
+                                              scalar_array, ref_array,
+                                              res) != shield::Status::kOk) {
+                    std::cerr << "scenario B arrays failed\n";
+                    return 1;
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            samples.push_back(
+                std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        std::cout << "B-arr entry iters=" << entry_iters
+                  << " runs=5 median_ms=" << median_ms(samples)
+                  << " ns_per_call=" << median_ms(samples) * 1e6 / entry_iters
+                  << " result=" << res.i64_value << '\n';
+        const std::size_t region_calls =
+            jni.state.get_long_array_region_calls - region_before;
+        const std::size_t length_calls =
+            jni.state.get_array_length_calls - length_before;
+        const std::size_t call_obj =
+            jni.state.call_object_method_calls - call_obj_before;
+        std::cout << "B-arr entry calls (5 runs): GetLongArrayRegion="
+                  << region_calls << " GetArrayLength=" << length_calls
+                  << " CallObjectMethod=" << call_obj << '\n';
+        if (call_obj != 0 || length_calls != 0 ||
+            region_calls != static_cast<std::size_t>(5) *
+                                static_cast<std::size_t>(entry_iters)) {
+            std::cerr << "scenario B arrays entry gate failed\n";
+            return 1;
+        }
+        jni.env.DeleteLocalRef(scalar_array);
     }
 
     // Scenario 1A: verified scalar + 16-case SWITCH loop.
