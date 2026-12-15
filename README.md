@@ -11,6 +11,7 @@
 - [`shield-apk` 技术规格](docs/shield-apk.md)：纯 Rust ZIP 4 B / 16 KB 对齐重打包、APK Signature Scheme v2/v3 二进制格式、密钥库加载与验证规范。
 - [兼容性边界与适配说明](docs/compatibility.md)：Android 版本、ABI、语言框架特性、MultiDex、性能资源与商店合规边界及规则排查清单。
 - [VMP 虚拟化完整性审计](docs/vmp-audit.md)：Dalvik 指令覆盖矩阵、语义边角、性能与风险分级。
+- [规则系统](docs/rules.md)：当前 YAML 规则语法、求值优先级、内置排除层、mapping 原名还原、effective rules 与命中计数审计，及规划中的统一规则 IR / keep DSL 子集（标注已实现与规划中）。
 
 ## 架构概览
 
