@@ -135,10 +135,10 @@ cargo run --release -p shield-cli -- protect \
 配置见 `docs/architecture.md` §5。
 
 protect 控制台先打印生效的 include/exclude 清单与 `scope`，再打印一行
-coverage 摘要：总定义方法数、规则选中数、已虚拟化数及占比、抽取
-（加密 DEX 内未虚拟化）数及占比、明文 DEX 数及占比、跳过数、
-AndroidX 排除数、Compose 排除数、`core` 自动排除数与 Top 跳过原因；三者
-（虚拟化 + 抽取 + 明文）划分总方法数。零命中规则与 manifest
+coverage 摘要先报三桶：框架排除数（全部内置框架方法）、自有虚拟化
+数及占自有代码比例、自有明文数及占比（另报自有抽取数），再报整包
+口径（总定义/选中/虚拟化/抽取/明文/跳过与各内置排除数、Top 跳过
+原因）。整包占比分母含框架体积，只作参考；保护面看自有两桶。零命中规则与 manifest
 包名漂移会输出告警。`report.json` 的 `coverage` 字段含按 DEX 分项
 （含 `extracted_dex` 标记）与每类跳过原因的示例签名，`dex_encrypt`
 字段记录抽取的 DEX、原始/压缩字节数与 Provider authority，

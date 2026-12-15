@@ -150,7 +150,12 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `total_methods` | 全部 DEX 中定义的方法总数（direct + virtual） |
 | `selected_methods` | 被生效规则（include/exclude/默认包规则）选中的方法数 |
 | `protected_methods` | 实际虚拟化并写入载荷的方法数 |
-| `protected_percent_of_total` | `protected / total`：整包代码的虚拟化占比，评估保护面时看这个 |
+| `framework_methods` | 框架桶：全部定义方法中属内置框架代码（运行时桥接、AndroidX、Compose、Flutter/插件胶水）的方法数，命中规则与否都计入；框架体积不进自有代码分母 |
+| `own_methods` | 自有代码分母：`total - framework` |
+| `own_virtualized_methods` / `own_virtualized_percent_of_own` | 自有方法中实际虚拟化数及占自有代码比例；评估保护面先看这个，不看整包占比 |
+| `own_plaintext_methods` / `own_plaintext_percent_of_own` | 自有方法中仍留明文 DEX 的数及占比，即自有代码的残余暴露面 |
+| `own_extracted_methods` | 自有未虚拟化方法中位于抽取加密 DEX 内的数；`framework + own_virtualized + own_extracted + own_plaintext = total` |
+| `protected_percent_of_total` | `protected / total`：整包虚拟化占比，分母含框架体积，仅作参考 |
 | `protected_percent_of_selected` | `protected / selected`：选中方法的成功率，低说明规则选到了大量不可虚拟化方法 |
 | `extracted_methods` / `extracted_percent_of_total` | 未虚拟化但位于抽取加密 DEX 内的方法数及占比（`dexEncrypt` 关闭时为 0） |
 | `plaintext_methods` / `plaintext_percent_of_total` | 未虚拟化且留在明文 DEX 条目中的方法数及占比；`protected + extracted + plaintext = total` |
@@ -164,7 +169,7 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `auto_excluded_methods` | `scope: core` 下被跨 DEX UI 继承树或生成代码自动排除的方法数（`not_selected_methods` 的子集） |
 | `per_dex[]` | 按 DEX 条目拆分的同一组计数，定位某个 DEX 覆盖异常时看这个 |
 
-判断顺序：先看虚拟化 / 抽取 / 明文三占比是否达到预期保护面（`dexEncrypt` 开启后明文应只剩主 DEX 未虚拟化部分）；再看 `protected_percent_of_total`；偏低时看
+判断顺序：先看三桶——框架排除多少、自有虚拟化占自有代码多少、自有明文还剩多少（`own_plaintext_methods`）；整包占比被框架体积灌水，不作保护面判据。`dexEncrypt` 开启后自有明文应只剩主 DEX 未虚拟化部分；偏低时看
 `selected_methods` 是否过小（规则太窄或 `auto_excluded_methods` 较多，可按需切 `--scope app`/`all`）还是 `skipped_methods` 过大（规则
 选到了不可虚拟化代码），再按 `skip_reasons` 的 Top 原因决定收窄规则、
 接受明文还是等待对应指令支持。`androidx_excluded_methods`、`compose_excluded_methods`、`flutter_excluded_methods` 与 `auto_excluded_methods` 单独列出是为了
