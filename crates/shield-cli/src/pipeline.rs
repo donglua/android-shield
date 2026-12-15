@@ -390,6 +390,18 @@ pub struct ProtectReport {
     pub include_rules: Vec<String>,
     /// Effective exclude rules, rendered `class#method(params)`.
     pub exclude_rules: Vec<String>,
+    /// Effective annotation rule type names.
+    pub annotation_rules: Vec<String>,
+    /// Candidate-method hit count per effective include rule,
+    /// parallel to `include_rules` (baseline rule first when
+    /// synthesized from `scope`).
+    pub include_rule_hits: Vec<usize>,
+    /// Candidate-method hit count per effective exclude rule,
+    /// parallel to `exclude_rules`.
+    pub exclude_rule_hits: Vec<usize>,
+    /// Claimed-method count per annotation rule, parallel to
+    /// `annotation_rules`.
+    pub annotation_rule_hits: Vec<usize>,
     /// Non-fatal observations (missing runtime pieces, ELF audit
     /// findings on pre-existing libraries, ...).
     pub warnings: Vec<String>,
@@ -845,6 +857,10 @@ pub fn protect(
         scope: scope_label.to_string(),
         include_rules: effective.rules.include.iter().map(render_rule).collect(),
         exclude_rules: effective.rules.exclude.iter().map(render_rule).collect(),
+        annotation_rules: effective.rules.annotations.clone(),
+        include_rule_hits: Vec::new(),
+        exclude_rule_hits: Vec::new(),
+        annotation_rule_hits: Vec::new(),
         warnings: input_warnings,
         sizes: SizeBreakdown {
             shield_16kb_ok: true,
@@ -1200,6 +1216,9 @@ pub fn protect(
             pending.push(dex_pending);
         }
 
+        report.include_rule_hits = total_include_hits.clone();
+        report.exclude_rule_hits = total_exclude_hits.clone();
+        report.annotation_rule_hits = total_annotation_hits.clone();
         if effective.baseline_include_len == 1
             && matches!(effective.scope, Some(Scope::Core | Scope::App))
             && total_include_hits[0] == 0
@@ -2327,7 +2346,7 @@ pub fn report_json(report: &ProtectReport) -> String {
     out.push_str(&optimize_json(&report.optimize));
     out.push_str(&dex_encrypt_json(report));
     out.push_str(&format!(
-        "  \"rules_source\": \"{}\",\n  \"scope\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"extracted_payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
+        "  \"rules_source\": \"{}\",\n  \"scope\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"annotation_rules\": [{}],\n  \"rule_hits\": {{\"include\": [{}], \"exclude\": [{}], \"annotations\": [{}]}},\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"extracted_payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
         json_escape(&report.rules_source),
         json_escape(&report.scope),
         report
@@ -2340,6 +2359,30 @@ pub fn report_json(report: &ProtectReport) -> String {
             .exclude_rules
             .iter()
             .map(|rule| format!("\"{}\"", json_escape(rule)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        report
+            .annotation_rules
+            .iter()
+            .map(|rule| format!("\"{}\"", json_escape(rule)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        report
+            .include_rule_hits
+            .iter()
+            .map(|hits| hits.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        report
+            .exclude_rule_hits
+            .iter()
+            .map(|hits| hits.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        report
+            .annotation_rule_hits
+            .iter()
+            .map(|hits| hits.to_string())
             .collect::<Vec<_>>()
             .join(", "),
         report.payload_injected,
@@ -2873,6 +2916,9 @@ mod tests {
         assert_eq!(cov.hotpath_excluded_methods, 0);
         assert!(coverage_summary(&report).contains("hotpath excluded 0"));
         assert!(report_json(&report).contains("\"hotpath_excluded_methods\": 0"));
+        // Effective rules and per-rule hit counts are auditable.
+        assert_eq!(report.include_rule_hits, vec![2]);
+        assert!(report_json(&report).contains("\"rule_hits\": {\"include\": [2]"));
         assert_eq!(cov.per_dex.len(), 1);
         assert_eq!(cov.per_dex[0].dex_entry, "classes.dex");
         assert!(coverage_summary(&report).contains("virtualized 2/2"));
