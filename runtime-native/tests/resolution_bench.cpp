@@ -1,10 +1,16 @@
 // Hot-loop benchmark for class/method/field resolution.
 //
-// Two scenarios against the mock JNI harness:
+// Scenarios against the mock JNI harness:
 //   A) in-method loop: invoke-virtual + iget + sget +
 //      invoke-static per iteration, one execute() call;
 //   B) entry path: repeated execute_jni() with two boxed int
-//      parameters (unboxing) and a trivial body.
+//      parameters (unboxing) and a trivial body;
+//   1A) verified scalar + 16-case SWITCH hot loop on the
+//      wire_op computed-goto path;
+//   1B) int[] loop of MOVE_OBJ + ARRAY_LEN + AGET + APUT with
+//      RefSlot array-metadata caching: steady-state JNI counts
+//      for local refs / GetArrayLength / IsInstanceOf are
+//      asserted, not just printed.
 //
 // Resolution call counters from the mock state are the primary
 // metric: they count FindClass/GetMethodID/GetFieldID traffic
@@ -19,6 +25,7 @@
 //   ./build/shield_resolution_bench [loop_iters] [entry_iters]
 
 #include <shield/vmp_interpreter.hpp>
+#include <shield/vmp_verifier.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -71,7 +78,7 @@ shield::container::VmpProgram make_program(std::uint16_t regs,
 
 void add_pools(shield::container::VmpProgram& prog) {
     const char* strings[] = {"Lx/A;", "x/A", "id", "(I)I", "count", "I",
-                             "value"};
+                             "value", "[I"};
     std::vector<std::uint8_t> blob;
     for (const char* text : strings) {
         shield::container::PoolStringEntry entry;
@@ -91,6 +98,9 @@ void add_pools(shield::container::VmpProgram& prog) {
     shield::container::PoolTypeEntry type;
     type.desc_str_idx = 0;
     type.findclass_str_idx = 1;
+    prog.pools.types.push_back(type);
+    type.desc_str_idx = 7;  // "[I"
+    type.findclass_str_idx = 7;
     prog.pools.types.push_back(type);
 
     shield::container::PoolMethodEntry method;
@@ -139,6 +149,23 @@ void print_counters(const char* label, const Counters& before,
               << " GetFieldID=" << after.get_field - before.get_field
               << " GetStaticFieldID="
               << after.get_static_field - before.get_static_field << '\n';
+}
+
+void push_bin_imm(std::vector<std::uint8_t>& code, std::uint8_t dst,
+                  std::uint8_t src, std::int32_t imm, std::uint8_t sub) {
+    code.push_back(shld::opcode::BIN_I32_IMM);
+    code.push_back(dst);
+    code.push_back(src);
+    push_i32_le(code, imm);
+    code.push_back(sub);
+    code.push_back(0);
+}
+
+void patch_i32(std::vector<std::uint8_t>& code, std::size_t at,
+               std::int32_t v) {
+    for (int i = 0; i < 4; ++i) {
+        code[at + i] = static_cast<std::uint8_t>((v >> (8 * i)) & 0xff);
+    }
 }
 
 double median_ms(std::vector<double> samples) {
@@ -313,6 +340,207 @@ int main(int argc, char** argv) {
                   << " ns_per_call=" << median_ms(samples) * 1e6 / entry_iters
                   << " result=" << res.i32_value << '\n';
         print_counters("B resolution calls (5 runs):", before, after);
+    }
+
+    // Scenario 1A: verified scalar + 16-case SWITCH loop.
+    // v0 acc, v1 counter, v2 tmp, v3 n (parameter).
+    {
+        std::vector<std::uint8_t> code;
+        push_const32(code, 0, 0);
+        code.push_back(shld::opcode::MOVE_32);
+        code.insert(code.end(), {1, 3});
+        const std::size_t loop_pc = code.size();
+        code.push_back(shld::opcode::IF_I32Z);
+        code.push_back(1);
+        code.push_back(shld::branch_condition::EQ);
+        const std::size_t if_rel_pos = code.size();
+        push_i32_le(code, 0);  // patched to RETURN below
+        push_bin_imm(code, 2, 1, 15, shld::bin_op::AND);
+        const std::size_t switch_pc = code.size();
+        code.push_back(shld::opcode::SWITCH);
+        code.push_back(2);
+        push_u32_le(code, 16);
+        std::vector<std::size_t> case_rel_pos;
+        for (int i = 0; i < 16; ++i) {
+            push_i32_le(code, i);
+            case_rel_pos.push_back(code.size());
+            push_i32_le(code, 0);  // patched to case block below
+        }
+        const std::size_t default_rel_pos = code.size();
+        push_i32_le(code, 0);  // patched to tail below
+        std::vector<std::size_t> case_pcs;
+        std::vector<std::size_t> goto_rel_pos;
+        for (int i = 0; i < 16; ++i) {
+            case_pcs.push_back(code.size());
+            push_bin_imm(code, 0, 0, i + 1, shld::bin_op::ADD);
+            const std::size_t goto_pc = code.size();
+            code.push_back(shld::opcode::GOTO);
+            goto_rel_pos.push_back(code.size());
+            push_i32_le(code, 0);  // patched to tail below
+            (void)goto_pc;
+        }
+        const std::size_t tail_pc = code.size();
+        push_bin_imm(code, 1, 1, 1, shld::bin_op::SUB);
+        const std::size_t goto_loop_pc = code.size();
+        code.push_back(shld::opcode::GOTO);
+        push_i32_le(code, static_cast<std::int32_t>(loop_pc) -
+                              static_cast<std::int32_t>(goto_loop_pc));
+        const std::size_t ret_pc = code.size();
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(0);
+        patch_i32(code, if_rel_pos,
+                  static_cast<std::int32_t>(ret_pc) -
+                      static_cast<std::int32_t>(if_rel_pos - 3));
+        for (int i = 0; i < 16; ++i) {
+            patch_i32(code, case_rel_pos[i],
+                      static_cast<std::int32_t>(case_pcs[i]) -
+                          static_cast<std::int32_t>(switch_pc));
+            patch_i32(code, goto_rel_pos[i],
+                      static_cast<std::int32_t>(tail_pc) -
+                          static_cast<std::int32_t>(goto_rel_pos[i] - 1));
+        }
+        patch_i32(code, default_rel_pos,
+                  static_cast<std::int32_t>(tail_pc) -
+                      static_cast<std::int32_t>(switch_pc));
+
+        auto prog = make_program(4, 1, code, 0x0001);
+        add_pools(prog);
+        if (shield::container::verify_vmp_method(
+                prog.isa, prog.pools, prog.methods,
+                prog.methods.methods[0]) != shield::Status::kOk ||
+            !prog.methods.methods[0].verified) {
+            std::cerr << "scenario 1A verification failed\n";
+            return 1;
+        }
+        std::int64_t expected = 0;
+        for (std::int32_t i = 1; i <= loop_iters; ++i) {
+            expected += (i & 15) + 1;
+        }
+        if (interp.execute(prog, 0, &loop_iters, 1, res, &jni.env) !=
+                shield::Status::kOk ||
+            res.i32_value != static_cast<std::int32_t>(expected)) {
+            std::cerr << "scenario 1A warm-up failed\n";
+            return 1;
+        }
+        std::vector<double> samples;
+        for (int run = 0; run < 5; ++run) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const shield::Status st =
+                interp.execute(prog, 0, &loop_iters, 1, res, &jni.env);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (st != shield::Status::kOk ||
+                res.i32_value != static_cast<std::int32_t>(expected)) {
+                std::cerr << "scenario 1A failed\n";
+                return 1;
+            }
+            samples.push_back(
+                std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        std::cout << "1A verified switch loop iters=" << loop_iters
+                  << " runs=5 median_ms=" << median_ms(samples)
+                  << " ns_per_iter=" << median_ms(samples) * 1e6 / loop_iters
+                  << " result=" << res.i32_value << '\n';
+    }
+
+    // Scenario 1B: int[64] created once, then 10,000 iterations
+    // of MOVE_OBJ + ARRAY_LEN + AGET + APUT. Steady state must
+    // mint/delete no local references inside the loop (only the
+    // NEW_ARRAY itself) and never re-probe array length or
+    // component kind.
+    {
+        constexpr std::int32_t kIters = 10000;
+        std::vector<std::uint8_t> code;
+        // v0 array, v1 moved, v2 len, v3 index, v4 value,
+        // v5 counter, v6 const 64
+        push_const32(code, 6, 64);
+        code.push_back(shld::opcode::NEW_ARRAY);
+        code.push_back(0);
+        code.push_back(6);
+        push_u32_le(code, 1);  // type 1: [I
+        push_const32(code, 3, 0);
+        push_const32(code, 5, kIters);
+        const std::size_t loop_pc = code.size();
+        code.push_back(shld::opcode::MOVE_OBJ);
+        code.insert(code.end(), {1, 0});
+        code.push_back(shld::opcode::ARRAY_LEN);
+        code.insert(code.end(), {2, 1});
+        code.push_back(shld::opcode::AGET);
+        code.insert(code.end(), {shld::value_kind::INT, 4, 1, 3});
+        push_bin_imm(code, 4, 4, 1, shld::bin_op::ADD);
+        code.push_back(shld::opcode::APUT);
+        code.insert(code.end(), {shld::value_kind::INT, 4, 1, 3});
+        push_bin_imm(code, 3, 3, 1, shld::bin_op::ADD);
+        push_bin_imm(code, 3, 3, 63, shld::bin_op::AND);
+        push_bin_imm(code, 5, 5, 1, shld::bin_op::SUB);
+        code.push_back(shld::opcode::IF_I32Z);
+        code.push_back(5);
+        code.push_back(shld::branch_condition::EQ);
+        const std::size_t if_rel_pos = code.size();
+        push_i32_le(code, 0);  // patched to RETURN below
+        const std::size_t goto_pc = code.size();
+        code.push_back(shld::opcode::GOTO);
+        push_i32_le(code, static_cast<std::int32_t>(loop_pc) -
+                              static_cast<std::int32_t>(goto_pc));
+        const std::size_t ret_pc = code.size();
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(2);
+        patch_i32(code, if_rel_pos,
+                  static_cast<std::int32_t>(ret_pc) -
+                      static_cast<std::int32_t>(if_rel_pos - 3));
+
+        auto prog = make_program(7, 0, code, 0x0001);
+        add_pools(prog);
+        if (shield::container::verify_vmp_method(
+                prog.isa, prog.pools, prog.methods,
+                prog.methods.methods[0]) != shield::Status::kOk) {
+            std::cerr << "scenario 1B verification failed\n";
+            return 1;
+        }
+        if (interp.execute(prog, 0, nullptr, 0, res, &jni.env) !=
+                shield::Status::kOk ||
+            res.i32_value != 64) {
+            std::cerr << "scenario 1B warm-up failed\n";
+            return 1;
+        }
+        const std::size_t created0 = jni.state.total_local_refs_created;
+        const std::size_t deleted0 = jni.state.total_local_refs_deleted;
+        const std::size_t len0 = jni.state.get_array_length_calls;
+        const std::size_t inst0 = jni.state.is_instance_of_calls;
+        std::vector<double> samples;
+        for (int run = 0; run < 5; ++run) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const shield::Status st =
+                interp.execute(prog, 0, nullptr, 0, res, &jni.env);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (st != shield::Status::kOk || res.i32_value != 64) {
+                std::cerr << "scenario 1B failed\n";
+                return 1;
+            }
+            samples.push_back(
+                std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        const std::size_t created =
+            jni.state.total_local_refs_created - created0;
+        const std::size_t deleted =
+            jni.state.total_local_refs_deleted - deleted0;
+        const std::size_t len_calls =
+            jni.state.get_array_length_calls - len0;
+        const std::size_t inst_calls =
+            jni.state.is_instance_of_calls - inst0;
+        std::cout << "1B array+move_obj loop iters=" << kIters
+                  << " runs=5 median_ms=" << median_ms(samples)
+                  << " ns_per_iter=" << median_ms(samples) * 1e6 / kIters
+                  << " local_refs_created=" << created
+                  << " local_refs_deleted=" << deleted
+                  << " get_array_length=" << len_calls
+                  << " is_instance_of=" << inst_calls << '\n';
+        // Per run: exactly the NEW_ARRAY reference is created
+        // and deleted at frame exit; the loop itself is free.
+        if (created != 5 || deleted != 5 || len_calls != 0 ||
+            inst_calls != 0) {
+            std::cerr << "scenario 1B JNI count gate failed\n";
+            return 1;
+        }
     }
     return 0;
 }
