@@ -669,6 +669,7 @@ public:
     Status run_verified() noexcept {
 #if defined(__GNUC__) || defined(__clang__)
         struct WireDispatchCache {
+            std::uint64_t program_id = 0;
             std::uint8_t isa[256] = {};
             const void* dispatch[256] = {};
             bool valid = false;
@@ -677,8 +678,10 @@ public:
         static thread_local WireDispatchCache cache;
         const bool cache_match =
             cache.valid &&
-            std::memcmp(cache.isa, program_.isa.decode_table.data(),
-                        256) == 0;
+            ((program_.program_id != 0 &&
+              cache.program_id == program_.program_id) ||
+             std::memcmp(cache.isa, program_.isa.decode_table.data(),
+                         256) == 0);
         const bool use_cache = cache_match || cache.users == 0;
         std::unique_ptr<const void*[]> local_dispatch;
         const void** wire_dispatch = nullptr;
@@ -774,6 +777,7 @@ public:
                 wire_dispatch[wire] = label;
             }
             if (use_cache) {
+                cache.program_id = program_.program_id;
                 std::memcpy(cache.isa,
                             program_.isa.decode_table.data(), 256);
                 cache.valid = true;
