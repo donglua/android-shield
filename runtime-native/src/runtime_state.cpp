@@ -11,7 +11,7 @@
 
 #include <shield/root_key.hpp>
 
-#if defined(__ANDROID__) || defined(__GLIBC__)
+#if defined(__GLIBC__)
 #include <malloc.h>
 #endif
 
@@ -121,11 +121,14 @@ Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
             payload_generation().fetch_add(1, std::memory_order_acq_rel);
         }
     }
-#if defined(__ANDROID__) || defined(__GLIBC__)
+#if defined(__GLIBC__)
     // The transient buffers above are freed, but the allocator
     // would otherwise keep their pages in its arenas and
     // inflate RSS for the life of the process. The resident
-    // program is untouched.
+    // program is untouched. malloc_trim is glibc-only: bionic
+    // does not declare it, and Android's Scudo allocator
+    // returns idle pages to the OS on its own decay schedule,
+    // so there is no equivalent call to make there.
     malloc_trim(0);
 #endif
     return status;
