@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include <shield/anti_debug.hpp>
 #include <shield/apk_mmap.hpp>
 #include <shield/log.hpp>
 #include <shield/resolution_cache.hpp>
@@ -102,6 +103,7 @@ jobjectArray native_install_dex(JNIEnv* env, jclass, jbyteArray payload,
             return nullptr;
         }
     }
+    shield::rasp::anti_debug_initial_check(env);
     const shield::Status status =
         shield::runtime::load_payload(bytes.data(), bytes.size());
     if (status != shield::Status::kOk) {
@@ -365,6 +367,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
         return JNI_ERR;
     }
     SHIELD_LOGD("JNI_OnLoad initialized");
+    shield::rasp::anti_debug_initial_check(env);
+    shield::rasp::start_anti_debug_watchdog();
     // Bridge class name comes from the shared protocol definition
     // (com.shield.rt.VmpRuntime); FindClass wants the slash form.
     jclass bridge = env->FindClass("com/shield/rt/VmpRuntime");

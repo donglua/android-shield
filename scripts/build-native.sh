@@ -23,6 +23,7 @@
 #                      to CMake as SHIELD_CLANG_BIN
 #   SHIELD_OLLVM_FLAGS Optional extra flags, forwarded to CMake
 #   SHIELD_DEBUG_LOGS  Set to 1 to keep debug logcat output; default 0 (stripped)
+#   SHIELD_ANTI_DEBUG  Set to 0 to disable RASP anti-debug checks; default 1 (enabled)
 #   SHIELD_PRIVATE_PEPPER Optional private release factor mixed into key shares
 #
 # Usage: scripts/build-native.sh [--check]
@@ -34,6 +35,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 api="${SHIELD_ANDROID_API:-24}"
 out_dir="${SHIELD_OUT_DIR:-$repo_root/dist/native}"
 debug_logs="${SHIELD_DEBUG_LOGS:-0}"
+anti_debug="${SHIELD_ANTI_DEBUG:-1}"
 check_only=0
 if [[ "${1:-}" == "--check" ]]; then
     check_only=1
@@ -129,6 +131,11 @@ build_abi() {
         cmake_args+=("-DSHIELD_DEBUG_LOGS=ON")
     else
         cmake_args+=("-DSHIELD_DEBUG_LOGS=OFF")
+    fi
+    if [[ "$anti_debug" == "0" ]]; then
+        cmake_args+=("-DSHIELD_ANTI_DEBUG=OFF")
+    else
+        cmake_args+=("-DSHIELD_ANTI_DEBUG=ON")
     fi
     if [[ -n "${SHIELD_PRIVATE_PEPPER:-}" ]]; then
         local pepper_hex

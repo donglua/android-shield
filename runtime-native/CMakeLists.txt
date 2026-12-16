@@ -10,12 +10,14 @@ project(shield_runtime VERSION 0.1.0 LANGUAGES CXX)
 
 set(SHIELD_OLLVM_FLAGS "" CACHE STRING "Additional flags for an OLLVM-compatible Clang")
 option(SHIELD_DEBUG_LOGS "Enable debug logcat output in runtime-native" OFF)
+option(SHIELD_ANTI_DEBUG "Enable RASP anti-debug and anti-hook checks" ON)
 set(SHIELD_PRIVATE_PEPPER_HEX "" CACHE STRING "Optional 64-hex-char private pepper digest")
 
 add_library(shield_build_flags INTERFACE)
 target_compile_features(shield_build_flags INTERFACE cxx_std_17)
 target_compile_definitions(shield_build_flags INTERFACE
     SHIELD_DEBUG_LOGS=$<BOOL:${SHIELD_DEBUG_LOGS}>
+    SHIELD_ANTI_DEBUG=$<BOOL:${SHIELD_ANTI_DEBUG}>
 )
 if(SHIELD_PRIVATE_PEPPER_HEX)
     target_compile_definitions(shield_build_flags INTERFACE
@@ -47,6 +49,7 @@ add_library(shield_runtime STATIC
     src/container/shld_container.cpp
     src/inflate.cpp
     src/lz4.cpp
+    src/anti_debug.cpp
     src/root_key.cpp
     src/frame_arena.cpp
     src/resolution_cache.cpp
@@ -129,6 +132,12 @@ else()
         )
         target_link_libraries(shield_root_key_test PRIVATE shield_runtime)
         add_test(NAME shield_root_key_test COMMAND shield_root_key_test)
+
+        add_executable(shield_anti_debug_test
+            tests/anti_debug_test.cpp
+        )
+        target_link_libraries(shield_anti_debug_test PRIVATE shield_runtime)
+        add_test(NAME shield_anti_debug_test COMMAND shield_anti_debug_test)
 
         add_executable(shield_mock_jni_test
             tests/mock_jni_test.cpp

@@ -69,4 +69,7 @@ jobject interned_string(JNIEnv* env, std::uint32_t pool_idx,
 void set_interned_string_cache_capacity(std::size_t entries) noexcept;
 std::size_t interned_string_cache_size() noexcept;
 
+// Wipe loaded payload/program state on RASP tamper detection.
+void poison_runtime_state() noexcept;
+
 }  // namespace shield::runtime

@@ -316,4 +316,19 @@ std::size_t interned_string_cache_size() noexcept {
     return interned_cache().size();
 }
 
+void poison_runtime_state() noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex());
+    published_program_slot().store(nullptr, std::memory_order_release);
+    status_slot().store(Status::kInvalidSection, std::memory_order_release);
+    for (auto& buf : retained_dex_buffers()) {
+        if (!buf.empty()) {
+            std::memset(buf.data(), 0, buf.size());
+        }
+    }
+    retained_dex_buffers().clear();
+    loaded_dexes_slot().clear();
+    owned_programs().clear();
+    payload_generation().fetch_add(1, std::memory_order_acq_rel);
+}
+
 }  // namespace shield::runtime
