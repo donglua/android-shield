@@ -706,8 +706,12 @@ impl<'a> ProtectContext<'a> {
                     let eligibility =
                         check_eligibility(&method.method_name, method.access_flags, code).and_then(
                             |()| {
-                                code.map(|code| check_invoke_super_interface(dex, code))
-                                    .unwrap_or(Ok(()))
+                                code.map(|code| {
+                                    check_invoke_super_interface(dex, code).and_then(|()| {
+                                        check_caller_classloader_sensitive(dex, code)
+                                    })
+                                })
+                                .unwrap_or(Ok(()))
                             },
                         );
                     if let Err(reason) = eligibility {

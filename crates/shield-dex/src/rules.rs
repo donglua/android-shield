@@ -44,6 +44,11 @@ pub enum SkipReason {
     /// left unvirtualized rather than shipping bytecode the
     /// interpreter would fault on.
     ValidationFailed,
+    /// Method invokes a caller-ClassLoader-sensitive API
+    /// (`System.load*`, `Runtime.load*`, or 1-arg `Class.forName`)
+    /// whose native/ART stack-walk would observe `VmpRuntime`'s
+    /// defining `PathClassLoader` instead of the app `ClassLoader`.
+    CallerClassLoaderSensitive,
 }
 
 impl SkipReason {
@@ -60,6 +65,7 @@ impl SkipReason {
             SkipReason::DexIndexOverflow => "DEX_INDEX_OVERFLOW",
             SkipReason::UnsupportedDexFeature => "UNSUPPORTED_DEX_FEATURE",
             SkipReason::ValidationFailed => "VALIDATION_FAILED",
+            SkipReason::CallerClassLoaderSensitive => "CALLER_CLASSLOADER_SENSITIVE",
         }
     }
 }
@@ -2940,6 +2946,71 @@ pub fn check_invoke_super_interface(dex: &DexFile, code: &CodeItem) -> Result<()
     Ok(())
 }
 
+/// `CALLER_CLASSLOADER_SENSITIVE`: skip methods that call
+/// `System.load`, `System.loadLibrary`, `Runtime.load*`, or 1-arg
+/// `Class.forName`. In VMP, native dispatch runs from `VmpRuntime`
+/// (in the parent shell `PathClassLoader`), so `VMStack.getCallingClassLoader`
+/// / JNI `JNI_OnLoad` would resolve against the wrong `ClassLoader`.
+pub fn check_caller_classloader_sensitive(
+    dex: &DexFile,
+    code: &CodeItem,
+) -> Result<(), SkipReason> {
+    let insns = opcode::scan(&code.insns).map_err(|_| SkipReason::UnsupportedOpcode)?;
+    for insn in insns {
+        if insn.payload.is_some() || !matches!(insn.opcode, 0x6e..=0x72 | 0x74..=0x78) {
+            continue;
+        }
+        let operands = opcode::index_operands(&code.insns, insn.pc)
+            .map_err(|_| SkipReason::UnsupportedOpcode)?;
+        for (kind, idx) in operands {
+            if kind != opcode::IndexKind::Method {
+                continue;
+            }
+            let Some(method_id) = dex.methods.get(idx as usize) else {
+                continue;
+            };
+            let Some(class_desc) = dex.type_descriptor(u32::from(method_id.class_idx)) else {
+                continue;
+            };
+            let Some(method_name) = dex.string(method_id.name_idx) else {
+                continue;
+            };
+            let Some(proto) = dex.protos.get(method_id.proto_idx as usize) else {
+                continue;
+            };
+            let ret_desc = dex.type_descriptor(proto.return_type_idx);
+            let param_matches = |expected: &[&str]| -> bool {
+                proto.parameters.len() == expected.len()
+                    && proto
+                        .parameters
+                        .iter()
+                        .zip(expected.iter())
+                        .all(|(p, exp)| dex.type_descriptor(u32::from(*p)) == Some(*exp))
+            };
+            let sensitive = match (class_desc, method_name) {
+                ("Ljava/lang/System;", "load" | "loadLibrary") => {
+                    ret_desc == Some("V") && param_matches(&["Ljava/lang/String;"])
+                }
+                ("Ljava/lang/Runtime;", "load" | "loadLibrary") => {
+                    ret_desc == Some("V") && param_matches(&["Ljava/lang/String;"])
+                }
+                ("Ljava/lang/Runtime;", "load0" | "loadLibrary0") => {
+                    ret_desc == Some("V")
+                        && param_matches(&["Ljava/lang/Class;", "Ljava/lang/String;"])
+                }
+                ("Ljava/lang/Class;", "forName") => {
+                    ret_desc == Some("Ljava/lang/Class;") && param_matches(&["Ljava/lang/String;"])
+                }
+                _ => false,
+            };
+            if sensitive {
+                return Err(SkipReason::CallerClassLoaderSensitive);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// §4.3 `UNSUPPORTED_DEX_FEATURE`: the DEX is skipped whole when a
 /// rewrite would silently lose or corrupt data:
 /// - a `hiddenapi_class_data_item` (`0xF000`) section, whose flags
@@ -3687,6 +3758,131 @@ com.example.Unrenamed -> com.example.Unrenamed:
         assert_eq!(
             check_dex_features(&dex),
             Err(SkipReason::UnsupportedDexFeature)
+        );
+    }
+
+    #[test]
+    fn caller_classloader_sensitive_methods_skipped() {
+        use crate::model::{MethodId, ProtoId, StringId, TypeId};
+
+        let mut dex = fixture_dex();
+        let base_str = dex.strings.len() as u32;
+        dex.strings.extend(
+            [
+                "Ljava/lang/System;",
+                "Ljava/lang/Runtime;",
+                "Ljava/lang/Class;",
+                "Ljava/lang/String;",
+                "Ljava/lang/ClassLoader;",
+                "V",
+                "Z",
+                "loadLibrary",
+                "load",
+                "forName",
+                "bar",
+            ]
+            .iter()
+            .map(|value| StringId {
+                data_offset: 0,
+                utf16_size: value.len() as u32,
+                mutf8: value.as_bytes().to_vec(),
+                value: value.to_string(),
+            }),
+        );
+        let base_type = dex.types.len() as u32;
+        for i in 0..7u32 {
+            dex.types.push(TypeId {
+                descriptor_idx: base_str + i,
+            });
+        }
+        let t_sys = (base_type + 0) as u16;
+        let t_rt = (base_type + 1) as u16;
+        let t_cls = (base_type + 2) as u16;
+        let t_str = (base_type + 3) as u16;
+        let t_cl = (base_type + 4) as u16;
+        let t_void = base_type + 5;
+        let t_bool = (base_type + 6) as u16;
+
+        let s_load_lib = base_str + 7;
+        let s_load = base_str + 8;
+        let s_for_name = base_str + 9;
+        let s_bar = base_str + 10;
+
+        let p_str_v = dex.protos.len() as u16;
+        dex.protos.push(ProtoId {
+            shorty_idx: 0,
+            return_type_idx: t_void,
+            parameters_off: 0,
+            parameters: vec![t_str],
+        });
+        let p_str_cls = dex.protos.len() as u16;
+        dex.protos.push(ProtoId {
+            shorty_idx: 0,
+            return_type_idx: u32::from(t_cls),
+            parameters_off: 0,
+            parameters: vec![t_str],
+        });
+        let p_3arg_cls = dex.protos.len() as u16;
+        dex.protos.push(ProtoId {
+            shorty_idx: 0,
+            return_type_idx: u32::from(t_cls),
+            parameters_off: 0,
+            parameters: vec![t_str, t_bool, t_cl],
+        });
+        let p_void = dex.protos.len() as u16;
+        dex.protos.push(ProtoId {
+            shorty_idx: 0,
+            return_type_idx: t_void,
+            parameters_off: 0,
+            parameters: vec![],
+        });
+
+        let add_method =
+            |dex: &mut DexFile, class_idx: u16, proto_idx: u16, name_idx: u32| -> u16 {
+                let id = dex.methods.len() as u16;
+                dex.methods.push(MethodId {
+                    class_idx,
+                    proto_idx,
+                    name_idx,
+                });
+                id
+            };
+        let m_sys_load_lib = add_method(&mut dex, t_sys, p_str_v, s_load_lib);
+        let m_sys_load = add_method(&mut dex, t_sys, p_str_v, s_load);
+        let m_rt_load_lib = add_method(&mut dex, t_rt, p_str_v, s_load_lib);
+        let m_cls_for_name_1 = add_method(&mut dex, t_cls, p_str_cls, s_for_name);
+        let m_cls_for_name_3 = add_method(&mut dex, t_cls, p_3arg_cls, s_for_name);
+        let m_normal = add_method(&mut dex, t_sys, p_void, s_bar);
+
+        // invoke-static {v0}, method@idx ; return-void
+        let invoke_static_1 = |idx: u16| code(1, vec![0x1071, idx, 0x0000, 0x000e]);
+        // invoke-virtual {v0, v1}, method@idx ; return-void
+        let invoke_virtual_1 = |idx: u16| code(2, vec![0x206e, idx, 0x0010, 0x000e]);
+
+        assert_eq!(
+            check_caller_classloader_sensitive(&dex, &invoke_static_1(m_sys_load_lib)),
+            Err(SkipReason::CallerClassLoaderSensitive)
+        );
+        assert_eq!(
+            check_caller_classloader_sensitive(&dex, &invoke_static_1(m_sys_load)),
+            Err(SkipReason::CallerClassLoaderSensitive)
+        );
+        assert_eq!(
+            check_caller_classloader_sensitive(&dex, &invoke_virtual_1(m_rt_load_lib)),
+            Err(SkipReason::CallerClassLoaderSensitive)
+        );
+        assert_eq!(
+            check_caller_classloader_sensitive(&dex, &invoke_static_1(m_cls_for_name_1)),
+            Err(SkipReason::CallerClassLoaderSensitive)
+        );
+        // 3-arg Class.forName(name, init, loader) & normal methods remain eligible.
+        assert_eq!(
+            check_caller_classloader_sensitive(&dex, &invoke_static_1(m_cls_for_name_3)),
+            Ok(())
+        );
+        assert_eq!(
+            check_caller_classloader_sensitive(&dex, &invoke_static_1(m_normal)),
+            Ok(())
         );
     }
 
