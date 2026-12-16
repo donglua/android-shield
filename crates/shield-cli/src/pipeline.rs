@@ -740,7 +740,10 @@ fn manifest_class_descriptor(package: Option<&str>, name: &str) -> String {
 /// `<init>`/`<clinit>`/`attachBaseContext` code. (`onCreate`
 /// runs after content providers are installed, so the
 /// decrypting provider has already restored extracted DEX
-/// files by then; it is not a startup edge.)
+/// files by then; it is not a startup edge. A provider tying
+/// the decryptor at `initOrder == i32::MAX` is the exception:
+/// it may install first, so its `attachInfo`/`onCreate` are
+/// startup edges.)
 /// Every DEX defining a class in that transitive startup
 /// reference closure is exempted (stays in the APK in
 /// plaintext, with a warning) while the remaining secondary
@@ -865,11 +868,16 @@ fn check_dex_encrypt_startup_classes(
     // verification references (fields, signatures, annotations,
     // inner classes), and initialization code references
     // (startup method bodies). Verification-reached classes only
-    // expand their hierarchy; initialization-reached classes
-    // expand every edge. BootClassPath types (java/javax/
+    // expand their hierarchy as verification; initialization-
+    // reached classes expand every edge, and their hierarchy
+    // inherits initialization reach (superclass <clinit> runs
+    // before the subclass initializes). BootClassPath types (java/javax/
     // android/dalvik) are a black hole only when not defined in
     // the APK; androidx/kotlin defined in a DEX always track.
-    let references = |descriptor: &str, seed: bool| -> (Vec<String>, Vec<String>, Vec<String>) {
+    let references = |descriptor: &str,
+                      seed: bool,
+                      provider_seed: bool|
+     -> (Vec<String>, Vec<String>, Vec<String>) {
         let mut hierarchy: Vec<String> = Vec::new();
         let mut out: Vec<String> = Vec::new();
         let mut init_code: Vec<String> = Vec::new();
@@ -917,7 +925,14 @@ fn check_dex_encrypt_startup_classes(
                 let startup_code = matches!(name, "<init>" | "<clinit>")
                     || (seed
                         && (matches!(name, "attachBaseContext")
-                            || name.starts_with("instantiate")));
+                            || name.starts_with("instantiate")
+                            // Only a provider tying the decryptor
+                            // runs attachInfo/onCreate before
+                            // extracted DEX files are restored;
+                            // Application.onCreate runs after
+                            // providers and stays excluded.
+                            || (provider_seed
+                                && matches!(name, "attachInfo" | "onCreate"))));
                 if startup_code {
                     if let Some(code) = &method.code {
                         for handler in &code.handlers {
@@ -1038,6 +1053,7 @@ fn check_dex_encrypt_startup_classes(
     let exempt_closure = |descriptor: &str,
                           role: &str,
                           class_name: &str,
+                          provider_seed: bool,
                           exempted: &mut Vec<ExemptedDex>,
                           warnings: &mut Vec<String>,
                           frontier: &mut Vec<String>| {
@@ -1057,7 +1073,7 @@ fn check_dex_encrypt_startup_classes(
                 continue;
             }
             expanded.insert(current.clone(), init_reached);
-            if expanded.len() > MAX_CLOSURE_CLASSES {
+            if expanded.len() >= MAX_CLOSURE_CLASSES {
                 capped = true;
                 frontier.push(current.clone());
                 frontier.extend(queue.iter().map(|(d, _, _, _)| d.clone()));
@@ -1081,7 +1097,8 @@ fn check_dex_encrypt_startup_classes(
                     warnings,
                 );
             }
-            let (hierarchy, verification, init_code) = references(&current, depth == 0);
+            let (hierarchy, verification, init_code) =
+                references(&current, depth == 0, provider_seed && depth == 0);
             if depth >= MAX_CLOSURE_DEPTH {
                 if !hierarchy.is_empty()
                     || (init_reached && (!verification.is_empty() || !init_code.is_empty()))
@@ -1090,9 +1107,16 @@ fn check_dex_encrypt_startup_classes(
                 }
                 continue;
             }
+            // Hierarchy edges inherit initialization reach:
+            // initializing a class initializes its superclass
+            // chain first (and, conservatively, its
+            // interfaces), so a parent reached this way runs
+            // its <clinit> before the decrypting provider and
+            // its initialization code references must expand.
+            // A merely verified class only loads its hierarchy.
             let mut edges: Vec<(String, bool)> = hierarchy
                 .into_iter()
-                .map(|reference| (reference, false))
+                .map(|reference| (reference, init_reached))
                 .collect();
             if init_reached {
                 edges.extend(verification.into_iter().map(|reference| (reference, false)));
@@ -1160,6 +1184,7 @@ fn check_dex_encrypt_startup_classes(
             &descriptor,
             role,
             class_name,
+            false,
             &mut exempted,
             warnings,
             &mut truncated_frontier,
@@ -1176,6 +1201,7 @@ fn check_dex_encrypt_startup_classes(
                 &descriptor,
                 "provider",
                 &provider.name,
+                true,
                 &mut exempted,
                 warnings,
                 &mut truncated_frontier,
@@ -3292,19 +3318,28 @@ mod tests {
     }
 
     fn fixture_dex_with_superclass(descriptor: &str, superclass: Option<&str>) -> Vec<u8> {
-        // Sorted strings: I, II, III, <descriptor>, [superclass], add, twice.
-        // (Descriptors used by tests sort between "III" and "add",
-        // superclass after descriptor.)
-        let mut strings = vec!["I", "II", "III", descriptor];
+        // DEX requires string_ids sorted; sort explicitly and
+        // resolve every index by lookup so arbitrary test
+        // descriptors cannot produce an illegal DEX.
+        let mut strings: Vec<&str> = vec!["I", "II", "III", descriptor, "add", "twice"];
         if let Some(superclass) = superclass {
             strings.push(superclass);
         }
-        strings.extend(["add", "twice"]);
-        let strings = &strings[..];
+        strings.sort_unstable();
+        strings.dedup();
+        let string_idx = |value: &str| strings.iter().position(|s| *s == value).unwrap() as u32;
+        // type_ids sorted by descriptor.
+        let mut types: Vec<&str> = vec!["I", descriptor];
+        if let Some(superclass) = superclass {
+            types.push(superclass);
+        }
+        types.sort_unstable();
+        types.dedup();
+        let type_idx = |value: &str| types.iter().position(|t| *t == value).unwrap() as u32;
         let header_size = 0x70usize;
         let string_ids_off = header_size;
         let type_ids_off = string_ids_off + strings.len() * 4;
-        let type_count = if superclass.is_some() { 3 } else { 2 };
+        let type_count = types.len();
         let proto_ids_off = type_ids_off + type_count * 4;
         let method_ids_off = proto_ids_off + 2 * 12;
         let class_defs_off = method_ids_off + 2 * 8;
@@ -3312,13 +3347,12 @@ mod tests {
 
         let mut data: Vec<u8> = Vec::new();
         let mut string_data_offsets = Vec::new();
-        for value in strings {
+        for value in &strings {
             string_data_offsets.push(data_off + data.len());
             uleb(&mut data, value.len() as u32);
             data.extend_from_slice(value.as_bytes());
             data.push(0);
         }
-        // type_list for (I) then (II), 4-byte aligned.
         let align4 = |data: &mut Vec<u8>| {
             while !(data_off + data.len()).is_multiple_of(4) {
                 data.push(0);
@@ -3327,14 +3361,13 @@ mod tests {
         align4(&mut data);
         let params_i_off = data_off + data.len();
         data.extend_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&(type_idx("I") as u16).to_le_bytes());
         data.extend_from_slice(&0u16.to_le_bytes());
         let params_ii_off = data_off + data.len();
         data.extend_from_slice(&2u32.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&(type_idx("I") as u16).to_le_bytes());
+        data.extend_from_slice(&(type_idx("I") as u16).to_le_bytes());
 
-        // code_item: registers, ins, outs, tries, debug_off, insns_size, insns.
         let code_item = |registers: u16, ins: u16, insns: &[u16]| {
             let mut out = Vec::new();
             out.extend_from_slice(&registers.to_le_bytes());
@@ -3350,24 +3383,22 @@ mod tests {
         };
         align4(&mut data);
         let add_code_off = data_off + data.len();
-        // add-int v0, v2, v3 ; return v0
         data.extend_from_slice(&code_item(4, 2, &[0x0090, 0x0302, 0x000f]));
         align4(&mut data);
         let twice_code_off = data_off + data.len();
-        // add-int v0, v1, v1 ; return v0
         data.extend_from_slice(&code_item(2, 2, &[0x0090, 0x0101, 0x000f]));
 
-        // class_data: 0 static fields, 0 instance fields,
-        // 1 direct method (add, public static), 1 virtual (twice).
+        // class_data: 1 direct (add), 1 virtual (twice);
+        // method_ids sorted by name, so add=0, twice=1.
         let class_data_off = data_off + data.len();
         uleb(&mut data, 0);
         uleb(&mut data, 0);
         uleb(&mut data, 1);
         uleb(&mut data, 1);
-        uleb(&mut data, 0); // method_idx diff: add = 0
+        uleb(&mut data, 0);
         uleb(&mut data, 0x9);
         uleb(&mut data, add_code_off as u32);
-        uleb(&mut data, 1); // method_idx diff: twice = 1
+        uleb(&mut data, 1);
         uleb(&mut data, 0x1);
         uleb(&mut data, twice_code_off as u32);
 
@@ -3419,37 +3450,30 @@ mod tests {
         for offset in &string_data_offsets {
             out.extend_from_slice(&(*offset as u32).to_le_bytes());
         }
-        // type_ids: I (string 0), class (string 3), [superclass].
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes());
-        if superclass.is_some() {
-            out.extend_from_slice(&4u32.to_le_bytes());
+        for ty in &types {
+            out.extend_from_slice(&string_idx(ty).to_le_bytes());
         }
         // proto_ids sorted: (I)I shorty II, then (II)I shorty III.
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&string_idx("II").to_le_bytes());
+        out.extend_from_slice(&type_idx("I").to_le_bytes());
         out.extend_from_slice(&(params_i_off as u32).to_le_bytes());
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&string_idx("III").to_le_bytes());
+        out.extend_from_slice(&type_idx("I").to_le_bytes());
         out.extend_from_slice(&(params_ii_off as u32).to_le_bytes());
         // method_ids sorted by name: add (proto 1), twice (proto 0).
+        out.extend_from_slice(&(type_idx(descriptor) as u16).to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        let add_name: u32 = if superclass.is_some() { 5 } else { 4 };
-        out.extend_from_slice(&add_name.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&string_idx("add").to_le_bytes());
+        out.extend_from_slice(&(type_idx(descriptor) as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(add_name + 1).to_le_bytes());
+        out.extend_from_slice(&string_idx("twice").to_le_bytes());
         // class_def: public, optional superclass, no interfaces.
-        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&type_idx(descriptor).to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(
-            &(if superclass.is_some() {
-                2u32
-            } else {
-                0xffff_ffff
-            })
-            .to_le_bytes(),
+            &superclass
+                .map_or(0xffff_ffff, type_idx)
+                .to_le_bytes(),
         );
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
@@ -3466,54 +3490,95 @@ mod tests {
         out
     }
 
-    /// Minimal DEX: `com.example.App` with one virtual method
-    /// (`method_name`, `()V`) whose body is `const-class`
-    /// referencing `Lcom/example/Feature;`, then return-void.
-    fn fixture_dex_with_startup_ref(method_name: &str) -> Vec<u8> {
-        // Sorted strings (method names used sort after "V").
-        let strings = [
-            "Lcom/example/App;",
-            "Lcom/example/Feature;",
-            "V",
-            method_name,
-        ];
+    /// Minimal DEX: one class whose methods each body is
+    /// `const-class` referencing a given type, then
+    /// return-void. Strings and type_ids are explicitly
+    /// sorted with indices resolved by lookup, so arbitrary
+    /// descriptor/method combinations stay legal DEX.
+    fn fixture_dex_with_method_refs(
+        descriptor: &str,
+        methods: &[(&str, &str)],
+        direct: bool,
+    ) -> Vec<u8> {
+        let mut strings: Vec<&str> = vec![descriptor, "V"];
+        for (name, reference) in methods {
+            strings.push(name);
+            strings.push(reference);
+        }
+        strings.sort_unstable();
+        strings.dedup();
+        let string_idx = |value: &str| strings.iter().position(|s| *s == value).unwrap() as u32;
+        let mut types: Vec<&str> = vec![descriptor, "V"];
+        for (_, reference) in methods {
+            types.push(reference);
+        }
+        types.sort_unstable();
+        types.dedup();
+        let type_idx = |value: &str| types.iter().position(|t| *t == value).unwrap() as u32;
+        // method_ids sorted by name (same class and proto).
+        let mut sorted_methods: Vec<(&str, &str)> = methods.to_vec();
+        sorted_methods.sort_unstable();
+
         let header_size = 0x70usize;
         let string_ids_off = header_size;
         let type_ids_off = string_ids_off + strings.len() * 4;
-        let proto_ids_off = type_ids_off + 3 * 4;
+        let proto_ids_off = type_ids_off + types.len() * 4;
         let method_ids_off = proto_ids_off + 12;
-        let class_defs_off = method_ids_off + 8;
+        let class_defs_off = method_ids_off + sorted_methods.len() * 8;
         let data_off = class_defs_off + 32;
         let mut data: Vec<u8> = Vec::new();
         let mut string_data_offsets = Vec::new();
-        for value in strings {
+        for value in &strings {
             string_data_offsets.push(data_off + data.len());
             uleb(&mut data, value.len() as u32);
             data.extend_from_slice(value.as_bytes());
             data.push(0);
         }
-        while !(data_off + data.len()).is_multiple_of(4) {
-            data.push(0);
-        }
-        let code_off = data_off + data.len();
-        // code_item: registers=2, ins=1, outs=0, tries=0,
-        // debug=0, insns: const-class v0, type@1 ; return-void
-        for unit in [2u16, 1, 0, 0] {
-            data.extend_from_slice(&unit.to_le_bytes());
-        }
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&3u32.to_le_bytes());
-        for unit in [0x001cu16, 1, 0x000e] {
-            data.extend_from_slice(&unit.to_le_bytes());
+        let mut code_offsets = Vec::new();
+        for (_, reference) in &sorted_methods {
+            while !(data_off + data.len()).is_multiple_of(4) {
+                data.push(0);
+            }
+            code_offsets.push(data_off + data.len());
+            // code_item: registers=1, ins=0, outs=0, tries=0,
+            // debug=0, insns: const-class v0, ref ; return-void
+            for unit in [1u16, 0, 0, 0] {
+                data.extend_from_slice(&unit.to_le_bytes());
+            }
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&3u32.to_le_bytes());
+            for unit in [0x001cu16, type_idx(reference) as u16, 0x000e] {
+                data.extend_from_slice(&unit.to_le_bytes());
+            }
         }
         let class_data_off = data_off + data.len();
         uleb(&mut data, 0);
         uleb(&mut data, 0);
-        uleb(&mut data, 0);
-        uleb(&mut data, 1);
-        uleb(&mut data, 0); // method_idx diff
-        uleb(&mut data, 0x1); // public
-        uleb(&mut data, code_off as u32);
+        uleb(
+            &mut data,
+            if direct {
+                sorted_methods.len() as u32
+            } else {
+                0
+            },
+        );
+        uleb(
+            &mut data,
+            if direct {
+                0
+            } else {
+                sorted_methods.len() as u32
+            },
+        );
+        let mut previous = 0u32;
+        for (index, code_off) in code_offsets.iter().enumerate() {
+            uleb(&mut data, index as u32 - previous);
+            previous = index as u32;
+            // Direct fixtures are <clinit>: public static
+            // constructor; virtual fixtures are public.
+            uleb(&mut data, if direct { 0x10009 } else { 0x1 });
+            uleb(&mut data, *code_off as u32);
+        }
         while !(data_off + data.len()).is_multiple_of(4) {
             data.push(0);
         }
@@ -3521,9 +3586,9 @@ mod tests {
         let map_entries: [(u16, u32, u32); 7] = [
             (0x0000, 1, 0),
             (0x0001, strings.len() as u32, string_ids_off as u32),
-            (0x0002, 3, type_ids_off as u32),
+            (0x0002, types.len() as u32, type_ids_off as u32),
             (0x0003, 1, proto_ids_off as u32),
-            (0x0005, 1, method_ids_off as u32),
+            (0x0005, sorted_methods.len() as u32, method_ids_off as u32),
             (0x0006, 1, class_defs_off as u32),
             (0x2002, strings.len() as u32, string_data_offsets[0] as u32),
         ];
@@ -3546,11 +3611,11 @@ mod tests {
         put_u32(&mut out, 52, map_off as u32);
         put_u32(&mut out, 56, strings.len() as u32);
         put_u32(&mut out, 60, string_ids_off as u32);
-        put_u32(&mut out, 64, 3);
+        put_u32(&mut out, 64, types.len() as u32);
         put_u32(&mut out, 68, type_ids_off as u32);
         put_u32(&mut out, 72, 1);
         put_u32(&mut out, 76, proto_ids_off as u32);
-        put_u32(&mut out, 88, 1);
+        put_u32(&mut out, 88, sorted_methods.len() as u32);
         put_u32(&mut out, 92, method_ids_off as u32);
         put_u32(&mut out, 96, 1);
         put_u32(&mut out, 100, class_defs_off as u32);
@@ -3559,20 +3624,20 @@ mod tests {
         for offset in &string_data_offsets {
             out.extend_from_slice(&(*offset as u32).to_le_bytes());
         }
-        // type_ids: App (string 0), Feature (string 1), V (2).
-        for string_idx in [0u32, 1, 2] {
-            out.extend_from_slice(&string_idx.to_le_bytes());
+        for ty in &types {
+            out.extend_from_slice(&string_idx(ty).to_le_bytes());
         }
-        // proto ()V: shorty V, return V, no params.
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&2u32.to_le_bytes());
+        // proto ()V: shorty string, return type, no params.
+        out.extend_from_slice(&string_idx("V").to_le_bytes());
+        out.extend_from_slice(&type_idx("V").to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        // method_id: class App (type 0), proto 0, name string 3.
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes());
-        // class_def: App, public, no superclass.
-        out.extend_from_slice(&0u32.to_le_bytes());
+        for (name, _) in &sorted_methods {
+            out.extend_from_slice(&(type_idx(descriptor) as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&string_idx(name).to_le_bytes());
+        }
+        // class_def: public, no superclass.
+        out.extend_from_slice(&type_idx(descriptor).to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
@@ -3587,6 +3652,22 @@ mod tests {
         let checksum = shield_dex::header::adler32(&out[12..]);
         out[8..12].copy_from_slice(&checksum.to_le_bytes());
         out
+    }
+
+    fn fixture_dex_with_startup_ref(method_name: &str) -> Vec<u8> {
+        fixture_dex_with_method_refs(
+            "Lcom/example/App;",
+            &[(method_name, "Lcom/example/Feature;")],
+            false,
+        )
+    }
+
+    fn fixture_dex_parent_clinit_ref() -> Vec<u8> {
+        fixture_dex_with_method_refs(
+            "Lcom/example/BaseApp;",
+            &[("<clinit>", "Lcom/example/Util;")],
+            true,
+        )
     }
 
     fn fixture_apk() -> Vec<u8> {
@@ -5324,6 +5405,68 @@ mod tests {
     }
 
     #[test]
+    fn dex_encrypt_parent_clinit_refs_exempt() {
+        // App (classes2) extends BaseApp (classes3), whose
+        // <clinit> references Util (classes4). Initializing
+        // App initializes its superclass chain first, so
+        // BaseApp.<clinit> runs before the decrypting
+        // provider: Util's DEX must be exempt, while an
+        // unrelated DEX (classes5) is still extracted.
+        let config = dex_encrypt_config();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: Some(fixture_bridge_dex()),
+            native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+            seed: Some(16),
+        };
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                fixture_manifest_with_application_name(Some(".App")),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new(
+                "classes2.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_superclass("Lcom/example/App;", Some("Lcom/example/BaseApp;")),
+            ),
+            WriteEntry::new(
+                "classes3.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_parent_clinit_ref(),
+            ),
+            WriteEntry::new(
+                "classes4.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_descriptor("Lcom/example/Util;"),
+            ),
+            WriteEntry::new(
+                "classes5.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_descriptor("Lcom/example/Feature;"),
+            ),
+        ])
+        .unwrap();
+        let (_signed, report) = protect(&apk, &options).unwrap();
+        let exempted: Vec<&str> = report
+            .dex_encrypt
+            .exempted
+            .iter()
+            .map(|e| e.dex_entry.as_str())
+            .collect();
+        assert_eq!(exempted, ["classes2.dex", "classes3.dex", "classes4.dex"]);
+        assert_eq!(report.dex_encrypt.extracted.len(), 1);
+        assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes5.dex");
+        assert!(report.dex_encrypt.exempted[2]
+            .path
+            .contains("Lcom/example/App; -> Lcom/example/BaseApp; -> Lcom/example/Util;"));
+    }
+
+    #[test]
     fn dex_encrypt_all_exempted_is_hard_error() {
         let config = dex_encrypt_config();
         let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
@@ -5475,6 +5618,72 @@ mod tests {
         assert_eq!(exempted.len(), 1);
         assert_eq!(exempted[0].dex_entry, "classes2.dex");
         assert!(warnings.iter().any(|w| w.contains("Late")));
+    }
+
+    #[test]
+    fn dex_encrypt_tied_provider_on_create_and_attach_info_refs_exempt() {
+        // A provider tying the decryptor at initOrder ==
+        // i32::MAX may be installed before it, so its
+        // attachInfo/onCreate run before extracted DEX files
+        // are restored: types they reference must be exempt.
+        // (Application.onCreate is different: it runs after
+        // providers, and stays excluded.)
+        let apk = write_zip(&[
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new(
+                "classes2.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_method_refs(
+                    "Lcom/example/Early;",
+                    &[
+                        ("onCreate", "Lcom/example/Feature;"),
+                        ("attachInfo", "Lcom/example/Other;"),
+                    ],
+                    false,
+                ),
+            ),
+            WriteEntry::new(
+                "classes3.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_descriptor("Lcom/example/Feature;"),
+            ),
+            WriteEntry::new(
+                "classes4.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_descriptor("Lcom/example/Other;"),
+            ),
+            WriteEntry::new(
+                "classes5.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_descriptor("Lcom/example/Late;"),
+            ),
+        ])
+        .unwrap();
+        let workspace = ApkWorkspace::load(&apk).unwrap();
+        let manifest = shield_apk::axml::ManifestInfo {
+            package: Some("com.example".to_string()),
+            providers: vec![
+                shield_apk::axml::ProviderInfo {
+                    name: ".Early".to_string(),
+                    init_order: Some(i32::MAX),
+                },
+                shield_apk::axml::ProviderInfo {
+                    name: ".Late".to_string(),
+                    init_order: Some(100),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        let (exempted, _frontier) = check_dex_encrypt_startup_classes(
+            &manifest,
+            &workspace,
+            &workspace.dex_entry_names(),
+            &mut warnings,
+        )
+        .unwrap();
+        let exempted: Vec<&str> = exempted.iter().map(|e| e.dex_entry.as_str()).collect();
+        assert_eq!(exempted, ["classes2.dex", "classes3.dex", "classes4.dex"]);
     }
 
     #[test]
