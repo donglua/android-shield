@@ -37,7 +37,7 @@ public final class StubAppComponentFactory extends AppComponentFactory {
     public ClassLoader instantiateClassLoader(ClassLoader cl, ApplicationInfo aInfo) {
         cachedAppInfo = aInfo;
         String apkPath = aInfo != null ? aInfo.sourceDir : null;
-        ClassLoader appLoader = NativeBridge.mountInMemory(apkPath, cl);
+        ClassLoader appLoader = NativeBridge.mountInMemory(apkPath, cl, aInfo);
         AppComponentFactory orig = getOrLoadDelegate(appLoader, aInfo);
         if (orig != null) {
             ClassLoader custom = orig.instantiateClassLoader(appLoader, aInfo);

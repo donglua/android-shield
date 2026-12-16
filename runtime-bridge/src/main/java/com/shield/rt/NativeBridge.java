@@ -18,6 +18,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.ZipEntry;
@@ -52,7 +53,8 @@ final class NativeBridge {
      * construct an {@code InMemoryDexClassLoader} without reflection on
      * hidden {@code pathList} / {@code dexElements} fields.
      */
-    static synchronized ClassLoader mountInMemory(String apkPath, ClassLoader parent) {
+    static synchronized ClassLoader mountInMemory(
+            String apkPath, ClassLoader parent, ApplicationInfo aInfo) {
         if (mounted && mountedLoader != null) {
             return mountedLoader;
         }
@@ -61,7 +63,8 @@ final class NativeBridge {
             throw new IllegalStateException("shield: nativeMountDex returned no DEX buffers");
         }
         try {
-            ClassLoader loader = createInMemoryDexClassLoader(buffers, parent);
+            String librarySearchPath = buildLibrarySearchPath(aInfo, apkPath, parent);
+            ClassLoader loader = createInMemoryDexClassLoader(buffers, parent, librarySearchPath);
             nativeSetAppClassLoader(loader);
             mounted = true;
             mountedLoader = loader;
@@ -98,7 +101,9 @@ final class NativeBridge {
         }
         try {
             if (Build.VERSION.SDK_INT >= 26) {
-                ClassLoader extractedLoader = createInMemoryDexClassLoader(buffers, appLoader);
+                // API 26-28: keep the two-arg constructor; dexElements are
+                // merged into appLoader, which already carries native paths.
+                ClassLoader extractedLoader = createInMemoryDexClassLoader(buffers, appLoader, null);
                 mergeDexElements(appLoader, extractedLoader);
                 nativeSetAppClassLoader(appLoader);
                 mounted = true;
@@ -130,12 +135,78 @@ final class NativeBridge {
         }
     }
 
-    private static ClassLoader createInMemoryDexClassLoader(ByteBuffer[] buffers, ClassLoader parent)
+    private static ClassLoader createInMemoryDexClassLoader(
+            ByteBuffer[] buffers, ClassLoader parent, String librarySearchPath)
             throws Exception {
         Class<?> loaderClass = Class.forName("dalvik.system.InMemoryDexClassLoader");
+        if (Build.VERSION.SDK_INT >= 29 && librarySearchPath != null) {
+            try {
+                Constructor<?> constructor = loaderClass.getConstructor(
+                        ByteBuffer[].class, String.class, ClassLoader.class);
+                return (ClassLoader) constructor.newInstance(buffers, librarySearchPath, parent);
+            } catch (NoSuchMethodException ignored) {
+                // Fall through to the two-arg constructor below.
+            }
+        }
         Constructor<?> constructor =
                 loaderClass.getConstructor(ByteBuffer[].class, ClassLoader.class);
         return (ClassLoader) constructor.newInstance(buffers, parent);
+    }
+
+    /**
+     * Native library search path for the API 29+ in-memory loader, which
+     * otherwise cannot resolve {@code System.loadLibrary} for libraries
+     * shipped in the APK. Collects, de-duplicated and in order: the
+     * extracted native library directory, {@code base.apk!/lib/<abi>}
+     * entries (for {@code extractNativeLibs=false}), and any paths the
+     * parent loader already carries.
+     */
+    static String buildLibrarySearchPath(
+            ApplicationInfo aInfo, String apkPath, ClassLoader parent) {
+        LinkedHashSet<String> dirs = new LinkedHashSet<>();
+        if (aInfo != null && aInfo.nativeLibraryDir != null
+                && !aInfo.nativeLibraryDir.isEmpty()) {
+            dirs.add(aInfo.nativeLibraryDir);
+        }
+        String sourceDir = apkPath != null && !apkPath.isEmpty()
+                ? apkPath
+                : (aInfo != null ? aInfo.sourceDir : null);
+        if (sourceDir != null && !sourceDir.isEmpty()) {
+            for (String abi : Build.SUPPORTED_ABIS) {
+                if (abi != null && !abi.isEmpty()) {
+                    dirs.add(sourceDir + "!/lib/" + abi);
+                }
+            }
+        }
+        collectParentNativeDirs(parent, dirs);
+        return dirs.isEmpty() ? null : joinPaths(new ArrayList<>(dirs));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void collectParentNativeDirs(ClassLoader loader, LinkedHashSet<String> dirs) {
+        if (loader == null) {
+            return;
+        }
+        try {
+            Field pathListField = Class.forName("dalvik.system.BaseDexClassLoader")
+                    .getDeclaredField("pathList");
+            pathListField.setAccessible(true);
+            Object pathList = pathListField.get(loader);
+            if (pathList == null) {
+                return;
+            }
+            Field nativeDirsField = pathList.getClass().getDeclaredField("nativeLibraryDirectories");
+            nativeDirsField.setAccessible(true);
+            Object dirsObj = nativeDirsField.get(pathList);
+            if (dirsObj instanceof List<?>) {
+                for (File dir : (List<File>) dirsObj) {
+                    if (dir != null) {
+                        dirs.add(dir.getAbsolutePath());
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private static List<String> writeDexCacheFiles(Context context, ByteBuffer[] buffers)
@@ -200,35 +271,16 @@ final class NativeBridge {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private static String extractNativeLibraryPath(Context context, ClassLoader appLoader) {
-        List<String> libDirs = new ArrayList<>();
-        try {
-            Field pathListField = Class.forName("dalvik.system.BaseDexClassLoader")
-                    .getDeclaredField("pathList");
-            pathListField.setAccessible(true);
-            Object pathList = pathListField.get(appLoader);
-            if (pathList != null) {
-                Field nativeDirsField = pathList.getClass().getDeclaredField("nativeLibraryDirectories");
-                nativeDirsField.setAccessible(true);
-                Object dirsObj = nativeDirsField.get(pathList);
-                if (dirsObj instanceof List<?>) {
-                    for (File dir : (List<File>) dirsObj) {
-                        if (dir != null) {
-                            libDirs.add(dir.getAbsolutePath());
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
+        LinkedHashSet<String> libDirs = new LinkedHashSet<>();
+        collectParentNativeDirs(appLoader, libDirs);
         if (libDirs.isEmpty() && context != null && context.getApplicationInfo() != null) {
             String nativeLibDir = context.getApplicationInfo().nativeLibraryDir;
             if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
                 libDirs.add(nativeLibDir);
             }
         }
-        return libDirs.isEmpty() ? null : joinPaths(libDirs);
+        return libDirs.isEmpty() ? null : joinPaths(new ArrayList<>(libDirs));
     }
 
     private static boolean replaceLoadedApkClassLoader(Context context, ClassLoader newLoader) {
