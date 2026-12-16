@@ -46,9 +46,10 @@ vmp:
       # - com.example.app.player.*
   skipUnsupported: true
 
-# DEX 加密抽取（默认关）：开启后 classes2.dex 起次级 DEX 在虚拟化改写后
-# 整包压缩加密进载荷并从 APK 移除，桥接 DEX 顺延为 classes2.dex，启动时
-# 由最高 initOrder 的 ShieldProvider 解密装载；主 DEX 保留。开启时必须
-# 同时提供 --bridge-dex 与 --native-lib-dir。见 docs/architecture.md §3.6。
+# DEX 加密抽取（默认关）：默认使用双入口独立壳（standalone-shell），将含主
+# DEX 在内的全部 classes*.dex 压缩加密进 assets/shield.dat 并从 APK 移除，
+# 桥接 DEX 作为唯一 classes.dex，启动时由 StubAppComponentFactory（API 28+）
+# 或 StubApplication（API 24-27）解密装载。开启时必须同时提供 --bridge-dex
+# 与 --native-lib-dir。见 docs/architecture.md §3.6。
 dexEncrypt:
   enabled: false

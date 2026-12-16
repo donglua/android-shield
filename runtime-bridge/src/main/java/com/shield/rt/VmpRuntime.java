@@ -28,8 +28,9 @@ import java.io.InputStream;
  * threads and loads the {@code assets/shield.dat} payload. No
  * {@code Context} and no manifest changes are required unless
  * DEX extraction is enabled, in which case
- * {@link ShieldProvider} has already loaded the payload and
- * installed the extracted DEX files before this class runs.
+ * {@link StubAppComponentFactory} / {@link StubApplication} (or
+ * legacy {@link ShieldProvider}) has already loaded the payload
+ * and installed the extracted DEX files before this class runs.
  */
 public final class VmpRuntime {
 

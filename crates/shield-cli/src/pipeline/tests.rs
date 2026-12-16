@@ -1689,14 +1689,14 @@ fn fixture_multi_dex_apk() -> Vec<u8> {
 
 fn dex_encrypt_config() -> Config {
     Config::parse(
-            "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+            "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: provider\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
         )
         .unwrap()
 }
 
 fn dex_encrypt_config_with_min_ratio(min_ratio: f64) -> Config {
     Config::parse(&format!(
-        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  minRatio: {min_ratio}\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: provider\n  minRatio: {min_ratio}\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
     ))
     .unwrap()
 }
@@ -1801,7 +1801,7 @@ fn dex_encrypt_extracts_secondary_dex_and_injects_provider() {
 #[test]
 fn dex_encrypt_without_virtualization_still_extracts() {
     let config = Config::parse(
-        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\nvmp:\n  enabled: false\n",
+        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: provider\nvmp:\n  enabled: false\n",
     )
     .unwrap();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
@@ -2614,9 +2614,13 @@ fn fixture_standalone_bridge_dex() -> Vec<u8> {
 #[test]
 fn standalone_shell_extracts_all_dexes_and_rewrites_manifest() {
     let config = Config::parse(
-        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: standalone-shell\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
     )
     .unwrap();
+    assert_eq!(
+        config.dex_entry_mode,
+        crate::config::DexEntryMode::StandaloneShell
+    );
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let shell_bridge = fixture_standalone_bridge_dex();
     let options = ProtectOptions {

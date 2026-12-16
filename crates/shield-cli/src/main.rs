@@ -60,10 +60,14 @@ protect options:
   --mode <mode>            Protection mode (overrides config)
   --optimize <level>       Pre-virtualization optimization:
                            off (default) | strict | conservative
-  --dex-encrypt            Encrypt secondary DEX files (classes2.dex
-                           and up) into the payload and remove them
-                           from the APK (default off; requires
-                           --bridge-dex and --native-lib-dir)
+  --dex-encrypt            Encrypt DEX files into assets/shield.dat
+                           and remove them from the APK (default
+                           off; requires --bridge-dex and
+                           --native-lib-dir)
+  --dex-entry-mode <mode>  standalone-shell (default: dual-entry
+                           shell, extracts all classes*.dex) |
+                           provider (deprecated ShieldProvider,
+                           secondary DEX only)
   --r8-mapping <txt>       R8 mapping.txt for original-name rule matching
   --keystore <path>        JKS or PKCS#12 keystore (detected by content)
   --ks-pass <source>       Keystore password: env:VAR | file:PATH | pass:VALUE
@@ -650,7 +654,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
                 .unwrap_or(false);
         if needs_runtime_assets && bridge_dex.is_none() {
             return Err(
-                "dexEncrypt requires --bridge-dex (the bridge DEX carries the                  provider that decrypts the extracted DEX)"
+                "dexEncrypt requires --bridge-dex (the bridge DEX carries the                  standalone shell that decrypts the extracted DEX)"
                     .to_string(),
             );
         }
