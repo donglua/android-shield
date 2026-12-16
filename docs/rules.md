@@ -77,7 +77,7 @@ vmp:
 3. **AndroidX** `androidx.*` 全部包（含 Compose 包，含 mapping 还原的原名）：强制排除，显式 `include` 与注解打标均不覆盖，计入 `coverage.androidx_excluded_methods`。
 4. **Jetpack Compose**：业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons` 合成类识别）强制排除；含任一 composable 方法的类整类排除，含框架分发用的擦除签名桥接方法，计入 `coverage.compose_excluded_methods`（`androidx.*` 包内计入上一项，不重复计数）。
 5. **Flutter**：`io.flutter.*` 全部包及任意包下实现 Flutter 插件入口接口（`FlutterPlugin`、`ActivityAware`、`MethodChannel$MethodCallHandler`、`PlatformViewFactory`，含经子接口/插件基类传递与 `$*` 内部类）的类强制排除，计入 `coverage.flutter_excluded_methods`。
-6. **UI 热路径**：ConstraintLayout solver 引用闭包与 adapter/binding 类整类排除，`View` / `Fragment` / `Activity` 子类仅框架入口签名排除（§6）；强制排除，计入 `coverage.hotpath_excluded_methods` 并给出样例。
+6. **UI 热路径**：ConstraintLayout solver 引用闭包与 adapter/binding 类整类排除，`View` / `Fragment` / `Activity` 子类仅框架入口签名排除；强制排除，计入 `coverage.hotpath_excluded_methods` 并给出样例。
 7. **`scope: core` 自动排除**：跨 MultiDex UI 继承树（`Activity` / `Fragment` / `View` / `Dialog` / `PopupWindow` / `Adapter` / `RecyclerView$*` / `PagerAdapter` / `ViewBinding` / `ViewDataBinding` / `Application` 及其 `$*` 内部类）与生成代码（`*.R` / `*.R$*` / `*.BR` / `*.BuildConfig` / `*.databinding.*`、Dagger/Hilt、`*$serializer`）；计入 `coverage.auto_excluded_methods`。仅此层可被 `annotations` 显式打标穿透。
 8. **入选集合**：`(annotations ∪ include) \ exclude`，其中 `include` 含 §1 的 scope 基线。
 9. **资格校验降级**：构造器、`<clinit>`、`native`、`abstract` 等保持明文并记入跳过原因（见 `docs/shield-dex.md` §4.3），不属于规则排除。
@@ -164,3 +164,47 @@ vmp:
 - 单引擎：IR 落地时 YAML 前端编译到 IR，现有求值层序以优先级数值等价表达；等价性以现有规则测试集与 effective rules 报告对照锁定，不保留第二套求值路径。
 - 内置种子数据化与 IR 同批迁移（§4），规则包版本进 `report.json`。
 - GUI 只读写同一配置模型（勾选结果落为规则条目并标注来源），不引入 GUI 专属语义。
+
+## 9. 目标架构：统一规则 IR 与继承/嵌套关系解析（规划中，未实现）
+
+本节为目标架构规格。当前版本沿用现有规则引擎处理热路径排除与性能门禁；门禁通过后按本规格迁移，YAML、CLI、GUI 与 ProGuard keep 导入均作为前端降级到同一套 Rule IR，不维护并行判定逻辑。本节与 §8 的关系：§8 定义 IR 字段与前端子集，本节定义继承/嵌套关系的解析方式、三轴裁决与分阶段落地顺序；两者同属规划，冲突时以本节的裁决与谓词语义为准。
+
+### 9.1 三轴裁决（规划）
+
+所有来源的规则在求值前统一降级为 `ShieldRule`（动作、来源层级、粒度、类谓词、方法谓词、规则 ID）。同一方法命中多条规则时按确定性三轴裁决，不做通配符具体度打分：
+
+1. **来源层级（Origin）优先**：`BuiltInForce`（运行时桥接、AndroidX、Compose 等强制层）> `CliOverride` > `UserConfig(force=true)` > `BuiltInAuto`（`core` 自动排除与内置热路径）> `UserConfig(normal)` / `ProGuardKeep`。
+   - 常规 `include`（含 scope 基线与扩展保护包）仅扩大保护候选范围，不覆盖 `BuiltInAuto` 安全网。
+   - 显式 `force: true` 的用户规则可盖过 `BuiltInAuto`（用于精确捞回单个业务方法），但严格低于 `BuiltInForce`，不可穿透强制层。
+   - `force: true` 实际覆盖某条 `BuiltInAuto` 排除时，必须在 `report.json` 的 `safety_overrides` 与控制台告警中记录被绕过的内置规则与受影响方法清单。
+2. **匹配粒度（Granularity）次之**：同层级下方法级规则（`overrides`、显式方法签名）优先于类级规则。
+3. **动作保守原则（Action）兜底**：同层级同粒度冲突时，`Exclude` 恒优先于 `Virtualize` / `DexEncrypt`。
+
+审计要求：每个受判方法保留 `matched_rules`（全部命中规则 ID）与 `winner_rule`（最终裁决规则 ID），逐条规则命中计数与 §7 的口径一致并随 IR 迁移保留。
+
+### 9.2 类层次图（CHA）与开放世界 SDK 骨架表（规划）
+
+规则求值前基于全部 `classes*.dex` 构建只读全局类层次图（Global CHA）：边使用 DEX 描述符，节点按需挂载 `--r8-mapping` 还原的原名；祖先遍历一律迭代实现并带 `visited` 判环，畸形或恶意构造的 DEX 不得使主机端递归爆栈。
+
+成品 DEX 只定义应用与三方库类，Framework 类仅以引用存在，继承链在 DEX 边界断开（开放世界问题）。为此内置 SDK 骨架表：
+
+- 骨架表由离线脚本从指定 `android.jar` 抽取核心继承链（UI 组件、四大组件、常见回调接口等）编入主机端静态表，元数据标注 `source_api_level`；不把整个 `android.jar` 打入二进制。Framework 继承链基本只增不改，骨架表以最新稳定版为基线、随版本更新。
+- `android.app.Fragment` 与 `androidx.fragment.app.Fragment` 分开维护：前者走骨架表，后者在 DEX 中定义或由 `androidx.*` 强制层覆盖，不互相推导。
+- 继承判定返回三态 `Yes | No | Unknown(unresolved_root)`，不把骨架表缺失的外部父类静默当作 `No`。`Unknown` 按命名空间分组计入 `report.json` 的 `cha.unknown_parents`（`android.*` 与其他分组），以区分骨架表版本漂移造成的漏判与正常排除；仅 `android.*` 分组出现 `Unknown` 时提示骨架漂移。
+
+### 9.3 三类正交结构谓词（规划）
+
+- **`extends_or_implements`（类级）**：沿 DEX 定义与 SDK 骨架表传递向上匹配基类或接口，同时比对 DEX 名与 mapping 原名；含自身与否由规则字段显式声明，不隐含默认差异。Framework 与跨界接口名不被 R8 改名，无 mapping 时面向 Framework 的继承规则仍可靠；业务基类规则依赖 mapping 原名。
+- **`enclosed_by`（类级，词法嵌套而非继承）**：内部类、匿名类与 Lambda 在继承树上与外层类无关，归属按词法嵌套解析，并按可靠度分级、分桶进 `report.json`：
+  - `Exact`：命中 `dalvik.annotation.EnclosingClass` / `EnclosingMethod` 注解，或外层类的 `dalvik.annotation.MemberClasses` 注解；或基于 `--r8-mapping` 还原原名后的嵌套关系（先还原再切分 `$`，不在混淆名上猜）。
+  - `Heuristic`：无注解且无 mapping 时按 `$` 截断回退，须同时满足外层类存在于 DEX 定义、且内部段为匿名类形态（`$\d+`）、已知合成标记（`$$ExternalSyntheticLambda`、`$Companion`、`$inlined$` 等）或非短名混淆形态。
+  - `Ambiguous`：疑似混淆拍平或短名碰撞（如 `La$b;`）且缺注解与 mapping 时，不做归属排除，仅记入报告审计。
+- **`overrides`（方法级）**：排除 `static` / `private` / `<init>` 后，判定当前类满足目标基类或接口的继承关系、且方法重写目标签名。泛型擦除使重写不止返回类型协变，还包括参数类型特化（如 `RecyclerView.Adapter<VH>` 子类的 `onBindViewHolder` 参数由基类 `ViewHolder` 特化为具体 holder 类型，编译器另生成签名与基类一致的 bridge 方法转发）：
+  - 命中带 `ACC_BRIDGE` 的合成方法时，解析其转发指令（`invoke-virtual` / `invoke-direct` 等指向同类或超类的同名方法），将 bridge 本身与被转发的真实方法一并记为 `overrides`，同时覆盖返回协变与参数特化。
+  - bridge 已被 R8 消除时，回退到同名、同参数个数、逐参数与返回类型满足 CHA 子类型兼容的判定；子类型关系不可达（开放世界缺链）时保守不命中并计入 `Unknown` 审计，不凭名称猜测。
+
+### 9.4 分阶段落地顺序（规划）
+
+1. **阶段一（现有引擎增量）**：在现有热路径层补方法级 `overrides` 排除（含 `ACC_BRIDGE` 转发追踪），精准放行自定义 View / Adapter / LayoutManager 等自有代码中的高频框架回调重写方法，保留类内其余业务方法；框架内部实现链（如布局 solver、Compose 桥接类）继续由类级闭包兜底，两层分工不重叠。
+2. **阶段二（CHA 与骨架表）**：落地全局 CHA、带 `source_api_level` 的 SDK 骨架表、三态查询与 `cha.unknown_parents` 统计；`enclosed_by` 分级解析随 CHA 一并落地。
+3. **阶段三（Rule IR 迁移）**：现有内置排除（含 `overrides` 与类级闭包）与 YAML 配置统一下沉为 Rule IR 前端，启用三轴裁决与 `matched_rules` / `winner_rule` 审计；其后再接入 ProGuard keep 导入与桌面 GUI 配置前端。迁移等价性以现有规则测试集与 effective rules 报告对照锁定（§8.3）。
