@@ -1704,23 +1704,55 @@ impl HotPathExcludeIndex {
     /// Bounded reference closure from the kept ConstraintLayout
     /// widget classes into the renamed solver internals. Only
     /// defined classes are entered, platform / already-excluded
-    /// packages stop the walk, and depth is capped at
-    /// [`HOTPATH_REFERENCE_MAX_DEPTH`]. Library widget code
-    /// cannot reference application business classes, so the
-    /// reachable set is library internals; the depth cap bounds
-    /// even a pathological graph.
+    /// packages stop the walk, and reference depth is capped at
+    /// [`HOTPATH_REFERENCE_MAX_DEPTH`]. Dispatch through solver
+    /// interfaces / abstract bases is followed back to their
+    /// implementers / subclasses, which the forward reference
+    /// graph never names. Library widget code cannot reference
+    /// application business classes, so the reachable set is
+    /// library internals; the depth cap bounds even a
+    /// pathological graph.
     fn add_solver_reference_closure(&mut self, dexes: &[&DexFile], r8: Option<&R8Mapping>) {
         use std::collections::{HashMap, HashSet, VecDeque};
         // Defined class name -> (dex index, class_def index).
         let mut defined: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        // Seed classes that are interfaces or abstract: their
+        // implementers / subclasses are solver internals reached
+        // by virtual dispatch, unlike a concrete widget class
+        // whose subclass is application view code.
+        let mut seed_dispatch_types: HashSet<String> = HashSet::new();
         for (dex_index, dex) in dexes.iter().enumerate() {
             for (class_def_index, class_def) in dex.class_defs.iter().enumerate() {
                 if let Some(desc) = dex.type_descriptor(class_def.class_idx) {
+                    let name = normalize_class_name(desc);
+                    // ACC_INTERFACE | ACC_ABSTRACT
+                    if class_def.access_flags & 0x0600 != 0 {
+                        seed_dispatch_types.insert(name.clone());
+                    }
                     defined
-                        .entry(normalize_class_name(desc))
+                        .entry(name)
                         .or_default()
                         .push((dex_index, class_def_index));
                 }
+            }
+        }
+        // Reverse inheritance edges: parent -> defined children.
+        // The widget seed dispatches through solver interfaces
+        // and abstract bases, so it references the dispatch type
+        // only; the concrete class that runs inside measure is
+        // reachable solely by walking implementers / subclasses
+        // back from that type.
+        let parents = class_parents(dexes);
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        for (child, parent_list) in &parents {
+            if !defined.contains_key(child) {
+                continue;
+            }
+            for parent in parent_list {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(child.clone());
             }
         }
         let is_seed = |name: &str| {
@@ -1737,6 +1769,23 @@ impl HotPathExcludeIndex {
             }
         }
         while let Some((name, depth)) = queue.pop_front() {
+            // Inheritance edges do not consume reference depth:
+            // an implementer is the same solver component as its
+            // dispatch type. Only solver classes and seed
+            // dispatch types expand to children, so an
+            // application subclass of a concrete widget class
+            // stays selectable outside its entry points.
+            if self.solver_classes.contains(&name) || seed_dispatch_types.contains(&name) {
+                if let Some(child_list) = children.get(&name) {
+                    for child in child_list {
+                        if reference_closure_stops_at(child) || !visited.insert(child.clone()) {
+                            continue;
+                        }
+                        self.solver_classes.insert(child.clone());
+                        queue.push_back((child.clone(), depth));
+                    }
+                }
+            }
             if depth >= HOTPATH_REFERENCE_MAX_DEPTH {
                 continue;
             }
@@ -2019,6 +2068,30 @@ pub fn select_methods_with_indexes(
             .map(str::to_string);
         let runtime_class = is_runtime_class_name(&class_name)
             || original_class.as_deref().is_some_and(is_runtime_class_name);
+        // A class carrying any composable method is compose
+        // glue as a whole: the bridge methods the framework
+        // dispatches through (erased `invoke(Object, ...)`
+        // signatures without a Composer parameter) run on the
+        // same measure / composition path as the body.
+        let compose_class = is_compose_class_name(&class_name)
+            || original_class.as_deref().is_some_and(is_compose_class_name)
+            || data
+                .direct_methods
+                .iter()
+                .chain(&data.virtual_methods)
+                .any(|method| {
+                    composable_hits.contains(&method.method_idx)
+                        || dex
+                            .methods
+                            .get(method.method_idx as usize)
+                            .and_then(|method_id| dex.protos.get(method_id.proto_idx as usize))
+                            .is_some_and(|proto| {
+                                proto.parameters.iter().any(|&param_idx| {
+                                    dex.type_descriptor(u32::from(param_idx))
+                                        .is_some_and(|desc| desc == COMPOSER_DESCRIPTOR)
+                                })
+                            })
+                });
         for (is_direct, method) in data
             .direct_methods
             .iter()
@@ -2060,12 +2133,7 @@ pub fn select_methods_with_indexes(
                 || original_class
                     .as_deref()
                     .is_some_and(is_androidx_class_name)
-                || is_compose_method(
-                    &class_name,
-                    &params,
-                    composable_hits.contains(&method.method_idx),
-                )
-                || original_class.as_deref().is_some_and(is_compose_class_name)
+                || compose_class
                 || is_flutter_excluded(&class_name, original_class.as_deref(), flutter_exclude)
                 || hotpath_exclude.is_solver_class(&class_name, original_class.as_deref());
             if framework {
@@ -2146,11 +2214,7 @@ pub fn select_methods_with_indexes(
                 androidx_excluded += 1;
                 continue;
             }
-            let compose = is_compose_method(
-                &class_name,
-                &params,
-                composable_hits.contains(&method.method_idx),
-            ) || original_class.as_deref().is_some_and(is_compose_class_name);
+            let compose = compose_class;
             if compose {
                 compose_excluded += 1;
                 continue;
@@ -3622,6 +3686,7 @@ com.example.Unrenamed -> com.example.Unrenamed:
     struct SyntheticClass {
         descriptor: &'static str,
         superclass: Option<&'static str>,
+        interfaces: Vec<&'static str>,
         fields: Vec<&'static str>,
         methods: Vec<SyntheticMethod>,
     }
@@ -3658,6 +3723,7 @@ com.example.Unrenamed -> com.example.Unrenamed:
         SyntheticClass {
             descriptor,
             superclass,
+            interfaces: Vec::new(),
             fields: Vec::new(),
             methods,
         }
@@ -3720,6 +3786,9 @@ com.example.Unrenamed -> com.example.Unrenamed:
             collect(class.descriptor, &mut descriptors);
             if let Some(sup) = class.superclass {
                 collect(sup, &mut descriptors);
+            }
+            for iface in &class.interfaces {
+                collect(iface, &mut descriptors);
             }
             for field in &class.fields {
                 collect(field, &mut descriptors);
@@ -3867,7 +3936,11 @@ com.example.Unrenamed -> com.example.Unrenamed:
                     .map(|sup| type_ids[sup])
                     .unwrap_or(crate::header::NO_INDEX),
                 interfaces_off: 0,
-                interfaces: vec![],
+                interfaces: class
+                    .interfaces
+                    .iter()
+                    .map(|iface| type_ids[*iface] as u16)
+                    .collect(),
                 source_file_idx: crate::header::NO_INDEX,
                 annotations_off: 0,
                 class_data_off: 0,
@@ -4258,5 +4331,104 @@ com.example.Unrenamed -> com.example.Unrenamed:
         // name alone carries no library signal.
         let outcome = select_methods_with_stats(&dex, &rules, None);
         assert_eq!(outcome.selected.len(), 2);
+    }
+
+    #[test]
+    fn hotpath_solver_closure_follows_implementers() {
+        // The widget seed dispatches through a renamed solver
+        // interface: it references the interface type only, never
+        // the concrete solver class, so a forward reference
+        // closure alone misses the implementation that actually
+        // runs inside measure. Implementers (and subclasses) of
+        // closure classes, plus what they reference, are solver
+        // internals too.
+        let mut seed = syn_class(
+            "Landroidx/constraintlayout/widget/ConstraintLayout;",
+            Some("Landroid/view/ViewGroup;"),
+            vec![SyntheticMethod {
+                code_methods: vec![("Ls1/i;", "solve")],
+                ..syn_method("resolveSystem", "()", "V")
+            }],
+        );
+        seed.fields = vec!["Ls1/i;"];
+        let mut impl_class = syn_class(
+            "Ls1/a;",
+            Some("Ljava/lang/Object;"),
+            vec![syn_method("solve", "()", "V")],
+        );
+        impl_class.interfaces = vec!["Ls1/i;"];
+        impl_class.fields = vec!["Ls1/b;"];
+        let dex = synthetic_dex(vec![
+            seed,
+            syn_class(
+                "Ls1/i;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("solve", "()", "V")],
+            ),
+            impl_class,
+            syn_class(
+                "Ls1/b;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("work", "()", "V")],
+            ),
+            syn_class(
+                "Ls1/sub;",
+                Some("Ls1/a;"),
+                vec![syn_method("work", "()", "V")],
+            ),
+            syn_class(
+                "Lcom/example/Business;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("run", "()", "V")],
+            ),
+        ]);
+        let index = HotPathExcludeIndex::build(&[&dex], None);
+        assert!(index.is_solver_class("s1.i", None));
+        assert!(index.is_solver_class("s1.a", None), "implementer");
+        assert!(
+            index.is_solver_class("s1.b", None),
+            "referenced by implementer"
+        );
+        assert!(index.is_solver_class("s1.sub", None), "subclass");
+        assert!(!index.is_solver_class("com.example.Business", None));
+        let rules = RuleSet::parse(&[], &["*"], &[]).unwrap();
+        let outcome = select_methods_with_indexes(&dex, &rules, None, None, None, Some(&index));
+        assert_eq!(outcome.selected.len(), 1);
+        assert_eq!(outcome.selected[0].class_name, "com.example.Business");
+    }
+
+    #[test]
+    fn compose_lambda_bridge_methods_stay_plain() {
+        // A renamed compose lambda class: the composable body
+        // carries the Composer parameter, but the bridge
+        // `invoke(Object, Object)` the framework dispatches
+        // through during measure does not. The whole class is
+        // compose glue, so no method of it is virtualized.
+        let dex = synthetic_dex(vec![
+            syn_class(
+                "Lx/y;",
+                Some("Ljava/lang/Object;"),
+                vec![
+                    syn_method("invoke", "(Landroidx/compose/runtime/Composer;I)", "V"),
+                    syn_method(
+                        "invoke",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)",
+                        "Ljava/lang/Object;",
+                    ),
+                ],
+            ),
+            syn_class(
+                "Lcom/example/Business;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("run", "()", "V")],
+            ),
+        ]);
+        let rules = RuleSet::parse(&[], &["*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        assert_eq!(outcome.compose_excluded, 2);
+        assert_eq!(outcome.selected.len(), 1);
+        assert_eq!(outcome.selected[0].class_name, "com.example.Business");
+        // Framework bucket counts the whole compose lambda class.
+        assert_eq!(outcome.framework_methods, 2);
     }
 }

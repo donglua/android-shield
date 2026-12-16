@@ -75,7 +75,7 @@ vmp:
 1. **运行时桥接包** `com.shield.rt.*`：永远明文。
 2. **用户 `exclude`**：永远优先于 `include` 与 `annotations`；被用户排除的方法不计入后续内置层的排除计数。
 3. **AndroidX** `androidx.*` 全部包（含 Compose 包，含 mapping 还原的原名）：强制排除，显式 `include` 与注解打标均不覆盖，计入 `coverage.androidx_excluded_methods`。
-4. **Jetpack Compose**：业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons` 合成类识别）强制排除，计入 `coverage.compose_excluded_methods`（`androidx.*` 包内计入上一项，不重复计数）。
+4. **Jetpack Compose**：业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons` 合成类识别）强制排除；含任一 composable 方法的类整类排除，含框架分发用的擦除签名桥接方法，计入 `coverage.compose_excluded_methods`（`androidx.*` 包内计入上一项，不重复计数）。
 5. **Flutter**：`io.flutter.*` 全部包及任意包下实现 Flutter 插件入口接口（`FlutterPlugin`、`ActivityAware`、`MethodChannel$MethodCallHandler`、`PlatformViewFactory`，含经子接口/插件基类传递与 `$*` 内部类）的类强制排除，计入 `coverage.flutter_excluded_methods`。
 6. **UI 热路径**：ConstraintLayout solver 引用闭包与 adapter/binding 类整类排除，`View` / `Fragment` / `Activity` 子类仅框架入口签名排除（§6）；强制排除，计入 `coverage.hotpath_excluded_methods` 并给出样例。
 7. **`scope: core` 自动排除**：跨 MultiDex UI 继承树（`Activity` / `Fragment` / `View` / `Dialog` / `PopupWindow` / `Adapter` / `RecyclerView$*` / `PagerAdapter` / `ViewBinding` / `ViewDataBinding` / `Application` 及其 `$*` 内部类）与生成代码（`*.R` / `*.R$*` / `*.BR` / `*.BuildConfig` / `*.databinding.*`、Dagger/Hilt、`*$serializer`）；计入 `coverage.auto_excluded_methods`。仅此层可被 `annotations` 显式打标穿透。
@@ -111,7 +111,7 @@ vmp:
 已实现的闭包有三类，边界均为显式上限：
 
 - **继承闭包**：跨全部 `classes*.dex` 的 `superclass` / `interfaces` 传递闭包，结合 mapping 原名；`$*` 内部类按外层类归属。链在未定义类处终止——框架 widget 类名因此直接列为 View 根，自定义 View 继承 `TextView` / `ViewGroup` 等即可识别，不要求链到 `android.view.View` 本身。
-- **solver 引用闭包**：以已定义的 `androidx.constraintlayout.*` 类为种子，沿字段类型、方法签名类型、父类/接口与代码中的类型/字段/方法引用传播；只进已定义类，平台与已排除包止步，深度上限 8。库 widget 代码不引用应用业务类，reachable 集为库内部类；种子不存在（widget 类名亦被改名且未提供 mapping）时此路不生效。被 View 子类引用的业务类不因引用关系被排除——引用闭包只从框架库种子出发，不从业务类出发。
+- **solver 引用闭包**：以已定义的 `androidx.constraintlayout.*` 类为种子，沿字段类型、方法签名类型、父类/接口与代码中的类型/字段/方法引用传播；经 solver 接口/抽象基类分发的实现类与子类沿反向继承边一并纳入（正向引用图不命名具体实现类），继承边不消耗引用深度；只进已定义类，平台与已排除包止步，引用深度上限 8。库 widget 代码不引用应用业务类，reachable 集为库内部类；种子不存在（widget 类名亦被改名且未提供 mapping）时此路不生效。被 View 子类引用的业务类不因引用关系被排除——引用闭包只从框架库种子出发，不从业务类出发。
 - **签名组合识别**：父类链被改名时，以特征签名组合识别 adapter/view/fragment 类（pager 至少两个特征签名、recycler 需 create+bind+count 齐备、view/fragment 至少两个框架入口签名）；单个同名同签名方法不足以定性，同名不同签名的业务重载不命中。
 
 **有界调用图传播为规划中，当前不做。** 原因是混淆后自有包与库包同为短名，「到 App 自有包边界即停」在无 mapping 时没有可靠边界，传播易误排除业务代码、造成覆盖率塌陷与保护面空洞。落地前置条件（规划）：种子仅限已排除的框架热入口；传播目标须同时满足库式特征（短名、主要被框架调用、无业务包引用）；深度与扇出设硬上限；到自有包（mapping 还原后判定）即停；排除清单全量进 `report.json` 可审计并可逐条用用户 `include` 覆盖。在此之前，热路径覆盖以 mapping 还原、继承闭包、引用闭包与签名识别为界。
