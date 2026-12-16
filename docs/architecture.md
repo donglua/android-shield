@@ -157,8 +157,12 @@ Nonce 与密钥派生约定：
   `BaseDexClassLoader.pathList` 反射（灰名单隐藏 API），未来
   Android 版本若收紧，安装会显式抛错而非静默缺类；多版本真机
   矩阵验证尚未完成，启用前应在目标版本实测。
-- **边界**：`Application` 子类及其 attach 阶段触达的类必须位于
-  主 DEX（Provider 安装前系统已实例化 Application）；次级 DEX
+- **边界**：`Application` 子类、`AppComponentFactory` 及其
+  超类/接口链必须位于主 DEX（Provider 安装前系统已实例化
+  Application）；protect 前置校验定位 Manifest 声明的启动类
+  所在 DEX，位于次级 DEX（或未定义）时明确报错且不产出
+  产物，提示以 R8/AGP main-dex keep 规则保留到主 DEX。
+  attach 阶段触达的其他类仍须位于主 DEX；次级 DEX
   中的 Manifest 组件与其他 Provider 在抽取装载后解析。抽取不
   改变虚拟化选中口径：被虚拟化方法的 Stub 随所在 DEX 一起加密，
   未选中/跳过方法以明文字节码形态存放在加密段内。coverage 按

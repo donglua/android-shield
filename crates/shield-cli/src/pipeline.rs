@@ -685,6 +685,154 @@ fn stub_bridge_needs<'a>(
 
 /// Run the full protection pipeline over `input` APK bytes and
 /// return the signed output plus its report.
+/// Resolve a manifest class name (`android:name` form: fully
+/// qualified, `.Relative`, or bare) to a DEX type descriptor.
+fn manifest_class_descriptor(package: Option<&str>, name: &str) -> String {
+    let qualified = if let Some(rest) = name.strip_prefix('.') {
+        match package {
+            Some(package) => format!("{package}.{rest}"),
+            None => rest.to_string(),
+        }
+    } else if name.contains('.') {
+        name.to_string()
+    } else {
+        match package {
+            Some(package) => format!("{package}.{name}"),
+            None => name.to_string(),
+        }
+    };
+    format!("L{};", qualified.replace('.', "/"))
+}
+
+/// Startup gate for `dexEncrypt`: extraction removes every
+/// secondary DEX from the APK, and the injected provider only
+/// decrypts them when it is instantiated. The system creates the
+/// `AppComponentFactory` and the `Application` subclass *before*
+/// any provider runs, so either class (or a superclass/interface
+/// it loads with) living in a secondary DEX is a guaranteed
+/// `ClassNotFoundException` at launch. Refuse to emit that APK.
+/// Declared providers are instantiated after the injected
+/// highest-`initOrder` provider, so secondary-DEX providers only
+/// earn a warning.
+fn check_dex_encrypt_startup_classes(
+    manifest: &shield_apk::axml::ManifestInfo,
+    workspace: &ApkWorkspace,
+    dex_names: &[String],
+    warnings: &mut Vec<String>,
+) -> Result<(), PipelineError> {
+    // descriptor -> (dex entry, superclass, interfaces)
+    let mut defined: std::collections::HashMap<String, (String, Option<String>, Vec<String>)> =
+        std::collections::HashMap::new();
+    for name in dex_names {
+        let entry = workspace
+            .entry(name)
+            .expect("dex entry listed by workspace");
+        let dex = DexFile::parse(&entry.data)
+            .map_err(|e| message(format!("{name}: cannot parse DEX: {e}")))?;
+        for class_def in &dex.class_defs {
+            let Some(descriptor) = dex.type_descriptor(class_def.class_idx) else {
+                continue;
+            };
+            let superclass = if class_def.superclass_idx == u32::MAX {
+                None
+            } else {
+                dex.type_descriptor(class_def.superclass_idx)
+                    .map(str::to_string)
+            };
+            let interfaces = class_def
+                .interfaces
+                .iter()
+                .filter_map(|idx| dex.type_descriptor(u32::from(*idx)).map(str::to_string))
+                .collect();
+            defined
+                .entry(descriptor.to_string())
+                .or_insert_with(|| (name.clone(), superclass, interfaces));
+        }
+    }
+    let package = manifest.package.as_deref();
+    let startup = [
+        ("Application", manifest.application_name.as_deref()),
+        (
+            "AppComponentFactory",
+            manifest.app_component_factory.as_deref(),
+        ),
+    ];
+    for (role, class_name) in startup {
+        let Some(class_name) = class_name else {
+            continue;
+        };
+        let descriptor = manifest_class_descriptor(package, class_name);
+        // Framework defaults need no DEX definition.
+        if descriptor.starts_with("Landroid/") || descriptor.starts_with("Ljava/") {
+            continue;
+        }
+        let Some((dex_entry, _, _)) = defined.get(&descriptor) else {
+            return Err(message(format!(
+                "dexEncrypt: manifest {role} class {class_name} is not \
+                 defined in any DEX of the APK; the protected APK would \
+                 fail to launch with ClassNotFoundException"
+            )));
+        };
+        if dex_entry != "classes.dex" {
+            return Err(message(format!(
+                "dexEncrypt: manifest {role} class {class_name} is defined \
+                 in {dex_entry}, which extraction removes from the APK; \
+                 the system instantiates it before the decrypting provider \
+                 runs, so the protected APK would crash at launch with \
+                 ClassNotFoundException. Keep the {role} class in the \
+                 primary DEX (R8/AGP: main-dex keep rules, e.g. \
+                 multiDexKeepProguard / -keep class {class_name}) and \
+                 rebuild, or disable dexEncrypt"
+            )));
+        }
+        // Loading the startup class also loads its superclass chain
+        // and interfaces; any of those defined only in an extracted
+        // DEX breaks launch the same way.
+        let mut queue = vec![descriptor.clone()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(current) = queue.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            let Some((_, superclass, interfaces)) = defined.get(&current) else {
+                continue;
+            };
+            let mut parents: Vec<&String> = interfaces.iter().collect();
+            if let Some(superclass) = superclass {
+                parents.push(superclass);
+            }
+            for parent in parents {
+                if let Some((parent_dex, _, _)) = defined.get(parent) {
+                    if parent_dex != "classes.dex" {
+                        return Err(message(format!(
+                            "dexEncrypt: manifest {role} class {class_name} \
+                             loads {parent} from {parent_dex}, which \
+                             extraction removes from the APK; keep the \
+                             {role} hierarchy in the primary DEX (R8/AGP \
+                             main-dex keep rules) and rebuild, or disable \
+                             dexEncrypt"
+                        )));
+                    }
+                    queue.push(parent.clone());
+                }
+            }
+        }
+    }
+    for provider in &manifest.provider_names {
+        let descriptor = manifest_class_descriptor(package, provider);
+        if let Some((dex_entry, _, _)) = defined.get(&descriptor) {
+            if dex_entry != "classes.dex" {
+                warnings.push(format!(
+                    "dexEncrypt: declared provider {provider} is defined in \
+                     {dex_entry}; it is instantiated after the decrypting \
+                     provider, but verify startup order on device"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn protect(
     input: &[u8],
     options: &ProtectOptions,
@@ -831,6 +979,12 @@ pub fn protect(
                         .to_string(),
                 ));
             }
+            check_dex_encrypt_startup_classes(
+                &manifest,
+                &workspace,
+                &dex_names,
+                &mut input_warnings,
+            )?;
         }
     }
     let effective = config.resolve_effective_rules(manifest.package.as_deref());
@@ -3392,7 +3546,7 @@ mod tests {
         let strings = ["manifest", "package", package];
         let mut pool_data = Vec::new();
         let mut offsets = Vec::new();
-        for s in strings {
+        for s in &strings {
             offsets.push(pool_data.len() as u32);
             pool_data.push(s.chars().count() as u8);
             pool_data.push(s.len() as u8);
@@ -3927,7 +4081,11 @@ mod tests {
     /// element and an Android namespace declaration, so provider
     /// injection has somewhere to anchor.
     fn fixture_manifest_with_application() -> Vec<u8> {
-        let strings = [
+        fixture_manifest_with_application_name(None)
+    }
+
+    fn fixture_manifest_with_application_name(application_name: Option<&str>) -> Vec<u8> {
+        let mut strings = vec![
             "manifest",
             "package",
             "com.example",
@@ -3936,9 +4094,12 @@ mod tests {
             "http://schemas.android.com/apk/res/android",
             "name",
         ];
+        if let Some(application_name) = application_name {
+            strings.push(application_name);
+        }
         let mut pool_data = Vec::new();
         let mut offsets = Vec::new();
-        for s in strings {
+        for s in &strings {
             offsets.push(pool_data.len() as u32);
             pool_data.push(s.len() as u8); // char length
             pool_data.push(s.len() as u8); // byte length
@@ -4015,7 +4176,11 @@ mod tests {
         };
         body.extend_from_slice(&ns_chunk(0x0100));
         body.extend_from_slice(&start_element(0, &[(1, 2)]));
-        body.extend_from_slice(&start_element(3, &[]));
+        if application_name.is_some() {
+            body.extend_from_slice(&start_element(3, &[(6, 7)]));
+        } else {
+            body.extend_from_slice(&start_element(3, &[]));
+        }
         body.extend_from_slice(&end_element(3));
         body.extend_from_slice(&end_element(0));
         body.extend_from_slice(&ns_chunk(0x0101));
@@ -4291,6 +4456,60 @@ mod tests {
         assert!(error.to_string().contains("ShieldProvider"), "{error}");
         let error = protect(&apk, &base(Some(fixture_bridge_dex()), vec![])).unwrap_err();
         assert!(error.to_string().contains("--native-lib-dir"), "{error}");
+    }
+
+    #[test]
+    fn dex_encrypt_rejects_application_in_secondary_dex() {
+        let config = dex_encrypt_config();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: Some(fixture_bridge_dex()),
+            native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+            seed: Some(11),
+        };
+        // Application class only in classes2.dex: extraction would
+        // remove it and the system instantiates Application before
+        // the decrypting provider, so protect must refuse.
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                fixture_manifest_with_application_name(Some(".App")),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new(
+                "classes2.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_descriptor("Lcom/example/App;"),
+            ),
+        ])
+        .unwrap();
+        let error = protect(&apk, &options).unwrap_err();
+        assert!(error.to_string().contains("Application"), "{error}");
+        assert!(error.to_string().contains("classes2.dex"), "{error}");
+        assert!(error.to_string().contains("primary DEX"), "{error}");
+
+        // Same layout with the Application class in classes.dex
+        // protects normally.
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                fixture_manifest_with_application_name(Some("com.example.App")),
+            ),
+            WriteEntry::new(
+                "classes.dex",
+                CompressionMethod::Deflated,
+                fixture_dex_with_descriptor("Lcom/example/App;"),
+            ),
+            WriteEntry::new("classes2.dex", CompressionMethod::Deflated, fixture_dex()),
+        ])
+        .unwrap();
+        let (_signed, report) = protect(&apk, &options).unwrap();
+        assert_eq!(report.dex_encrypt.extracted.len(), 1);
     }
 
     #[test]

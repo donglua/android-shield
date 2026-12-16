@@ -56,7 +56,7 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
    - 被改写方法所在的源 DEX 仍需按需新增 `VmpRuntime` 与 `Float`/`Double` 位转换的 `method_ids` / `type_ids` / `proto_ids` 引用（完整契约 13 方法 + 5 类型，实际按签名选档注入子集）；**Pass 1 资格校验**在改写前精确核查源 DEX 剩余槽位，若已逼近 `65535` 上限则自动跳过该 DEX 并在 `report.json` 给出拆分告警，防止产出越界文件。
 2. **DEX 加密抽取（`dexEncrypt`，默认关）**：
    - 次级 DEX（`classes2.dex` 起）整包压缩加密进载荷并从 APK 移除，主 DEX 保留、桥接 DEX 顺延 `classes2.dex`；启动时最高 `initOrder` 的 `ShieldProvider` 解密并合并进应用 `ClassLoader` 的 `dexElements`（API 26+ 内存装载，API 24/25 经私有 code cache 文件回退，明文落盘）。机制与边界见 `docs/architecture.md` §3.6。
-   - `Application` 子类及 attach 阶段触达的类必须在主 DEX；`dexElements` 合并依赖灰名单反射，未来 Android 版本收紧时显式报错。多 Android 版本真机矩阵尚未验证，启用前应在目标版本与厂商 ROM 实测冷启动、其他 Provider 顺序与多进程场景。
+   - `Application` 子类、`AppComponentFactory` 及其超类/接口链必须在主 DEX，protect 前置校验不满足时报错且不产出产物（按提示以 R8/AGP main-dex keep 规则保留后重编）；attach 阶段触达的其他类同样必须在主 DEX；`dexElements` 合并依赖灰名单反射，未来 Android 版本收紧时显式报错。多 Android 版本真机矩阵尚未验证，启用前应在目标版本与厂商 ROM 实测冷启动、其他 Provider 顺序与多进程场景。
 3. **DEX 格式版本**：
    - 完整支持主流 AGP / D8 产出的 **DEX v35–v40** 单文件格式。
    - Android 15 及以上引入的 **DEX v41 多容器单文件格式**（多个 DEX 合并存放于同一文件中）在当前基线中会显式识别并拒绝处理，留待后续阶段扩展支持。

@@ -36,6 +36,15 @@ pub struct ManifestInfo {
     pub min_sdk_version: Option<u32>,
     pub extract_native_libs: Option<bool>,
     pub use_embedded_dex: Option<bool>,
+    /// `android:name` of `<application>`: the Application subclass
+    /// the system instantiates before any ContentProvider runs.
+    pub application_name: Option<String>,
+    /// `android:appComponentFactory` of `<application>`: also
+    /// instantiated before providers, ahead of the Application.
+    pub app_component_factory: Option<String>,
+    /// `android:name` of every declared `<provider>`, in
+    /// declaration order.
+    pub provider_names: Vec<String>,
 }
 
 impl ManifestInfo {
@@ -274,7 +283,10 @@ fn collect_element(
     let Some(element) = u32_at(bytes, offset + 20).and_then(|i| pool.get(i)) else {
         return;
     };
-    if !matches!(element, "manifest" | "uses-sdk" | "application") {
+    if !matches!(
+        element,
+        "manifest" | "uses-sdk" | "application" | "provider"
+    ) {
         return;
     }
     let (Some(attribute_start), Some(attribute_size), Some(attribute_count)) = (
@@ -324,6 +336,17 @@ fn collect_element(
             }
             ("application", "useEmbeddedDex", Some(value)) => {
                 info.use_embedded_dex = value.as_bool();
+            }
+            ("application", "name", Some(AttrValue::Str(v))) => {
+                info.application_name = non_empty(&v);
+            }
+            ("application", "appComponentFactory", Some(AttrValue::Str(v))) => {
+                info.app_component_factory = non_empty(&v);
+            }
+            ("provider", "name", Some(AttrValue::Str(v))) => {
+                if let Some(name) = non_empty(&v) {
+                    info.provider_names.push(name);
+                }
             }
             _ => {}
         }
