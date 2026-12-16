@@ -6,3 +6,6 @@ edition.workspace = true
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+p256 = { version = "0.13", features = ["ecdsa"] }

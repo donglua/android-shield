@@ -14,10 +14,14 @@ use crate::bigint::{big_cmp, big_from_bytes_be, big_modpow, big_to_bytes_be};
 use crate::der::{der_children, read_der};
 use crate::digest::{chunked_content_digest, sha256, to_hex, DigestAlgorithm};
 use crate::error::ApkError;
+use p256::ecdsa::{
+    signature::Verifier, Signature as P256Signature, VerifyingKey as P256VerifyingKey,
+};
+
 use crate::signing_block::{
     digest_algorithm_for, parse_signing_block, parse_v2_block, parse_v3_block, Signer,
-    ANTI_ROLLBACK_ATTRIBUTE_ID, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA512, V2_BLOCK_ID,
-    V3_BLOCK_ID,
+    ANTI_ROLLBACK_ATTRIBUTE_ID, SIG_ECDSA_SHA256, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA512,
+    V2_BLOCK_ID, V3_BLOCK_ID,
 };
 use crate::zip_reader::ZipArchive;
 
@@ -152,6 +156,11 @@ fn verify_signer(signer: &Signer, segments: &[&[u8]; 3]) -> Result<(), ApkError>
                 &entry.signature,
                 DigestAlgorithm::Sha512,
             )?,
+            SIG_ECDSA_SHA256 => verify_ecdsa_p256(
+                &signer.public_key_spki,
+                &signer.signed_data,
+                &entry.signature,
+            )?,
             other => return Err(ApkError::UnsupportedSignatureAlgorithm(other)),
         }
     }
@@ -186,6 +195,57 @@ pub fn certificate_spki(certificate_der: &[u8]) -> Result<&[u8], ApkError> {
         return Err(bad);
     }
     Ok(spki.raw)
+}
+
+pub(crate) const EC_PUBLIC_KEY_OID: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+pub(crate) const SECP256R1_OID: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+/// Uncompressed SEC1 point (`0x04 || X || Y`, 65 bytes) from a P-256 SubjectPublicKeyInfo.
+pub(crate) fn ec_p256_public_key(spki_der: &[u8]) -> Result<Vec<u8>, ApkError> {
+    let bad = ApkError::BadSignerData {
+        reason: "malformed P-256 SubjectPublicKeyInfo",
+    };
+    let (spki, rest) = read_der(spki_der)?;
+    if spki.tag != 0x30 || !rest.is_empty() {
+        return Err(bad);
+    }
+    let parts = der_children(spki.content)?;
+    if parts.len() != 2 || parts[0].tag != 0x30 || parts[1].tag != 0x03 {
+        return Err(bad);
+    }
+    let alg_parts = der_children(parts[0].content)?;
+    if alg_parts.len() != 2
+        || alg_parts[0].tag != 0x06
+        || alg_parts[0].content != EC_PUBLIC_KEY_OID
+        || alg_parts[1].tag != 0x06
+        || alg_parts[1].content != SECP256R1_OID
+    {
+        return Err(bad);
+    }
+    if parts[1].content.first() != Some(&0) {
+        return Err(bad);
+    }
+    let point = &parts[1].content[1..];
+    if point.len() != 65 || point[0] != 0x04 {
+        return Err(bad);
+    }
+    P256VerifyingKey::from_sec1_bytes(point).map_err(|_| bad)?;
+    Ok(point.to_vec())
+}
+
+fn verify_ecdsa_p256(
+    spki_der: &[u8],
+    signed_data: &[u8],
+    signature_der: &[u8],
+) -> Result<(), ApkError> {
+    let point = ec_p256_public_key(spki_der)?;
+    let verifying_key = P256VerifyingKey::from_sec1_bytes(&point)
+        .map_err(|_| ApkError::SignatureVerificationFailed)?;
+    let signature = P256Signature::from_der(signature_der)
+        .map_err(|_| ApkError::SignatureVerificationFailed)?;
+    verifying_key
+        .verify(signed_data, &signature)
+        .map_err(|_| ApkError::SignatureVerificationFailed)
 }
 
 /// RSA modulus and public exponent from a SubjectPublicKeyInfo.

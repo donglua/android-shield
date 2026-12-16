@@ -123,7 +123,7 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | split APK / `.apks` 捆绑包 | 明确不支持 | Manifest `split`/`configForSplit` 检出即拒绝并说明；无 Manifest 拒绝 |
 | minSdk < 24 | 明确不支持 | 检出即拒绝（产物仅 v2/v3 签名） |
 | 签名块未知 pair（渠道/source stamp/dependency info/v3.1） | 已修复 | 重签不保留，report warnings 明示 pair ID 与字节数，需事后重写 |
-| apksigner 签名包 verify | 已修复 | signed_data 尾部空元素兼容；RSA-PKCS1 可验，ECDSA/RSA-PSS 报 `UnsupportedSignatureAlgorithm` |
+| apksigner 签名包 verify | 已修复 | signed_data 尾部空元素兼容；RSA-PKCS1 与 ECDSA P-256/SHA-256（`0x0201`）可验，RSA-PSS 等其余算法报 `UnsupportedSignatureAlgorithm` |
 | ZIP64 | 明确不支持 | 哨兵值拒绝；未溢出的 ZIP64 extra 在重打包时剥离，避免陈旧 size/offset |
 | 压缩方法 | 已覆盖 | STORED/DEFLATED；其他方法报错带条目名与 method id；不可压缩条目回退 STORED（DEX 除外） |
 | data descriptor / zip comment | 已覆盖 | 以中央目录为准读取；comment 重打包丢弃 |
@@ -138,8 +138,8 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | :--- | :--- | :--- |
 | JKS（真实 keytool） | 已修复 | 完整性摘要编码、EncryptedPrivateKeyInfo DER 包裹、中文 alias、库/私钥异口令均以真实 keytool 夹具回归 |
 | PKCS#12（keytool 现代 / OpenSSL 现代与 legacy） | 已覆盖 | PBES2 与 legacy PBE、SHA-1/256/512 MAC；空口令两种编码（空字节与裸终止符）均可读；证书链按 issuer→subject 拼装，多 alias/受信证书不混入 |
-| PEM PKCS#8 明文/加密、传统 RSA PRIVATE KEY | 已覆盖 | 真实 OpenSSL 产物验证；传统 PEM 加密与 EC/DSA 等 label 明确报不支持 |
-| EC 密钥 | 明确不支持 | 报 `only RSA private keys are supported for signing` |
+| PEM PKCS#8 明文/加密、传统 RSA PRIVATE KEY | 已覆盖 | 真实 OpenSSL 产物验证；传统 PEM 加密与 DSA 等 label 明确报不支持；`EC PRIVATE KEY`（SEC1，限 P-256）已支持 |
+| EC 密钥 | 已覆盖（限 P-256） | PKCS#8/SEC1 PEM、PKCS#12、JKS 均可载入，派生公钥与叶证书 SPKI 匹配校验；P-384 等其他曲线明确报不支持，P-256 + SHA-512 组合拒绝（仅 `0x0201` SHA-256） |
 | 多 alias | 已覆盖 | 按 alias 选择；交互模式列出编号选择，唯一 alias 自动选 |
 
 ## 9. 覆盖率报告怎么读

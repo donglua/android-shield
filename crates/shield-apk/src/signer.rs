@@ -12,11 +12,16 @@ use crate::bigint::{
 };
 use crate::digest::{chunked_content_digest, sha256, sha512, DigestAlgorithm};
 use crate::error::ApkError;
-use crate::keystore::{RsaPrivateKey, SigningKey};
+use p256::ecdsa::{
+    signature::Signer as _, Signature as P256Signature, SigningKey as P256SigningKey,
+};
+
+use crate::keystore::{EcPrivateKey, PrivateKey, RsaPrivateKey, SigningKey};
 use crate::signing_block::{
     anti_rollback_attribute, assemble_signing_block, encode_v2_block, encode_v2_signed_data,
     encode_v3_block, encode_v3_signed_data, DigestEntry, SignatureEntry, SignerInput,
-    SigningBlockPair, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA512, V2_BLOCK_ID, V3_BLOCK_ID,
+    SigningBlockPair, SIG_ECDSA_SHA256, SIG_ECDSA_SHA512, SIG_RSA_PKCS1_SHA256,
+    SIG_RSA_PKCS1_SHA512, V2_BLOCK_ID, V3_BLOCK_ID,
 };
 use crate::verify::{SHA256_DIGEST_INFO_PREFIX, SHA512_DIGEST_INFO_PREFIX};
 use crate::zip_reader::ZipArchive;
@@ -81,6 +86,29 @@ fn crt_private_operation(
     big_add(&m2, &big_mul(&h, &q))
 }
 
+pub fn sign_ecdsa_p256_sha256(key: &EcPrivateKey, data: &[u8]) -> Result<Vec<u8>, ApkError> {
+    let signing_key =
+        P256SigningKey::from_slice(&key.scalar).map_err(|_| ApkError::BadKeystore {
+            reason: "invalid P-256 private key scalar",
+        })?;
+    let signature: P256Signature = signing_key.sign(data);
+    Ok(signature.to_der().as_bytes().to_vec())
+}
+
+fn sign_with_key(
+    key: &PrivateKey,
+    data: &[u8],
+    algorithm: DigestAlgorithm,
+) -> Result<Vec<u8>, ApkError> {
+    match (key, algorithm) {
+        (PrivateKey::Rsa(rsa), _) => sign_rsa_pkcs1(rsa, data, algorithm),
+        (PrivateKey::EcP256(ec), DigestAlgorithm::Sha256) => sign_ecdsa_p256_sha256(ec, data),
+        (PrivateKey::EcP256(_), DigestAlgorithm::Sha512) => {
+            Err(ApkError::UnsupportedSignatureAlgorithm(SIG_ECDSA_SHA512))
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SignOptions {
     /// Also emit a v3 block (with the v2 anti-rollback attribute).
@@ -123,9 +151,13 @@ pub fn sign_apk(
             &unsigned[eocd_offset..],
         ],
     );
-    let signature_algorithm_id = match options.digest_algorithm {
-        DigestAlgorithm::Sha256 => SIG_RSA_PKCS1_SHA256,
-        DigestAlgorithm::Sha512 => SIG_RSA_PKCS1_SHA512,
+    let signature_algorithm_id = match (&key.private_key, options.digest_algorithm) {
+        (PrivateKey::Rsa(_), DigestAlgorithm::Sha256) => SIG_RSA_PKCS1_SHA256,
+        (PrivateKey::Rsa(_), DigestAlgorithm::Sha512) => SIG_RSA_PKCS1_SHA512,
+        (PrivateKey::EcP256(_), DigestAlgorithm::Sha256) => SIG_ECDSA_SHA256,
+        (PrivateKey::EcP256(_), DigestAlgorithm::Sha512) => {
+            return Err(ApkError::UnsupportedSignatureAlgorithm(SIG_ECDSA_SHA512));
+        }
     };
     let digests = vec![DigestEntry {
         signature_algorithm_id,
@@ -146,7 +178,7 @@ pub fn sign_apk(
     };
     let v2_signatures = vec![SignatureEntry {
         signature_algorithm_id,
-        signature: sign_rsa_pkcs1(
+        signature: sign_with_key(
             &key.private_key,
             &encode_v2_signed_data(&v2_unsigned),
             options.digest_algorithm,
@@ -172,7 +204,7 @@ pub fn sign_apk(
         };
         let v3_signatures = vec![SignatureEntry {
             signature_algorithm_id,
-            signature: sign_rsa_pkcs1(
+            signature: sign_with_key(
                 &key.private_key,
                 &encode_v3_signed_data(&v3_unsigned, options.v3_min_sdk, max_sdk),
                 options.digest_algorithm,
@@ -313,5 +345,34 @@ mod tests {
         };
         let signed = sign_apk(&unsigned_apk(), &key, &sha512_options).unwrap();
         verify_apk(&signed, None).unwrap();
+    }
+
+    const EC_TEST_CERT_PEM: &str = include_str!("test_fixtures/ec_cert.pem.txt");
+    const EC_TEST_KEY_PKCS8_PEM: &str = include_str!("test_fixtures/ec_key_pkcs8.pem.txt");
+
+    #[test]
+    fn sign_and_verify_ecdsa_p256_v2_v3() {
+        let key = load_pem(EC_TEST_CERT_PEM, EC_TEST_KEY_PKCS8_PEM).unwrap();
+        let signed = sign_apk(&unsigned_apk(), &key, &SignOptions::default()).unwrap();
+        let report = verify_apk(&signed, None).unwrap();
+        assert_eq!((report.v2_signers, report.v3_signers), (1, 1));
+
+        // Tampering the signed APK must fail ECDSA verification.
+        let mut tampered = signed.clone();
+        tampered[10] ^= 0xff;
+        assert!(verify_apk(&tampered, None).is_err());
+    }
+
+    #[test]
+    fn reject_ecdsa_p256_with_sha512() {
+        let key = load_pem(EC_TEST_CERT_PEM, EC_TEST_KEY_PKCS8_PEM).unwrap();
+        let opts = SignOptions {
+            digest_algorithm: DigestAlgorithm::Sha512,
+            ..SignOptions::default()
+        };
+        assert_eq!(
+            sign_apk(&unsigned_apk(), &key, &opts),
+            Err(ApkError::UnsupportedSignatureAlgorithm(SIG_ECDSA_SHA512))
+        );
     }
 }

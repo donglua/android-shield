@@ -16,7 +16,11 @@
 use crate::der::{der_children, der_integer_bytes, read_der};
 use crate::digest::sha1;
 use crate::error::ApkError;
-use crate::verify::{certificate_spki, rsa_public_key};
+use p256::ecdsa::SigningKey as P256SigningKey;
+
+use crate::verify::{
+    certificate_spki, ec_p256_public_key, rsa_public_key, EC_PUBLIC_KEY_OID, SECP256R1_OID,
+};
 
 /// Where a keystore/key password comes from (spec section 5).
 /// `env:` and `file:` are preferred; `pass:` leaks into process
@@ -119,10 +123,53 @@ impl std::fmt::Debug for RsaPrivateKey {
     }
 }
 
+/// ECDSA P-256 private key scalar and derived uncompressed point (`0x04 || X || Y`).
+pub struct EcPrivateKey {
+    pub scalar: [u8; 32],
+    pub public_point: Vec<u8>,
+}
+
+impl Drop for EcPrivateKey {
+    fn drop(&mut self) {
+        zeroize(&mut self.scalar);
+    }
+}
+
+impl std::fmt::Debug for EcPrivateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EcPrivateKey")
+            .field("curve", &"P-256")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Supported private key algorithms for APK v2/v3 signing.
+#[derive(Debug)]
+pub enum PrivateKey {
+    Rsa(RsaPrivateKey),
+    EcP256(EcPrivateKey),
+}
+
+impl PrivateKey {
+    pub fn as_rsa(&self) -> Option<&RsaPrivateKey> {
+        match self {
+            PrivateKey::Rsa(key) => Some(key),
+            PrivateKey::EcP256(_) => None,
+        }
+    }
+
+    pub fn as_ec_p256(&self) -> Option<&EcPrivateKey> {
+        match self {
+            PrivateKey::Rsa(_) => None,
+            PrivateKey::EcP256(key) => Some(key),
+        }
+    }
+}
+
 /// A loaded signing identity: private key plus certificate chain
 /// (leaf first) and the leaf SubjectPublicKeyInfo.
 pub struct SigningKey {
-    pub private_key: RsaPrivateKey,
+    pub private_key: PrivateKey,
     pub certificates: Vec<Vec<u8>>,
     pub public_key_spki: Vec<u8>,
 }
@@ -256,7 +303,69 @@ fn parse_pkcs1_rsa(der: &[u8]) -> Result<RsaPrivateKey, ApkError> {
     Ok(key)
 }
 
-fn parse_pkcs8_rsa(der: &[u8]) -> Result<RsaPrivateKey, ApkError> {
+fn parse_sec1_ec_p256(der: &[u8], expected_curve: Option<&[u8]>) -> Result<EcPrivateKey, ApkError> {
+    let bad = ApkError::BadKeystore {
+        reason: "malformed SEC1 EC private key",
+    };
+    let (sequence, rest) = read_der(der).map_err(|_| bad.clone())?;
+    if sequence.tag != 0x30 || !rest.is_empty() {
+        return Err(bad);
+    }
+    let fields = der_children(sequence.content).map_err(|_| bad.clone())?;
+    if fields.len() < 2 {
+        return Err(bad);
+    }
+    let version = der_integer_bytes(&fields[0]).map_err(|_| bad.clone())?;
+    if version != [1] {
+        return Err(bad);
+    }
+    if fields[1].tag != 0x04 {
+        return Err(bad);
+    }
+    let raw_scalar = fields[1].content;
+    if raw_scalar.is_empty() || raw_scalar.len() > 32 {
+        return Err(ApkError::UnsupportedKey {
+            reason: "only P-256 (secp256r1) EC private keys are supported",
+        });
+    }
+    let mut curve_seen = false;
+    for field in &fields[2..] {
+        if field.tag == 0xa0 {
+            let (oid, oid_rest) = read_der(field.content).map_err(|_| bad.clone())?;
+            if oid.tag != 0x06 || !oid_rest.is_empty() || oid.content != SECP256R1_OID {
+                return Err(ApkError::UnsupportedKey {
+                    reason: "only P-256 (secp256r1) EC private keys are supported",
+                });
+            }
+            curve_seen = true;
+        }
+    }
+    if !curve_seen && expected_curve != Some(SECP256R1_OID) {
+        return Err(ApkError::UnsupportedKey {
+            reason: "EC private key is missing P-256 (secp256r1) curve parameter",
+        });
+    }
+    let mut scalar = [0u8; 32];
+    scalar[32 - raw_scalar.len()..].copy_from_slice(raw_scalar);
+    let signing_key = match P256SigningKey::from_slice(&scalar) {
+        Ok(key) => key,
+        Err(_) => {
+            zeroize(&mut scalar);
+            return Err(bad);
+        }
+    };
+    let public_point = signing_key
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
+    Ok(EcPrivateKey {
+        scalar,
+        public_point,
+    })
+}
+
+fn parse_pkcs8_private_key(der: &[u8]) -> Result<PrivateKey, ApkError> {
     let bad = ApkError::BadKeystore {
         reason: "malformed PKCS#8 private key",
     };
@@ -271,15 +380,32 @@ fn parse_pkcs8_rsa(der: &[u8]) -> Result<RsaPrivateKey, ApkError> {
     // AlgorithmIdentifier ::= SEQUENCE { OID, parameters OPTIONAL }
     let algorithm = der_children(fields[1].content).map_err(|_| bad.clone())?;
     let oid = algorithm.first().ok_or_else(|| bad.clone())?;
-    if oid.tag != 0x06 || oid.content != RSA_ENCRYPTION_OID {
-        return Err(ApkError::UnsupportedKey {
-            reason: "only RSA private keys are supported for signing",
-        });
+    if oid.tag != 0x06 {
+        return Err(bad);
     }
     if fields[2].tag != 0x04 {
         return Err(bad);
     }
-    parse_pkcs1_rsa(fields[2].content)
+    if oid.content == RSA_ENCRYPTION_OID {
+        return Ok(PrivateKey::Rsa(parse_pkcs1_rsa(fields[2].content)?));
+    }
+    if oid.content == EC_PUBLIC_KEY_OID {
+        let curve = algorithm.get(1).ok_or(ApkError::UnsupportedKey {
+            reason: "EC PKCS#8 key is missing curve parameter",
+        })?;
+        if curve.tag != 0x06 || curve.content != SECP256R1_OID {
+            return Err(ApkError::UnsupportedKey {
+                reason: "only P-256 (secp256r1) EC private keys are supported",
+            });
+        }
+        return Ok(PrivateKey::EcP256(parse_sec1_ec_p256(
+            fields[2].content,
+            Some(SECP256R1_OID),
+        )?));
+    }
+    Err(ApkError::UnsupportedKey {
+        reason: "only RSA and P-256 ECDSA private keys are supported for signing",
+    })
 }
 
 /// Load a signing identity from PEM text: certificate chain (leaf
@@ -313,14 +439,17 @@ pub fn load_pem_with_password(
     let mut private_key = None;
     for (label, der) in &key_blocks {
         match label.as_str() {
-            "PRIVATE KEY" => private_key = Some(parse_pkcs8_rsa(der)?),
-            "RSA PRIVATE KEY" => private_key = Some(parse_pkcs1_rsa(der)?),
+            "PRIVATE KEY" => private_key = Some(parse_pkcs8_private_key(der)?),
+            "RSA PRIVATE KEY" => private_key = Some(PrivateKey::Rsa(parse_pkcs1_rsa(der)?)),
+            "EC PRIVATE KEY" => {
+                private_key = Some(PrivateKey::EcP256(parse_sec1_ec_p256(der, None)?));
+            }
             "ENCRYPTED PRIVATE KEY" => {
                 let password = key_password.ok_or(ApkError::UnsupportedKey {
                     reason: "encrypted PKCS#8 key requires a key password",
                 })?;
                 let mut plain = decrypt_encrypted_pkcs8(der, password)?;
-                let parsed = parse_pkcs8_rsa(&plain);
+                let parsed = parse_pkcs8_private_key(&plain);
                 zeroize(&mut plain);
                 private_key = Some(parsed?);
             }
@@ -341,8 +470,29 @@ pub fn load_pem_with_password(
 
 /// Assemble a [`SigningKey`], checking the private key against the
 /// leaf certificate (modulus and public exponent must match).
+fn certificate_matches_key(cert_der: &[u8], private_key: &PrivateKey) -> Result<bool, ApkError> {
+    let spki = certificate_spki(cert_der).map_err(|_| ApkError::BadKeystore {
+        reason: "malformed leaf certificate",
+    })?;
+    match private_key {
+        PrivateKey::Rsa(rsa) => {
+            let (cert_modulus, cert_exponent) =
+                rsa_public_key(spki).map_err(|_| ApkError::UnsupportedKey {
+                    reason: "leaf certificate does not carry an RSA public key",
+                })?;
+            Ok(cert_modulus == rsa.modulus && cert_exponent == rsa.public_exponent)
+        }
+        PrivateKey::EcP256(ec) => {
+            let cert_point = ec_p256_public_key(spki).map_err(|_| ApkError::UnsupportedKey {
+                reason: "leaf certificate does not carry a P-256 EC public key",
+            })?;
+            Ok(cert_point == ec.public_point)
+        }
+    }
+}
+
 fn signing_key_from_parts(
-    private_key: RsaPrivateKey,
+    private_key: PrivateKey,
     certificates: Vec<Vec<u8>>,
 ) -> Result<SigningKey, ApkError> {
     let public_key_spki = certificate_spki(&certificates[0])
@@ -350,11 +500,7 @@ fn signing_key_from_parts(
             reason: "malformed leaf certificate",
         })?
         .to_vec();
-    let (cert_modulus, cert_exponent) =
-        rsa_public_key(&public_key_spki).map_err(|_| ApkError::UnsupportedKey {
-            reason: "leaf certificate does not carry an RSA public key",
-        })?;
-    if cert_modulus != private_key.modulus || cert_exponent != private_key.public_exponent {
+    if !certificate_matches_key(&certificates[0], &private_key)? {
         return Err(ApkError::BadKeystore {
             reason: "private key does not match leaf certificate",
         });
@@ -461,7 +607,7 @@ pub fn load_pkcs12(
         .filter_map(|(_, bag)| bag.local_key_id.clone())
         .collect();
     let key_bag = contents.key_bags.remove(key_index);
-    let private_key = parse_pkcs8_rsa(&key_bag.private_key_der)?;
+    let private_key = parse_pkcs8_private_key(&key_bag.private_key_der)?;
 
     // Cert bags belonging to other key entries (matched by
     // localKeyId) and trusted-cert entries never join this chain.
@@ -483,11 +629,7 @@ pub fn load_pkcs12(
     // Leaf: the certificate whose RSA modulus matches the key.
     let leaf_index = pool
         .iter()
-        .position(|cert| {
-            certificate_spki(cert)
-                .and_then(rsa_public_key)
-                .is_ok_and(|(modulus, _)| modulus == private_key.modulus)
-        })
+        .position(|cert| certificate_matches_key(cert, &private_key).unwrap_or(false))
         .ok_or(ApkError::BadKeystore {
             reason: "PKCS#12 contains no certificate matching the private key",
         })?;
@@ -900,7 +1042,7 @@ pub fn load_jks(
                     error
                 }
             })?;
-    let private_key = parse_pkcs8_rsa(&plain);
+    let private_key = parse_pkcs8_private_key(&plain);
     zeroize(&mut plain);
     signing_key_from_parts(private_key?, entry.certificates.clone())
 }
@@ -1018,9 +1160,16 @@ mod tests {
 
     #[test]
     fn pem_unsupported_labels_and_traditional_encryption_are_clear() {
+        // EC PRIVATE KEY is supported now; a malformed SEC1 body is a
+        // clear BadKeystore, not UnsupportedKey.
         let ec = "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n";
         assert!(matches!(
             load_pem(TEST_CERT_PEM, ec),
+            Err(ApkError::BadKeystore { .. })
+        ));
+        let dsa = "-----BEGIN DSA PRIVATE KEY-----\nAAAA\n-----END DSA PRIVATE KEY-----\n";
+        assert!(matches!(
+            load_pem(TEST_CERT_PEM, dsa),
             Err(ApkError::UnsupportedKey { .. })
         ));
         let traditional = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n\nAAAA\n-----END RSA PRIVATE KEY-----\n";
@@ -1034,7 +1183,7 @@ mod tests {
     fn loads_pkcs8_and_pkcs1_pem() {
         for key_pem in [TEST_KEY_PKCS8_PEM, TEST_KEY_PKCS1_PEM] {
             let key = load_pem(TEST_CERT_PEM, key_pem).unwrap();
-            assert_eq!(key.private_key.modulus.len(), 256);
+            assert_eq!(key.private_key.as_rsa().unwrap().modulus.len(), 256);
             assert_eq!(key.certificates.len(), 1);
             assert!(!key.public_key_spki.is_empty());
             // Debug output must not contain key material.
@@ -1107,16 +1256,19 @@ mod tests {
             Some("SHIELD-TEST"),
         )
         .unwrap();
-        assert_eq!(key.private_key.modulus.len(), 256);
+        assert_eq!(key.private_key.as_rsa().unwrap().modulus.len(), 256);
         assert_eq!(key.certificates.len(), 1);
         // Same key material as the PEM fixture.
         let pem_key = load_pem(TEST_CERT_PEM, TEST_KEY_PKCS8_PEM).unwrap();
-        assert_eq!(key.private_key.modulus, pem_key.private_key.modulus);
+        assert_eq!(
+            key.private_key.as_rsa().unwrap().modulus,
+            pem_key.private_key.as_rsa().unwrap().modulus
+        );
         assert_eq!(key.certificates, pem_key.certificates);
 
         // No alias: exactly one private key entry, so it is selected.
         let key = load_jks(&bytes, b"shield-store-pass", Some(b"shield-key-pass"), None).unwrap();
-        assert_eq!(key.private_key.modulus.len(), 256);
+        assert_eq!(key.private_key.as_rsa().unwrap().modulus.len(), 256);
     }
 
     #[test]
@@ -1133,10 +1285,10 @@ mod tests {
             Some("测试密钥"),
         )
         .unwrap();
-        assert_eq!(key.private_key.modulus.len(), 256);
+        assert_eq!(key.private_key.as_rsa().unwrap().modulus.len(), 256);
         // No alias: the single private key entry is selected.
         let key = load_jks(&bytes, b"shield-store-pass", Some(b"shield-key-pass"), None).unwrap();
-        assert_eq!(key.private_key.modulus.len(), 256);
+        assert_eq!(key.private_key.as_rsa().unwrap().modulus.len(), 256);
     }
 
     #[test]
@@ -1150,7 +1302,7 @@ mod tests {
         let entries = parse_jks(&bytes, b"shield-store-pass").unwrap();
         assert_eq!(entries.len(), 1);
         let key = load_jks(&bytes, b"shield-store-pass", None, None).unwrap();
-        assert_eq!(key.private_key.modulus.len(), 128);
+        assert_eq!(key.private_key.as_rsa().unwrap().modulus.len(), 128);
         assert_eq!(key.certificates.len(), 1);
     }
 
@@ -1172,7 +1324,7 @@ mod tests {
             "unexpected error: {error}"
         );
         let key = load_jks(&bytes, b"shield-store-pass", Some(b"shield-key-pass"), None).unwrap();
-        assert_eq!(key.private_key.modulus.len(), 128);
+        assert_eq!(key.private_key.as_rsa().unwrap().modulus.len(), 128);
     }
 
     #[test]
@@ -1230,7 +1382,10 @@ mod tests {
         )
         .unwrap();
         let pem_key = load_pem(TEST_CERT_PEM, TEST_KEY_PKCS8_PEM).unwrap();
-        assert_eq!(key.private_key.modulus, pem_key.private_key.modulus);
+        assert_eq!(
+            key.private_key.as_rsa().unwrap().modulus,
+            pem_key.private_key.as_rsa().unwrap().modulus
+        );
         // Wrong password fails decryption; no password is an
         // explicit UnsupportedKey, never a silent skip.
         assert!(
@@ -1246,14 +1401,17 @@ mod tests {
     fn loads_pkcs12_modern_and_legacy() {
         for bytes in [test_p12_bytes(), test_p12_legacy_bytes()] {
             let key = load_pkcs12(&bytes, b"shield-store-pass", None, Some("SHIELD-TEST")).unwrap();
-            assert_eq!(key.private_key.modulus.len(), 256);
+            assert_eq!(key.private_key.as_rsa().unwrap().modulus.len(), 256);
             assert_eq!(key.certificates.len(), 1);
             let pem_key = load_pem(TEST_CERT_PEM, TEST_KEY_PKCS8_PEM).unwrap();
-            assert_eq!(key.private_key.modulus, pem_key.private_key.modulus);
+            assert_eq!(
+                key.private_key.as_rsa().unwrap().modulus,
+                pem_key.private_key.as_rsa().unwrap().modulus
+            );
             assert_eq!(key.certificates, pem_key.certificates);
             // No alias: exactly one key bag, so it is selected.
             let key = load_pkcs12(&bytes, b"shield-store-pass", None, None).unwrap();
-            assert_eq!(key.private_key.modulus.len(), 256);
+            assert_eq!(key.private_key.as_rsa().unwrap().modulus.len(), 256);
         }
     }
 
@@ -1309,5 +1467,35 @@ mod tests {
         std::fs::remove_file(&path).ok();
         assert!(PasswordSource::parse("bogus").is_err());
         assert!(PasswordSource::parse("env:").is_err());
+    }
+
+    const EC_TEST_CERT_PEM: &str = include_str!("test_fixtures/ec_cert.pem.txt");
+    const EC_TEST_KEY_PKCS8_PEM: &str = include_str!("test_fixtures/ec_key_pkcs8.pem.txt");
+    const EC_TEST_KEY_SEC1_PEM: &str = include_str!("test_fixtures/ec_key_sec1.pem.txt");
+    const EC_TEST_P12_B64: &str = include_str!("test_fixtures/ec_test.p12.b64.txt");
+
+    #[test]
+    fn load_ec_p256_pem_pkcs8_and_sec1_and_pkcs12() {
+        let pkcs8_key = load_pem(EC_TEST_CERT_PEM, EC_TEST_KEY_PKCS8_PEM).unwrap();
+        let sec1_key = load_pem(EC_TEST_CERT_PEM, EC_TEST_KEY_SEC1_PEM).unwrap();
+        let ec1 = pkcs8_key.private_key.as_ec_p256().unwrap();
+        let ec2 = sec1_key.private_key.as_ec_p256().unwrap();
+        assert_eq!(ec1.scalar, ec2.scalar);
+        assert_eq!(ec1.public_point, ec2.public_point);
+        assert_eq!(ec1.public_point.len(), 65);
+        assert_eq!(ec1.public_point[0], 0x04);
+
+        let p12_bytes = base64_decode(EC_TEST_P12_B64).unwrap();
+        let p12_key = load_pkcs12(&p12_bytes, b"testpass", None, None).unwrap();
+        assert_eq!(
+            p12_key.private_key.as_ec_p256().unwrap().public_point,
+            ec1.public_point
+        );
+    }
+
+    #[test]
+    fn reject_mismatched_ec_and_rsa_cert() {
+        let err = load_pem(TEST_CERT_PEM, EC_TEST_KEY_PKCS8_PEM).unwrap_err();
+        assert!(matches!(err, ApkError::UnsupportedKey { .. }));
     }
 }
