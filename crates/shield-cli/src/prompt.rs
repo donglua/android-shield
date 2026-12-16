@@ -7,9 +7,12 @@
 //! equals the store password -- and key alias, chosen from the
 //! aliases in the keystore when they can be listed), prebuilt
 //! runtime artifacts under `dist/` are auto-detected, and the
-//! caller then presents one summary checklist for a single
-//! confirmation (see [`confirm_summary`]). After that
-//! confirmation the run is never interrupted by a prompt.
+//! caller then presents one summary checklist. The checklist
+//! asks for a confirmation only when values were filled in by
+//! prompting (see [`Filled::prompted`]); a fully specified
+//! command line is itself the intent, so it prints the summary
+//! and proceeds without waiting for a yes. Either way the run
+//! is never interrupted by a prompt once it starts.
 //!
 //! Non-terminal stdin (CI, pipes) never prompts: the caller keeps
 //! the existing missing-argument errors. Explicit options always
@@ -147,6 +150,11 @@ pub struct Filled {
     pub alias: Option<String>,
     pub bridge_dex: Option<String>,
     pub native_lib_dir: Option<String>,
+    /// At least one value was obtained by asking the user.
+    /// Unambiguous auto-detection (a single key alias, prebuilts
+    /// under `dist/`) does not set this: only an actual question
+    /// makes the summary checklist ask for confirmation.
+    pub prompted: bool,
 }
 
 impl std::fmt::Debug for Filled {
@@ -165,6 +173,7 @@ impl std::fmt::Debug for Filled {
             .field("alias", &self.alias)
             .field("bridge_dex", &self.bridge_dex)
             .field("native_lib_dir", &self.native_lib_dir)
+            .field("prompted", &self.prompted)
             .finish()
     }
 }
@@ -193,6 +202,7 @@ pub fn fill_missing(
     let mut filled = Filled::default();
 
     if current.input.is_none() {
+        filled.prompted = true;
         let input = ask_non_empty(prompter, "Input APK path")?;
         // Validate before asking for passwords, so an unusable
         // input (for example an already-protected APK) fails fast.
@@ -205,6 +215,7 @@ pub fn fill_missing(
         // loading never fails first and asks afterwards. Empty
         // means the key is not encrypted.
         if current.key_password.is_none() {
+            filled.prompted = true;
             let password =
                 prompter.ask_secret("Key password (leave empty if the key is not encrypted)")?;
             if !password.is_empty() {
@@ -215,6 +226,7 @@ pub fn fill_missing(
         let keystore = match current.keystore {
             Some(path) => path.to_string(),
             None => {
+                filled.prompted = true;
                 let path = ask_non_empty(prompter, "Keystore path (JKS or PKCS#12)")?;
                 filled.keystore = Some(path.clone());
                 path
@@ -223,6 +235,7 @@ pub fn fill_missing(
         let store_password = match &current.store_password {
             Some(password) => password.clone(),
             None => {
+                filled.prompted = true;
                 let password = prompter.ask_secret("Keystore password")?;
                 filled.store_password = Some(password.clone());
                 password
@@ -234,6 +247,7 @@ pub fn fill_missing(
         let key_password = match &current.key_password {
             Some(password) => Some(password.clone()),
             None => {
+                filled.prompted = true;
                 let password =
                     prompter.ask_secret("Key password (leave empty if same as store password)")?;
                 if password.is_empty() {
@@ -245,20 +259,24 @@ pub fn fill_missing(
             }
         };
         if current.alias.is_none() {
-            filled.alias = ask_alias(
+            let (alias, prompted) = ask_alias(
                 prompter,
                 &keystore,
                 &store_password,
                 key_password.as_deref(),
                 list_aliases,
             )?;
+            filled.alias = alias;
+            filled.prompted |= prompted;
         }
     }
 
     // Prebuilt runtime artifacts are auto-detected, not confirmed
-    // one by one: they appear in the summary checklist and the
-    // single confirmation covers them. Explicit opt-out flags
-    // (`--no-bridge-dex` / `--no-native-lib-dir`) disable this.
+    // one by one: they appear in the summary checklist. Finding
+    // them is unambiguous, so it does not set `prompted` and
+    // never by itself triggers the confirmation. Explicit
+    // opt-out flags (`--no-bridge-dex` / `--no-native-lib-dir`)
+    // disable this.
     if current.bridge_dex.is_none() && !current.decline_bridge_dex && probe(DEFAULT_BRIDGE_DEX) {
         filled.bridge_dex = Some(DEFAULT_BRIDGE_DEX.to_string());
     }
@@ -272,16 +290,44 @@ pub fn fill_missing(
     Ok(filled)
 }
 
-/// Present the resolved run as one checklist and ask for the
-/// single confirmation that gates the whole run. Everything the
-/// run will use or overwrite must already be listed in `lines`;
-/// after a yes, the caller must not prompt again.
-pub fn confirm_summary(prompter: &mut dyn Prompter, lines: &[String]) -> Result<bool, String> {
-    prompter.notify("protect summary (confirm once; the run then proceeds without prompts):");
+/// Whether the summary checklist must ask for confirmation:
+/// only when the user was actually prompted for missing values
+/// (interactive completion or an ambiguous choice), and never
+/// when `--yes` was given. A fully specified command line --
+/// including unambiguous auto-detection such as a single key
+/// alias or `dist/` prebuilts -- proceeds straight after the
+/// summary; overwriting existing outputs is stated in the
+/// summary lines, not gated separately.
+pub fn confirmation_required(yes: bool, prompted: bool) -> bool {
+    !yes && prompted
+}
+
+/// Present the resolved run as one checklist. Everything the
+/// run will use or overwrite must already be listed in `lines`.
+/// `confirming` only changes the header wording; asking the
+/// question itself is [`confirm_proceed`].
+pub fn show_summary(prompter: &mut dyn Prompter, lines: &[String], confirming: bool) {
+    if confirming {
+        prompter.notify("protect summary (confirm once; the run then proceeds without prompts):");
+    } else {
+        prompter.notify("protect summary:");
+    }
     for line in lines {
         prompter.notify(&format!("  {line}"));
     }
+}
+
+/// Ask the single confirmation that gates a prompted run; after
+/// a yes, the caller must not prompt again.
+pub fn confirm_proceed(prompter: &mut dyn Prompter) -> Result<bool, String> {
     prompter.confirm("Proceed with protection?")
+}
+
+/// Show the checklist and ask for confirmation in one step.
+#[cfg(test)]
+pub fn confirm_summary(prompter: &mut dyn Prompter, lines: &[String]) -> Result<bool, String> {
+    show_summary(prompter, lines, true);
+    confirm_proceed(prompter)
 }
 
 fn ask_non_empty(prompter: &mut dyn Prompter, label: &str) -> Result<String, String> {
@@ -299,11 +345,14 @@ fn ask_alias(
     store_password: &[u8],
     key_password: Option<&[u8]>,
     list_aliases: AliasLister<'_>,
-) -> Result<Option<String>, String> {
+) -> Result<(Option<String>, bool), String> {
+    // The bool reports whether the user was asked: a single
+    // alias auto-selects without a question, several aliases or
+    // a listing failure need one.
     match list_aliases(keystore, store_password, key_password) {
         Ok(aliases) if aliases.len() == 1 => {
             eprintln!("note: using the only key alias {:?}", aliases[0]);
-            Ok(Some(aliases.into_iter().next().unwrap()))
+            Ok((Some(aliases.into_iter().next().unwrap()), false))
         }
         Ok(aliases) if aliases.len() > 1 => loop {
             eprintln!("Key aliases in keystore:");
@@ -313,21 +362,21 @@ fn ask_alias(
             let answer = prompter.ask("Select alias number (or type alias)")?;
             if let Ok(number) = answer.parse::<usize>() {
                 if (1..=aliases.len()).contains(&number) {
-                    return Ok(Some(aliases[number - 1].clone()));
+                    return Ok((Some(aliases[number - 1].clone()), true));
                 }
                 continue;
             }
             if answer.is_empty() {
                 continue;
             }
-            return Ok(Some(answer));
+            return Ok((Some(answer), true));
         },
         // Listing failed (unreadable keystore, wrong password, or
         // no aliases): fall back to free text; empty keeps the
         // loader's own single-entry auto-selection and errors.
         _ => {
             let answer = prompter.ask("Key alias (empty for auto)")?;
-            Ok((!answer.is_empty()).then_some(answer))
+            Ok(((!answer.is_empty()).then_some(answer), true))
         }
     }
 }
@@ -406,14 +455,16 @@ mod tests {
             Some(b"keysecret".as_slice())
         );
         assert_eq!(filled.alias.as_deref(), Some("release"));
-        // Prebuilts are auto-detected without per-item confirms;
-        // the summary confirmation covers them.
+        // Prebuilts are auto-detected without per-item confirms.
         assert_eq!(filled.bridge_dex.as_deref(), Some(DEFAULT_BRIDGE_DEX));
         assert_eq!(
             filled.native_lib_dir.as_deref(),
             Some(DEFAULT_NATIVE_LIB_DIR)
         );
         assert_eq!(prompter.asked.len(), 5);
+        assert!(filled.prompted);
+        assert!(confirmation_required(false, filled.prompted));
+        assert!(!confirmation_required(true, filled.prompted));
         // Password is redacted in Debug output.
         assert!(!format!("{filled:?}").contains("secret"));
         assert!(!format!("{filled:?}").contains("keysecret"));
@@ -428,8 +479,8 @@ mod tests {
             store_password: Some(b"from-env".to_vec()),
             key_password: Some(b"key-from-env".to_vec()),
             alias: Some("release"),
-            bridge_dex: Some("custom.dex"),
-            native_lib_dir: Some("custom-native"),
+            bridge_dex: None,
+            native_lib_dir: None,
             decline_bridge_dex: false,
             decline_native_lib_dir: false,
         };
@@ -444,6 +495,17 @@ mod tests {
         .unwrap();
         assert!(prompter.asked.is_empty());
         assert!(filled.input.is_none() && filled.alias.is_none());
+        // Fully specified values plus unambiguous auto-detection
+        // of the dist/ prebuilts: no question was asked, so the
+        // summary must not wait for a confirmation.
+        assert_eq!(filled.bridge_dex.as_deref(), Some(DEFAULT_BRIDGE_DEX));
+        assert_eq!(
+            filled.native_lib_dir.as_deref(),
+            Some(DEFAULT_NATIVE_LIB_DIR)
+        );
+        assert!(!filled.prompted);
+        assert!(!confirmation_required(false, filled.prompted));
+        assert!(!confirmation_required(true, filled.prompted));
     }
 
     #[test]
@@ -558,6 +620,15 @@ mod tests {
         let mut prompter = Scripted::new(&["n"]);
         assert!(!confirm_summary(&mut prompter, &lines).unwrap());
         assert_eq!(prompter.asked.len(), 1);
+    }
+
+    #[test]
+    fn summary_without_confirmation_asks_nothing() {
+        let lines = vec!["input: app.apk".to_string()];
+        let mut prompter = Scripted::new(&[]);
+        show_summary(&mut prompter, &lines, false);
+        assert_eq!(prompter.shown.len(), 2);
+        assert!(prompter.asked.is_empty());
     }
 
     #[test]

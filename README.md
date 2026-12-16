@@ -174,9 +174,12 @@ cargo run --release -p shield-cli -- protect \
 口令提前询问，留空表示与库口令相同——以及从 keystore 列出的
 alias 中选择），`dist/` 下预编译产物自动探测，签名材料先验证
 解密，随后汇总成一张清单（输入/输出/配置/scope/规则数/签名/
-bridge/native/report/mapping，覆盖已有文件与自动探测项均有标注）
-只确认一次；确认后全程不再打断。因此只运行 `shield-cli protect`
-也可完成加固。`--yes` 跳过汇总确认，`--no-bridge-dex` /
+bridge/native/report/mapping，覆盖已有文件与自动探测项均有标注）。
+只有实际走过交互补齐时汇总后才确认一次；参数齐全的命令（自动
+探测无歧义时亦然）打印汇总后直接执行，覆盖已有文件只在汇总中
+标注、不单独拦截。确认后全程不再打断。因此只运行
+`shield-cli protect` 也可完成加固。`--yes` 跳过该确认，
+`--no-bridge-dex` /
 `--no-native-lib-dir` 关闭预编译产物自动探测。非终端（CI/管道）
 不提示，缺参直接报错；`--no-interactive` 可显式关闭提示。显式
 参数始终优先，交互只补缺失项。

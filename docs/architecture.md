@@ -290,8 +290,10 @@ shield-cli protect \
 # 提前询问、留空同库口令）/ alias（从 keystore 列出选择）逐项
 # 提示，dist/ 预编译产物自动探测，签名材料先验证解密，然后
 # 汇总清单（输入/输出/配置/scope/规则数/签名/bridge/native/
-# report/mapping，覆盖与自动探测均标注）只确认一次，确认后
-# 全程不再打断。--yes 跳过汇总确认，--no-bridge-dex /
+# report/mapping，覆盖与自动探测均标注）。只有实际走过交互
+# 补齐时汇总后才确认一次；参数齐全的命令打印汇总后直接执行，
+# 覆盖已有文件只标注不拦截。确认后全程不再打断。--yes 跳过
+# 该确认，--no-bridge-dex /
 # --no-native-lib-dir 关闭自动探测；非终端不提示、缺参报错，
 # --no-interactive 显式关闭。
 shield-cli protect

@@ -81,7 +81,8 @@ protect options:
   --report <json>          report.json path (default: next to output)
   --no-bridge-dex          Do not auto-detect dist/bridge/vmp-bridge.dex
   --no-native-lib-dir      Do not auto-detect dist/native prebuilts
-  --yes                    Skip the summary confirmation
+  --yes                    Skip the confirmation asked after
+                           interactive completion
   --no-interactive         Never prompt for missing values
 
 When stdin is a terminal, everything is settled before the run:
@@ -89,9 +90,11 @@ missing protect values (input, keystore, passwords, alias) are
 asked up front, including the key password (empty answer: same
 as the keystore password), prebuilts under dist/ are
 auto-detected, signing material is verified, and one summary
-checklist is shown for a single confirmation. After confirming,
-the run proceeds without further prompts. --yes skips the
-confirmation; non-terminal stdin never prompts.
+checklist is shown. The checklist asks for a single confirmation
+only when values were filled in by prompting; a fully specified
+command line prints the summary and proceeds directly (existing
+outputs it overwrites are marked in the summary). --yes skips
+that confirmation; non-terminal stdin never prompts.
 
 inspect options:
   --input <apk>            Input APK (required)
@@ -596,6 +599,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
                     "note: the key password differs from the store password \
                      (or was mistyped); enter the key password"
                 );
+                filled.prompted = true;
                 let password =
                     prompt::Prompter::ask_secret(&mut prompt::TerminalPrompter, "Key password")?;
                 filled.key_password = (!password.is_empty()).then_some(password);
@@ -651,9 +655,15 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         }
     }
 
-    // Single confirmation gate: every value above is resolved and
-    // verified (including signing-key decryption), so after this
-    // point the run writes output without prompting again.
+    // Summary gate: every value above is resolved and verified
+    // (including signing-key decryption), so after this point
+    // the run writes output without prompting again. The summary
+    // is always shown on a terminal; it asks for confirmation
+    // only when interactive completion actually prompted for
+    // values. A fully specified command line (unambiguous
+    // auto-detection included) proceeds straight through --
+    // overwrites are marked in the summary, not gated -- and
+    // --yes skips the confirmation in all cases.
     if interactive && !options.contains_key("yes") {
         let summary = protect_summary_lines(&Summary {
             input_path,
@@ -682,7 +692,10 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
             report_path: &report_path,
             mapping_path: &mapping_path,
         });
-        if !prompt::confirm_summary(&mut prompt::TerminalPrompter, &summary)? {
+        let confirming =
+            prompt::confirmation_required(options.contains_key("yes"), filled.prompted);
+        prompt::show_summary(&mut prompt::TerminalPrompter, &summary, confirming);
+        if confirming && !prompt::confirm_proceed(&mut prompt::TerminalPrompter)? {
             return Err("aborted at confirmation; nothing was written".to_string());
         }
     }
