@@ -161,8 +161,10 @@ Nonce 与密钥派生约定：
 - **边界**：`Application` 子类、`AppComponentFactory` 在
   Provider 安装前就被系统实例化/加载，且类加载与验证会
   触达其传递引用闭包（超类/接口、字段与方法签名类型、
-  注解、内部类、`<init>`/`<clinit>`/`attachBaseContext`/
-  `onCreate` 代码引用；深度上限 6、总量上限 8192 类，超限
+  注解、内部类仅种子类展开，代码引用只取
+  `<init>`/`<clinit>`/`attachBaseContext`（`onCreate` 在
+  Provider 安装后执行，不算启动边）；深度上限 6、总量
+  上限 8192 类，超限
   豁免全部次级 DEX）。定义闭包内类的 DEX 不能抽取：
   protect 前置扫描闭包，相关次级 DEX 自动豁免抽取、保留
   明文在 APK 中（console 警告含闭包规模，`report.json` 的
@@ -175,7 +177,8 @@ Nonce 与密钥派生约定：
   解密 Provider 同级、可能先实例化，按启动类同等豁免其
   闭包；更低 `initOrder` 的 Provider 在解密后安装，只
   警告。全部次级 DEX 都被豁免（实际加密数为 0）时
-  protect 直接报错不产出产物，避免假开启全明文；启动类
+  protect 直接报错不产出产物，报错含闭包规模、每 DEX
+  豁免因果路径、截断边界与加密率审计，避免假开启全明文；启动类
   未在任何 DEX 定义时同样报错。注意
   `minSdk >= 21` 原生 MultiDex 下 AGP/D8 忽略
   `multiDexKeepProguard`、`-keep` 只防裁剪混淆不控制分包，

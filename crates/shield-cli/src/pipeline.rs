@@ -737,7 +737,10 @@ fn manifest_class_descriptor(package: Option<&str>, name: &str) -> String {
 /// verification of those classes touches far more than the
 /// superclass chain: field and method-signature types,
 /// annotations, inner classes, and types referenced from
-/// `<init>`/`<clinit>`/`attachBaseContext`/`onCreate` code.
+/// `<init>`/`<clinit>`/`attachBaseContext` code. (`onCreate`
+/// runs after content providers are installed, so the
+/// decrypting provider has already restored extracted DEX
+/// files by then; it is not a startup edge.)
 /// Every DEX defining a class in that transitive startup
 /// reference closure is exempted (stays in the APK in
 /// plaintext, with a warning) while the remaining secondary
@@ -816,6 +819,23 @@ fn check_dex_encrypt_startup_classes(
             push_proto(dex, u32::from(method.proto_idx), out);
         }
     }
+    // Initialization edges from code operands: only the
+    // declaring class of an accessed field/invoked method is
+    // loaded and initialized by the access itself. The field
+    // type and method prototype types are verification
+    // references, not initialization edges; treating them as
+    // initialization let the closure fan out through every
+    // signature type of every touched class.
+    fn push_field_declaring(dex: &DexFile, field_idx: u32, out: &mut Vec<String>) {
+        if let Some(field) = dex.fields.get(field_idx as usize) {
+            push_type(dex, u32::from(field.class_idx), out);
+        }
+    }
+    fn push_method_declaring(dex: &DexFile, method_idx: u32, out: &mut Vec<String>) {
+        if let Some(method) = dex.methods.get(method_idx as usize) {
+            push_type(dex, u32::from(method.class_idx), out);
+        }
+    }
     fn push_value(dex: &DexFile, value: &EncodedValue, out: &mut Vec<String>) {
         match value {
             EncodedValue::Type(idx) => push_type(dex, *idx, out),
@@ -864,17 +884,31 @@ fn check_dex_encrypt_startup_classes(
         for interface in &class_def.interfaces {
             push_type(dex, u32::from(*interface), &mut hierarchy);
         }
-        if let Some(values) = &class_def.static_values {
-            for value in values {
-                push_value(dex, value, &mut out);
+        // Verification references (static values, field and
+        // method signatures, annotations, inner classes) are
+        // only expanded for seed classes: the system verifies
+        // the seed class itself before the decryptor runs.
+        // Expanding them for every initialization-reached
+        // class exempted every DEX holding any signature type
+        // of any touched class (zero-encryption on real apps
+        // where libraries and business code share DEX files).
+        if seed {
+            if let Some(values) = &class_def.static_values {
+                for value in values {
+                    push_value(dex, value, &mut out);
+                }
             }
         }
         if let Some(Some(data)) = dex.class_data.get(class_position) {
-            for field in data.static_fields.iter().chain(&data.instance_fields) {
-                push_field(dex, field.field_idx, &mut out);
+            if seed {
+                for field in data.static_fields.iter().chain(&data.instance_fields) {
+                    push_field(dex, field.field_idx, &mut out);
+                }
             }
             for method in data.direct_methods.iter().chain(&data.virtual_methods) {
-                push_method(dex, method.method_idx, &mut out);
+                if seed {
+                    push_method(dex, method.method_idx, &mut out);
+                }
                 let name = dex
                     .methods
                     .get(method.method_idx as usize)
@@ -882,13 +916,15 @@ fn check_dex_encrypt_startup_classes(
                     .unwrap_or_default();
                 let startup_code = matches!(name, "<init>" | "<clinit>")
                     || (seed
-                        && (matches!(name, "attachBaseContext" | "onCreate")
+                        && (matches!(name, "attachBaseContext")
                             || name.starts_with("instantiate")));
                 if startup_code {
                     if let Some(code) = &method.code {
                         for handler in &code.handlers {
                             for (type_idx, _) in &handler.pairs {
-                                push_type(dex, *type_idx, &mut init_code);
+                                // Exception types are verification
+                                // references, not initialization.
+                                push_type(dex, *type_idx, &mut out);
                             }
                         }
                         if let Ok(instructions) = scan(&code.insns) {
@@ -900,14 +936,14 @@ fn check_dex_encrypt_startup_classes(
                                                 push_type(dex, index, &mut init_code)
                                             }
                                             IndexKind::Field => {
-                                                push_field(dex, index, &mut init_code)
+                                                push_field_declaring(dex, index, &mut init_code);
+                                                push_field(dex, index, &mut out);
                                             }
                                             IndexKind::Method => {
-                                                push_method(dex, index, &mut init_code)
+                                                push_method_declaring(dex, index, &mut init_code);
+                                                push_method(dex, index, &mut out);
                                             }
-                                            IndexKind::Proto => {
-                                                push_proto(dex, index, &mut init_code)
-                                            }
+                                            IndexKind::Proto => push_proto(dex, index, &mut out),
                                             _ => {}
                                         }
                                     }
@@ -918,32 +954,37 @@ fn check_dex_encrypt_startup_classes(
                 }
             }
         }
-        if let Some(Some(directory)) = dex.annotations.get(class_position) {
-            let mut sets: Vec<&shield_dex::model::AnnotationSet> = Vec::new();
-            if let Some(set) = &directory.class_annotations {
-                sets.push(set);
-            }
-            sets.extend(directory.field_annotations.iter().map(|(_, set)| set));
-            sets.extend(directory.method_annotations.iter().map(|(_, set)| set));
-            for (_, parameter_sets) in &directory.parameter_annotations {
-                sets.extend(parameter_sets.iter().flatten());
-            }
-            for set in sets {
-                for item in &set.entries {
-                    push_type(dex, item.annotation.type_idx, &mut out);
-                    for (_, value) in &item.annotation.elements {
-                        push_value(dex, value, &mut out);
+        if seed {
+            if let Some(Some(directory)) = dex.annotations.get(class_position) {
+                let mut sets: Vec<&shield_dex::model::AnnotationSet> = Vec::new();
+                if let Some(set) = &directory.class_annotations {
+                    sets.push(set);
+                }
+                sets.extend(directory.field_annotations.iter().map(|(_, set)| set));
+                sets.extend(directory.method_annotations.iter().map(|(_, set)| set));
+                for (_, parameter_sets) in &directory.parameter_annotations {
+                    sets.extend(parameter_sets.iter().flatten());
+                }
+                for set in sets {
+                    for item in &set.entries {
+                        push_type(dex, item.annotation.type_idx, &mut out);
+                        for (_, value) in &item.annotation.elements {
+                            push_value(dex, value, &mut out);
+                        }
                     }
                 }
             }
         }
-        // Inner classes and the enclosing class load together.
-        let base = descriptor.trim_end_matches(';');
-        for candidate in defined.keys() {
-            if candidate.starts_with(&format!("{base}$"))
-                || base.starts_with(&format!("{}$", candidate.trim_end_matches(';')))
-            {
-                out.push(candidate.clone());
+        // Inner classes and the enclosing class load together
+        // (seed classes only, like other verification edges).
+        if seed {
+            let base = descriptor.trim_end_matches(';');
+            for candidate in defined.keys() {
+                if candidate.starts_with(&format!("{base}$"))
+                    || base.starts_with(&format!("{}$", candidate.trim_end_matches(';')))
+                {
+                    out.push(candidate.clone());
+                }
             }
         }
         for list in [&mut hierarchy, &mut out, &mut init_code] {
@@ -1317,13 +1358,34 @@ pub fn protect(
                     .iter()
                     .any(|exempted| &exempted.dex_entry == name)
             }) {
-                return Err(message(
+                // Audit before refusing: warnings only reach the
+                // report on success, so without this the user
+                // gets a bare error and cannot tell which causal
+                // path exempted which DEX.
+                let mut audit = String::from(
                     "dexEncrypt: every secondary DEX defines startup \
                      classes and would be exempted, so no DEX would \
                      be encrypted; disable dexEncrypt or move startup \
-                     classes out of the secondary DEX files"
-                        .to_string(),
+                     classes out of the secondary DEX files\n\
+                     dexEncrypt audit (encryption_rate_percent: 0.00):",
+                );
+                for warning in input_warnings
+                    .iter()
+                    .filter(|warning| warning.starts_with("dexEncrypt:"))
+                {
+                    audit.push_str(&format!("\n  {warning}"));
+                }
+                for exempted in &dex_encrypt_exempted {
+                    audit.push_str(&format!(
+                        "\n  exempted {} path: {}",
+                        exempted.dex_entry, exempted.path
+                    ));
+                }
+                audit.push_str(&format!(
+                    "\n  truncated_frontier: [{}]",
+                    dex_encrypt_frontier.join(", ")
                 ));
+                return Err(message(audit));
             }
         }
     }
@@ -3404,6 +3466,129 @@ mod tests {
         out
     }
 
+    /// Minimal DEX: `com.example.App` with one virtual method
+    /// (`method_name`, `()V`) whose body is `const-class`
+    /// referencing `Lcom/example/Feature;`, then return-void.
+    fn fixture_dex_with_startup_ref(method_name: &str) -> Vec<u8> {
+        // Sorted strings (method names used sort after "V").
+        let strings = [
+            "Lcom/example/App;",
+            "Lcom/example/Feature;",
+            "V",
+            method_name,
+        ];
+        let header_size = 0x70usize;
+        let string_ids_off = header_size;
+        let type_ids_off = string_ids_off + strings.len() * 4;
+        let proto_ids_off = type_ids_off + 3 * 4;
+        let method_ids_off = proto_ids_off + 12;
+        let class_defs_off = method_ids_off + 8;
+        let data_off = class_defs_off + 32;
+        let mut data: Vec<u8> = Vec::new();
+        let mut string_data_offsets = Vec::new();
+        for value in strings {
+            string_data_offsets.push(data_off + data.len());
+            uleb(&mut data, value.len() as u32);
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+        }
+        while !(data_off + data.len()).is_multiple_of(4) {
+            data.push(0);
+        }
+        let code_off = data_off + data.len();
+        // code_item: registers=2, ins=1, outs=0, tries=0,
+        // debug=0, insns: const-class v0, type@1 ; return-void
+        for unit in [2u16, 1, 0, 0] {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&3u32.to_le_bytes());
+        for unit in [0x001cu16, 1, 0x000e] {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        let class_data_off = data_off + data.len();
+        uleb(&mut data, 0);
+        uleb(&mut data, 0);
+        uleb(&mut data, 0);
+        uleb(&mut data, 1);
+        uleb(&mut data, 0); // method_idx diff
+        uleb(&mut data, 0x1); // public
+        uleb(&mut data, code_off as u32);
+        while !(data_off + data.len()).is_multiple_of(4) {
+            data.push(0);
+        }
+        let map_off = data_off + data.len();
+        let map_entries: [(u16, u32, u32); 7] = [
+            (0x0000, 1, 0),
+            (0x0001, strings.len() as u32, string_ids_off as u32),
+            (0x0002, 3, type_ids_off as u32),
+            (0x0003, 1, proto_ids_off as u32),
+            (0x0005, 1, method_ids_off as u32),
+            (0x0006, 1, class_defs_off as u32),
+            (0x2002, strings.len() as u32, string_data_offsets[0] as u32),
+        ];
+        data.extend_from_slice(&(map_entries.len() as u32).to_le_bytes());
+        for (type_code, size, offset) in map_entries {
+            data.extend_from_slice(&type_code.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+        let file_size = data_off + data.len();
+        let mut out = vec![0u8; header_size];
+        out[..8].copy_from_slice(b"dex\n035\0");
+        let put_u32 = |out: &mut Vec<u8>, offset: usize, value: u32| {
+            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put_u32(&mut out, 32, file_size as u32);
+        put_u32(&mut out, 36, header_size as u32);
+        put_u32(&mut out, 40, 0x1234_5678);
+        put_u32(&mut out, 52, map_off as u32);
+        put_u32(&mut out, 56, strings.len() as u32);
+        put_u32(&mut out, 60, string_ids_off as u32);
+        put_u32(&mut out, 64, 3);
+        put_u32(&mut out, 68, type_ids_off as u32);
+        put_u32(&mut out, 72, 1);
+        put_u32(&mut out, 76, proto_ids_off as u32);
+        put_u32(&mut out, 88, 1);
+        put_u32(&mut out, 92, method_ids_off as u32);
+        put_u32(&mut out, 96, 1);
+        put_u32(&mut out, 100, class_defs_off as u32);
+        put_u32(&mut out, 104, data.len() as u32);
+        put_u32(&mut out, 108, data_off as u32);
+        for offset in &string_data_offsets {
+            out.extend_from_slice(&(*offset as u32).to_le_bytes());
+        }
+        // type_ids: App (string 0), Feature (string 1), V (2).
+        for string_idx in [0u32, 1, 2] {
+            out.extend_from_slice(&string_idx.to_le_bytes());
+        }
+        // proto ()V: shorty V, return V, no params.
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        // method_id: class App (type 0), proto 0, name string 3.
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        // class_def: App, public, no superclass.
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(class_data_off as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&data);
+        assert_eq!(out.len(), file_size);
+        let signature = shield_dex::header::sha1(&out[32..]);
+        out[12..32].copy_from_slice(&signature);
+        let checksum = shield_dex::header::adler32(&out[12..]);
+        out[8..12].copy_from_slice(&checksum.to_le_bytes());
+        out
+    }
+
     fn fixture_apk() -> Vec<u8> {
         write_zip(&[
             WriteEntry::new(
@@ -5171,6 +5356,78 @@ mod tests {
             error.to_string().contains("no DEX would be encrypted"),
             "{error}"
         );
+        // The refusal carries the audit: closure size, exempted
+        // DEX causal path, frontier and encryption rate.
+        let text = error.to_string();
+        assert!(text.contains("startup reference closure"), "{text}");
+        assert!(text.contains("exempted classes2.dex path:"), "{text}");
+        assert!(text.contains("Lcom/example/App;"), "{text}");
+        assert!(text.contains("truncated_frontier:"), "{text}");
+        assert!(text.contains("encryption_rate_percent: 0.00"), "{text}");
+    }
+
+    #[test]
+    fn dex_encrypt_on_create_refs_do_not_exempt() {
+        // Application.onCreate runs after content providers are
+        // installed, so types only referenced from onCreate must
+        // not exempt their DEX; attachBaseContext references
+        // still do. Regression for closure diffusion exempting
+        // every secondary DEX on real apps.
+        let config = dex_encrypt_config();
+        let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let options = ProtectOptions {
+            config: &config,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: Some(fixture_bridge_dex()),
+            native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+            seed: Some(15),
+        };
+        let apk_with = |method: &str| {
+            write_zip(&[
+                WriteEntry::new(
+                    "AndroidManifest.xml",
+                    CompressionMethod::Deflated,
+                    fixture_manifest_with_application_name(Some(".App")),
+                ),
+                WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+                WriteEntry::new(
+                    "classes2.dex",
+                    CompressionMethod::Deflated,
+                    fixture_dex_with_startup_ref(method),
+                ),
+                WriteEntry::new(
+                    "classes3.dex",
+                    CompressionMethod::Deflated,
+                    fixture_dex_with_descriptor("Lcom/example/Feature;"),
+                ),
+                WriteEntry::new(
+                    "classes4.dex",
+                    CompressionMethod::Deflated,
+                    fixture_dex_with_descriptor("Lcom/example/Other;"),
+                ),
+            ])
+            .unwrap()
+        };
+        let (_signed, report) = protect(&apk_with("onCreate"), &options).unwrap();
+        let exempted: Vec<&str> = report
+            .dex_encrypt
+            .exempted
+            .iter()
+            .map(|e| e.dex_entry.as_str())
+            .collect();
+        assert_eq!(exempted, ["classes2.dex"]);
+        assert_eq!(report.dex_encrypt.extracted.len(), 2);
+
+        let (_signed, report) = protect(&apk_with("attachBaseContext"), &options).unwrap();
+        let exempted: Vec<&str> = report
+            .dex_encrypt
+            .exempted
+            .iter()
+            .map(|e| e.dex_entry.as_str())
+            .collect();
+        assert_eq!(exempted, ["classes2.dex", "classes3.dex"]);
+        assert_eq!(report.dex_encrypt.extracted.len(), 1);
     }
 
     #[test]
