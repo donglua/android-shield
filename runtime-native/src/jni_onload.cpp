@@ -26,11 +26,16 @@ void throw_runtime(JNIEnv* env, const std::string& message) {
 }
 
 void native_init(JNIEnv* env, jclass clazz, jobject loader) {
+    if (shield::runtime::payload_loaded() &&
+        shield::runtime::app_class_loader() != nullptr) {
+        // StubAppComponentFactory / StubApplication / ShieldProvider
+        // already mounted the payload and published the real app
+        // ClassLoader (e.g. InMemoryDexClassLoader on API 29+); do not
+        // overwrite it with VmpRuntime's parent PathClassLoader.
+        return;
+    }
     shield::runtime::set_app_class_loader(env, loader);
     if (shield::runtime::payload_loaded()) {
-        // ShieldProvider already decrypted the payload and
-        // installed the extracted DEX files before
-        // Application.onCreate; do not decrypt it again.
         return;
     }
     jmethodID fallback =
@@ -136,6 +141,12 @@ jobjectArray native_install_dex(JNIEnv* env, jclass, jbyteArray payload,
 // to locate STORED assets/shield.dat (falling back to VmpRuntime's
 // ClassLoader stream when apkPath is unavailable), decrypt all extracted
 // DEXes, and return them as DirectByteBuffer[] without extra Java copies.
+void native_set_app_class_loader(JNIEnv* env, jclass, jobject loader) {
+    if (loader != nullptr) {
+        shield::runtime::set_app_class_loader(env, loader);
+    }
+}
+
 jobjectArray native_mount_dex(JNIEnv* env, jclass, jstring apk_path,
                               jobject loader) {
     shield::runtime::set_app_class_loader(env, loader);
@@ -418,6 +429,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
         {"nativeMountDex",
          "(Ljava/lang/String;Ljava/lang/ClassLoader;)[Ljava/nio/ByteBuffer;",
          reinterpret_cast<void*>(&native_mount_dex)},
+        {"nativeSetAppClassLoader", "(Ljava/lang/ClassLoader;)V",
+         reinterpret_cast<void*>(&native_set_app_class_loader)},
     };
     if (env->RegisterNatives(
             native_bridge, kBridgeMethods,

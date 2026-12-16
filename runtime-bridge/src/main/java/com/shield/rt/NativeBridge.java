@@ -33,6 +33,8 @@ final class NativeBridge {
 
     static native ByteBuffer[] nativeMountDex(String apkPath, ClassLoader appClassLoader);
 
+    static native void nativeSetAppClassLoader(ClassLoader appClassLoader);
+
     static boolean isMounted() {
         return mounted;
     }
@@ -52,6 +54,7 @@ final class NativeBridge {
         }
         try {
             ClassLoader loader = createInMemoryDexClassLoader(buffers, parent);
+            nativeSetAppClassLoader(loader);
             mounted = true;
             mountedLoader = loader;
             return loader;

@@ -37,6 +37,9 @@ public final class StubAppComponentFactory extends AppComponentFactory {
         if (orig != null) {
             ClassLoader custom = orig.instantiateClassLoader(appLoader, aInfo);
             if (custom != null) {
+                if (custom != appLoader) {
+                    NativeBridge.nativeSetAppClassLoader(custom);
+                }
                 return custom;
             }
         }
