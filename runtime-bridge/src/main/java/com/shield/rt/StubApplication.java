@@ -30,6 +30,7 @@ public final class StubApplication extends Application {
     static final String META_ORIGINAL_APP = "com.shield.original_application";
 
     private Application realApplication;
+    private boolean referencesRebound;
 
     @Override
     protected void attachBaseContext(Context base) {
@@ -49,6 +50,10 @@ public final class StubApplication extends Application {
                 Method attach = Application.class.getDeclaredMethod("attach", Context.class);
                 attach.setAccessible(true);
                 attach.invoke(realApplication, base);
+                // Rebind immediately so ContentProviders (e.g. androidx.startup)
+                // running before onCreate() see the real Application.
+                rebindApplicationReferences(base, this, realApplication);
+                referencesRebound = true;
             } catch (Exception e) {
                 throw new IllegalStateException(
                         "shield: failed to instantiate/attach original Application: " + origAppName, e);
@@ -60,7 +65,10 @@ public final class StubApplication extends Application {
     public void onCreate() {
         super.onCreate();
         if (realApplication != null) {
-            rebindApplicationReferences(getBaseContext(), this, realApplication);
+            if (!referencesRebound) {
+                rebindApplicationReferences(getBaseContext(), this, realApplication);
+                referencesRebound = true;
+            }
             realApplication.onCreate();
         }
     }
@@ -95,6 +103,11 @@ public final class StubApplication extends Application {
         if (realApplication != null) {
             realApplication.onTerminate();
         }
+    }
+
+    @Override
+    public Context getApplicationContext() {
+        return realApplication != null ? realApplication : super.getApplicationContext();
     }
 
     @Override

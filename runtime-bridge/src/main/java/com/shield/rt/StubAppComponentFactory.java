@@ -10,21 +10,26 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.os.Bundle;
 
+import java.util.Map;
+
 /**
  * API 28+ standalone shell entry point.
  *
  * <p>On API 29+, {@link #instantiateClassLoader} decrypts and mounts
  * all extracted DEX files via {@code InMemoryDexClassLoader} before any
  * application class loads. On API 28, {@link #instantiateApplication}
- * mounts and merges them before instantiating {@link StubApplication}.
- * All component callbacks are lazily delegated to the original
- * {@link AppComponentFactory} preserved in {@code meta-data}.
+ * mounts and merges them. When {@code className} is
+ * {@link StubApplication}, it resolves the original {@code Application}
+ * from {@code meta-data} (or directly from {@code AndroidManifest.xml}
+ * when {@code ApplicationInfo.metaData} is {@code null}) so the real
+ * {@code Application} is instantiated before any {@code ContentProvider}.
  */
 public final class StubAppComponentFactory extends AppComponentFactory {
 
     static final String META_ORIGINAL_FACTORY = "com.shield.original_app_component_factory";
 
     private volatile ApplicationInfo cachedAppInfo;
+    private volatile Map<String, String> cachedManifestMeta;
     private volatile AppComponentFactory delegate;
     private volatile boolean delegateResolved;
 
@@ -57,14 +62,25 @@ public final class StubAppComponentFactory extends AppComponentFactory {
             String apkPath = aInfo != null ? aInfo.sourceDir : null;
             NativeBridge.mountAndMerge(null, apkPath, cl);
         }
+        String targetClassName = className;
         if (StubApplication.class.getName().equals(className)) {
-            return super.instantiateApplication(cl, className);
+            ApplicationInfo aInfo = cachedAppInfo != null
+                    ? cachedAppInfo
+                    : NativeBridge.resolveApplicationInfoFromActivityThread();
+            cachedAppInfo = aInfo;
+            String origApp = getMetaValue(aInfo, StubApplication.META_ORIGINAL_APP);
+            if (origApp != null && !origApp.isEmpty()
+                    && !StubApplication.class.getName().equals(origApp)) {
+                targetClassName = origApp;
+            } else if (aInfo != null && aInfo.sourceDir != null && !aInfo.sourceDir.isEmpty()) {
+                targetClassName = Application.class.getName();
+            }
         }
         AppComponentFactory orig = getOrLoadDelegate(cl, cachedAppInfo);
         if (orig != null) {
-            return orig.instantiateApplication(cl, className);
+            return orig.instantiateApplication(cl, targetClassName);
         }
-        return super.instantiateApplication(cl, className);
+        return super.instantiateApplication(cl, targetClassName);
     }
 
     @Override
@@ -107,6 +123,30 @@ public final class StubAppComponentFactory extends AppComponentFactory {
         return super.instantiateProvider(cl, className);
     }
 
+    private String getMetaValue(ApplicationInfo aInfo, String key) {
+        if (aInfo == null) {
+            return null;
+        }
+        Bundle meta = aInfo.metaData;
+        if (meta != null) {
+            String value = meta.getString(key);
+            if (value != null) {
+                return value;
+            }
+        }
+        Map<String, String> parsed = cachedManifestMeta;
+        if (parsed == null) {
+            synchronized (this) {
+                parsed = cachedManifestMeta;
+                if (parsed == null) {
+                    parsed = NativeBridge.readManifestMetaData(aInfo.sourceDir);
+                    cachedManifestMeta = parsed;
+                }
+            }
+        }
+        return parsed.get(key);
+    }
+
     private AppComponentFactory getOrLoadDelegate(ClassLoader cl, ApplicationInfo aInfo) {
         if (delegateResolved) {
             return delegate;
@@ -119,8 +159,7 @@ public final class StubAppComponentFactory extends AppComponentFactory {
                 aInfo = NativeBridge.resolveApplicationInfoFromActivityThread();
                 cachedAppInfo = aInfo;
             }
-            Bundle meta = aInfo != null ? aInfo.metaData : null;
-            String origName = meta != null ? meta.getString(META_ORIGINAL_FACTORY) : null;
+            String origName = getMetaValue(aInfo, META_ORIGINAL_FACTORY);
             if (origName != null && !origName.isEmpty() && !StubAppComponentFactory.class.getName().equals(origName)) {
                 try {
                     Class<?> cls = cl.loadClass(origName);
