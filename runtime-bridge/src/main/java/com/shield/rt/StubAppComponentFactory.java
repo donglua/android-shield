@@ -32,10 +32,16 @@ public final class StubAppComponentFactory extends AppComponentFactory {
     private volatile Map<String, String> cachedManifestMeta;
     private volatile AppComponentFactory delegate;
     private volatile boolean delegateResolved;
+    private volatile boolean processSkipped;
 
     @Override
     public ClassLoader instantiateClassLoader(ClassLoader cl, ApplicationInfo aInfo) {
         cachedAppInfo = aInfo;
+        String skipCsv = getMetaValue(aInfo, ProcessFilter.META_SKIP_PROCESSES);
+        if (ProcessFilter.shouldSkipProcess(aInfo, skipCsv)) {
+            processSkipped = true;
+            return cl;
+        }
         String apkPath = aInfo != null ? aInfo.sourceDir : null;
         ClassLoader appLoader = NativeBridge.mountInMemory(apkPath, cl, aInfo);
         AppComponentFactory orig = getOrLoadDelegate(appLoader, aInfo);
@@ -54,11 +60,25 @@ public final class StubAppComponentFactory extends AppComponentFactory {
     @Override
     public Application instantiateApplication(ClassLoader cl, String className)
             throws InstantiationException, IllegalAccessException, ClassNotFoundException {
+        if (processSkipped) {
+            String target = StubApplication.class.getName().equals(className)
+                    ? Application.class.getName()
+                    : className;
+            return super.instantiateApplication(cl, target);
+        }
         if (!NativeBridge.isMounted()) {
             ApplicationInfo aInfo = cachedAppInfo != null
                     ? cachedAppInfo
                     : NativeBridge.resolveApplicationInfoFromActivityThread();
             cachedAppInfo = aInfo;
+            String skipCsv = getMetaValue(aInfo, ProcessFilter.META_SKIP_PROCESSES);
+            if (ProcessFilter.shouldSkipProcess(aInfo, skipCsv)) {
+                processSkipped = true;
+                String target = StubApplication.class.getName().equals(className)
+                        ? Application.class.getName()
+                        : className;
+                return super.instantiateApplication(cl, target);
+            }
             String apkPath = aInfo != null ? aInfo.sourceDir : null;
             NativeBridge.mountAndMerge(null, apkPath, cl);
         }
@@ -139,7 +159,7 @@ public final class StubAppComponentFactory extends AppComponentFactory {
             synchronized (this) {
                 parsed = cachedManifestMeta;
                 if (parsed == null) {
-                    parsed = NativeBridge.readManifestMetaData(aInfo.sourceDir);
+                    parsed = ProcessFilter.readManifestMetaData(aInfo.sourceDir);
                     cachedManifestMeta = parsed;
                 }
             }
@@ -148,6 +168,9 @@ public final class StubAppComponentFactory extends AppComponentFactory {
     }
 
     private AppComponentFactory getOrLoadDelegate(ClassLoader cl, ApplicationInfo aInfo) {
+        if (processSkipped) {
+            return null;
+        }
         if (delegateResolved) {
             return delegate;
         }

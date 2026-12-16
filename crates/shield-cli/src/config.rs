@@ -234,6 +234,9 @@ pub struct Config {
     /// `StubAppComponentFactory` + `StubApplication` full-DEX extraction,
     /// or deprecated `Provider` for legacy `ShieldProvider` mode).
     pub dex_entry_mode: DexEntryMode,
+    /// Process names or `:suffix` entries that skip `shield.dat` DEX
+    /// mounting at startup (in addition to isolated processes).
+    pub dex_skip_processes: Vec<String>,
 }
 
 /// Entry-point strategy for `dexEncrypt`.
@@ -282,6 +285,7 @@ impl Default for Config {
             dex_encrypt_enabled: false,
             dex_encrypt_min_ratio: DEFAULT_DEX_ENCRYPT_MIN_RATIO,
             dex_entry_mode: DexEntryMode::StandaloneShell,
+            dex_skip_processes: Vec::new(),
         }
     }
 }
@@ -643,6 +647,24 @@ impl Config {
                                         ),
                                     )
                                 })?;
+                            }
+                            "skipProcesses" => {
+                                let entries =
+                                    as_list(dex_node, *dex_line, "dexEncrypt.skipProcesses")?;
+                                let mut parsed = Vec::with_capacity(entries.len());
+                                for entry in entries {
+                                    let trimmed = entry.trim();
+                                    if trimmed.is_empty() || trimmed.contains(',') {
+                                        return Err(err(
+                                            *dex_line,
+                                            format!(
+                                                "`dexEncrypt.skipProcesses` entries must be non-empty and not contain `,`, got {entry:?}"
+                                            ),
+                                        ));
+                                    }
+                                    parsed.push(trimmed.to_string());
+                                }
+                                config.dex_skip_processes = parsed;
                             }
                             other => {
                                 return Err(err(
@@ -1075,5 +1097,13 @@ vmp:
                 .unwrap();
         assert_eq!(acf_cfg.dex_entry_mode, DexEntryMode::StandaloneShell);
         assert!(Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: invalid\n").is_err());
+        let skip_cfg = Config::parse(
+            "dexEncrypt:\n  enabled: true\n  skipProcesses:\n    - :push\n    - :webview\n",
+        )
+        .unwrap();
+        assert_eq!(skip_cfg.dex_skip_processes, vec![":push", ":webview"]);
+        assert!(
+            Config::parse("dexEncrypt:\n  enabled: true\n  skipProcesses:\n    - a,b\n").is_err()
+        );
     }
 }

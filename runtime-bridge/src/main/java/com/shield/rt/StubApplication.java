@@ -35,9 +35,13 @@ public final class StubApplication extends Application {
     @Override
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
+        ApplicationInfo info = base.getApplicationInfo();
+        String skipCsv = ProcessFilter.readMetaValue(base, info, ProcessFilter.META_SKIP_PROCESSES);
+        if (ProcessFilter.shouldSkipProcess(info, skipCsv)) {
+            return;
+        }
         ClassLoader activeLoader = base.getClassLoader();
         if (!NativeBridge.isMounted()) {
-            ApplicationInfo info = base.getApplicationInfo();
             String apkPath = info != null ? info.sourceDir : null;
             activeLoader = NativeBridge.mountAndMerge(base, apkPath, activeLoader);
         }

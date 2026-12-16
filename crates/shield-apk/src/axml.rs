@@ -776,6 +776,7 @@ pub fn rewrite_application_entry(
     stub_application: &str,
     original_factory_meta_key: &str,
     original_app_meta_key: &str,
+    extra_meta: &[(&str, &str)],
 ) -> Result<Vec<u8>, crate::error::ApkError> {
     if stub_app_component_factory.is_empty()
         || stub_application.is_empty()
@@ -915,6 +916,12 @@ pub fn rewrite_application_entry(
         .as_ref()
         .map(|_| index_of(original_factory_meta_key));
     let orig_factory_val_idx = orig_factory_name.as_deref().map(&mut index_of);
+    let mut extra_meta_indices: Vec<(u32, u32)> = Vec::with_capacity(extra_meta.len());
+    for &(key, value) in extra_meta {
+        if !key.is_empty() && !value.is_empty() {
+            extra_meta_indices.push((index_of(key), index_of(value)));
+        }
+    }
     let namespace_idx = index_of(ANDROID_NAMESPACE);
     let prefix_idx = if namespace_missing {
         index_of("android")
@@ -1092,6 +1099,27 @@ pub fn rewrite_application_entry(
         meta_chunks.extend_from_slice(&end_element_chunk(meta_data_idx));
     }
     if let (Some(k_idx), Some(v_idx)) = (orig_app_meta_key_idx, orig_app_val_idx) {
+        meta_chunks.extend_from_slice(&start_element_chunk(
+            meta_data_idx,
+            &[
+                InjectAttr {
+                    name: name_idx,
+                    raw: k_idx,
+                    data_type: TYPE_STRING,
+                    data: k_idx,
+                },
+                InjectAttr {
+                    name: value_idx,
+                    raw: v_idx,
+                    data_type: TYPE_STRING,
+                    data: v_idx,
+                },
+            ],
+            namespace_idx,
+        ));
+        meta_chunks.extend_from_slice(&end_element_chunk(meta_data_idx));
+    }
+    for (k_idx, v_idx) in extra_meta_indices {
         meta_chunks.extend_from_slice(&start_element_chunk(
             meta_data_idx,
             &[
@@ -1879,6 +1907,7 @@ mod tests {
             ".MyApp",
             "com.shield.original_app_component_factory",
             "com.shield.original_application",
+            &[("com.shield.skip_processes", ":push,:webview")],
         )
         .unwrap();
         let rewritten = rewrite_application_entry(
@@ -1887,6 +1916,7 @@ mod tests {
             "com.shield.rt.StubApplication",
             "com.shield.original_app_component_factory",
             "com.shield.original_application",
+            &[("com.shield.skip_processes", ":push,:webview")],
         )
         .unwrap();
         let info = manifest_info(&rewritten);
@@ -1909,6 +1939,8 @@ mod tests {
         assert!(strings
             .iter()
             .any(|s| s == "com.shield.original_app_component_factory"));
+        assert!(strings.iter().any(|s| s == "com.shield.skip_processes"));
+        assert!(strings.iter().any(|s| s == ":push,:webview"));
     }
 
     #[test]
@@ -1920,6 +1952,7 @@ mod tests {
             "com.shield.rt.StubApplication",
             "com.shield.original_app_component_factory",
             "com.shield.original_application",
+            &[],
         )
         .unwrap();
         let info = manifest_info(&rewritten);
@@ -1931,6 +1964,6 @@ mod tests {
             info.app_component_factory.as_deref(),
             Some("com.shield.rt.StubAppComponentFactory")
         );
-        assert!(rewrite_application_entry(&[], "a", "b", "c", "d").is_err());
+        assert!(rewrite_application_entry(&[], "a", "b", "c", "d", &[]).is_err());
     }
 }

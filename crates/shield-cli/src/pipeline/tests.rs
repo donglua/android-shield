@@ -2705,3 +2705,35 @@ fn standalone_shell_rejects_bridge_without_stub_classes() {
     let err = protect(&apk, &options).unwrap_err();
     assert!(err.to_string().contains("StubAppComponentFactory"));
 }
+
+#[test]
+fn standalone_shell_writes_skip_processes_metadata() {
+    let config = Config::parse(
+        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  skipProcesses:\n    - :push\n    - :webview\n",
+    )
+    .unwrap();
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let options = ProtectOptions {
+        config: &config,
+        r8_mapping: None,
+        signing_key: &key,
+        bridge_dex: Some(fixture_standalone_bridge_dex()),
+        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+        seed: Some(79),
+    };
+    let apk = write_zip(&[
+        WriteEntry::new(
+            "AndroidManifest.xml",
+            CompressionMethod::Deflated,
+            fixture_manifest_with_application(),
+        ),
+        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+    ])
+    .unwrap();
+    let (signed, _) = protect(&apk, &options).unwrap();
+    let out_ws = ApkWorkspace::load(&signed).unwrap();
+    let manifest = out_ws.entry("AndroidManifest.xml").unwrap().data.clone();
+    let manifest_text = String::from_utf8_lossy(&manifest);
+    assert!(manifest_text.contains("com.shield.skip_processes"));
+    assert!(manifest_text.contains(":push,:webview"));
+}

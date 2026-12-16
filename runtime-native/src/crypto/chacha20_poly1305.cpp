@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <cstring>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace shield::crypto {
 namespace {
 
@@ -100,6 +104,120 @@ void chacha20_block(const std::array<std::uint8_t, kKeySize>& key,
     secure_zero(w, sizeof(w));
 }
 
+#if defined(__aarch64__)
+inline uint32x4_t rotl16_u32(uint32x4_t x) noexcept {
+    return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)));
+}
+
+inline uint32x4_t rotl12_u32(uint32x4_t x) noexcept {
+    return veorq_u32(vshlq_n_u32(x, 12), vshrq_n_u32(x, 20));
+}
+
+inline uint32x4_t rotl8_u32(uint32x4_t x, uint8x16_t tbl) noexcept {
+    return vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(x), tbl));
+}
+
+inline uint32x4_t rotl7_u32(uint32x4_t x) noexcept {
+    return veorq_u32(vshlq_n_u32(x, 7), vshrq_n_u32(x, 25));
+}
+
+#define SHIELD_NEON_QR(a, b, c, d, rot8_tbl)                                    do {                                                                    \
+        (a) = vaddq_u32((a), (b));                                          \
+        (d) = veorq_u32((d), (a));                                          \
+        (d) = rotl16_u32((d));                                              \
+        (c) = vaddq_u32((c), (d));                                          \
+        (b) = veorq_u32((b), (c));                                          \
+        (b) = rotl12_u32((b));                                              \
+        (a) = vaddq_u32((a), (b));                                          \
+        (d) = veorq_u32((d), (a));                                          \
+        (d) = rotl8_u32((d), (rot8_tbl));                                   \
+        (c) = vaddq_u32((c), (d));                                          \
+        (b) = veorq_u32((b), (c));                                          \
+        (b) = rotl7_u32((b));                                               \
+    } while (0)
+
+void chacha20_xor_4blocks_neon(const std::array<std::uint8_t, kKeySize>& key,
+                               std::uint32_t counter,
+                               const std::array<std::uint8_t, kNonceSize>& nonce,
+                               const std::uint8_t* input,
+                               std::uint8_t* output) noexcept {
+    static constexpr std::uint8_t kRot8Table[16] = {
+        3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14,
+    };
+    const uint8x16_t rot8_tbl = vld1q_u8(kRot8Table);
+
+    const uint32x4_t init[16] = {
+        vdupq_n_u32(0x61707865u),
+        vdupq_n_u32(0x3320646eu),
+        vdupq_n_u32(0x79622d32u),
+        vdupq_n_u32(0x6b206574u),
+        vdupq_n_u32(read_u32_le(key.data() + 0)),
+        vdupq_n_u32(read_u32_le(key.data() + 4)),
+        vdupq_n_u32(read_u32_le(key.data() + 8)),
+        vdupq_n_u32(read_u32_le(key.data() + 12)),
+        vdupq_n_u32(read_u32_le(key.data() + 16)),
+        vdupq_n_u32(read_u32_le(key.data() + 20)),
+        vdupq_n_u32(read_u32_le(key.data() + 24)),
+        vdupq_n_u32(read_u32_le(key.data() + 28)),
+        uint32x4_t{counter, counter + 1u, counter + 2u, counter + 3u},
+        vdupq_n_u32(read_u32_le(nonce.data() + 0)),
+        vdupq_n_u32(read_u32_le(nonce.data() + 4)),
+        vdupq_n_u32(read_u32_le(nonce.data() + 8)),
+    };
+
+    uint32x4_t w[16];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = init[i];
+    }
+
+    for (int i = 0; i < 10; ++i) {
+        SHIELD_NEON_QR(w[0], w[4], w[8], w[12], rot8_tbl);
+        SHIELD_NEON_QR(w[1], w[5], w[9], w[13], rot8_tbl);
+        SHIELD_NEON_QR(w[2], w[6], w[10], w[14], rot8_tbl);
+        SHIELD_NEON_QR(w[3], w[7], w[11], w[15], rot8_tbl);
+        SHIELD_NEON_QR(w[0], w[5], w[10], w[15], rot8_tbl);
+        SHIELD_NEON_QR(w[1], w[6], w[11], w[12], rot8_tbl);
+        SHIELD_NEON_QR(w[2], w[7], w[8], w[13], rot8_tbl);
+        SHIELD_NEON_QR(w[3], w[4], w[9], w[14], rot8_tbl);
+    }
+
+    for (int i = 0; i < 16; ++i) {
+        w[i] = vaddq_u32(w[i], init[i]);
+    }
+
+    for (int g = 0; g < 4; ++g) {
+        const uint32x4_t r0 = w[4 * g + 0];
+        const uint32x4_t r1 = w[4 * g + 1];
+        const uint32x4_t r2 = w[4 * g + 2];
+        const uint32x4_t r3 = w[4 * g + 3];
+
+        const uint32x4_t t0 = vtrn1q_u32(r0, r1);
+        const uint32x4_t t1 = vtrn2q_u32(r0, r1);
+        const uint32x4_t t2 = vtrn1q_u32(r2, r3);
+        const uint32x4_t t3 = vtrn2q_u32(r2, r3);
+
+        const uint8x16_t k0 = vreinterpretq_u8_u64(
+            vzip1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+        const uint8x16_t k1 = vreinterpretq_u8_u64(
+            vzip1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+        const uint8x16_t k2 = vreinterpretq_u8_u64(
+            vzip2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+        const uint8x16_t k3 = vreinterpretq_u8_u64(
+            vzip2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+
+        const std::size_t col = static_cast<std::size_t>(g) * 16;
+        vst1q_u8(output + 0 * 64 + col, veorq_u8(vld1q_u8(input + 0 * 64 + col), k0));
+        vst1q_u8(output + 1 * 64 + col, veorq_u8(vld1q_u8(input + 1 * 64 + col), k1));
+        vst1q_u8(output + 2 * 64 + col, veorq_u8(vld1q_u8(input + 2 * 64 + col), k2));
+        vst1q_u8(output + 3 * 64 + col, veorq_u8(vld1q_u8(input + 3 * 64 + col), k3));
+    }
+
+    secure_zero(w, sizeof(w));
+}
+
+#undef SHIELD_NEON_QR
+#endif
+
 void chacha20_xor_stream(const std::array<std::uint8_t, kKeySize>& key,
                          std::uint32_t initial_counter,
                          const std::array<std::uint8_t, kNonceSize>& nonce,
@@ -110,6 +228,13 @@ void chacha20_xor_stream(const std::array<std::uint8_t, kKeySize>& key,
     std::array<std::uint8_t, 64> block{};
     std::uint32_t counter = initial_counter;
     std::size_t offset = 0;
+#if defined(__aarch64__)
+    while (offset + 256 <= len) {
+        chacha20_xor_4blocks_neon(key, counter, nonce, input + offset, output.data() + offset);
+        offset += 256;
+        counter += 4;
+    }
+#endif
     while (offset < len) {
         chacha20_block(key, counter, nonce, block);
         const std::size_t chunk = std::min<std::size_t>(64, len - offset);

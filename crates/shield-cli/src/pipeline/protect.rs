@@ -1243,12 +1243,19 @@ impl<'a> ProtectContext<'a> {
                 .data
                 .clone();
             if config.dex_entry_mode == DexEntryMode::StandaloneShell {
+                let skip_joined = config.dex_skip_processes.join(",");
+                let extra_meta: Vec<(&str, &str)> = if skip_joined.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![("com.shield.skip_processes", skip_joined.as_str())]
+                };
                 let rewritten = rewrite_application_entry(
                     &manifest_bytes,
                     isa::bridge::STUB_FACTORY_CLASS_NAME,
                     isa::bridge::STUB_APPLICATION_CLASS_NAME,
                     isa::bridge::META_ORIGINAL_FACTORY,
                     isa::bridge::META_ORIGINAL_APPLICATION,
+                    &extra_meta,
                 )
                 .map_err(|e| message(format!("standalone shell manifest rewrite failed: {e}")))?;
                 workspace.replace_entry("AndroidManifest.xml", rewritten)?;
