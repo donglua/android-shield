@@ -1,4 +1,3 @@
-
 use super::crypto::{derive_payload_key, vmp_section};
 use super::dex_encrypt::check_dex_encrypt_startup_classes;
 use super::*;
@@ -1695,6 +1694,13 @@ fn dex_encrypt_config() -> Config {
         .unwrap()
 }
 
+fn dex_encrypt_config_with_min_ratio(min_ratio: f64) -> Config {
+    Config::parse(&format!(
+        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  minRatio: {min_ratio}\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+    ))
+    .unwrap()
+}
+
 #[test]
 fn dex_encrypt_extracts_secondary_dex_and_injects_provider() {
     let config = dex_encrypt_config();
@@ -1861,7 +1867,7 @@ fn dex_encrypt_requires_bridge_provider_and_native() {
 
 #[test]
 fn dex_encrypt_exempts_startup_dex_and_extracts_the_rest() {
-    let config = dex_encrypt_config();
+    let config = dex_encrypt_config_with_min_ratio(0.2);
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
@@ -1954,7 +1960,7 @@ fn dex_encrypt_exempts_startup_dex_and_extracts_the_rest() {
 
 #[test]
 fn dex_encrypt_exempts_parent_chain_and_renumbers_contiguously() {
-    let config = dex_encrypt_config();
+    let config = dex_encrypt_config_with_min_ratio(0.2);
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
@@ -2049,7 +2055,7 @@ fn dex_encrypt_startup_closure_is_transitive() {
     // (classes4): the whole closure is exempt, classes5 is
     // extracted. Regression for launch-time
     // NoClassDefFoundError on referenced startup types.
-    let config = dex_encrypt_config();
+    let config = dex_encrypt_config_with_min_ratio(0.2);
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
@@ -2122,7 +2128,7 @@ fn dex_encrypt_parent_clinit_refs_exempt() {
     // BaseApp.<clinit> runs before the decrypting
     // provider: Util's DEX must be exempt, while an
     // unrelated DEX (classes5) is still extracted.
-    let config = dex_encrypt_config();
+    let config = dex_encrypt_config_with_min_ratio(0.2);
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
@@ -2226,7 +2232,7 @@ fn dex_encrypt_on_create_refs_do_not_exempt() {
     // not exempt their DEX; attachBaseContext references
     // still do. Regression for closure diffusion exempting
     // every secondary DEX on real apps.
-    let config = dex_encrypt_config();
+    let config = dex_encrypt_config_with_min_ratio(0.2);
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
@@ -2397,7 +2403,7 @@ fn dex_encrypt_tied_provider_on_create_and_attach_info_refs_exempt() {
 }
 
 #[test]
-fn dex_encrypt_single_dex_warns_and_extracts_nothing() {
+fn dex_encrypt_single_dex_fails_with_clear_error() {
     let config = dex_encrypt_config();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let apk = write_zip(&[
@@ -2417,17 +2423,88 @@ fn dex_encrypt_single_dex_warns_and_extracts_nothing() {
         native_libraries: Vec::new(),
         seed: Some(3),
     };
+    let err = protect(&apk, &options).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("no secondary DEX"),
+        "expected single-DEX gate error, got: {msg}"
+    );
+}
+
+#[test]
+fn dex_encrypt_low_extraction_ratio_fails_with_audit() {
+    let config = dex_encrypt_config_with_min_ratio(0.8);
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let options = ProtectOptions {
+        config: &config,
+        r8_mapping: None,
+        signing_key: &key,
+        bridge_dex: Some(fixture_bridge_dex()),
+        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+        seed: Some(21),
+    };
+    let apk = write_zip(&[
+        WriteEntry::new(
+            "AndroidManifest.xml",
+            CompressionMethod::Deflated,
+            fixture_manifest_with_application_name(Some(".App")),
+        ),
+        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+        WriteEntry::new(
+            "classes2.dex",
+            CompressionMethod::Deflated,
+            fixture_dex_with_descriptor("Lcom/example/App;"),
+        ),
+        WriteEntry::new("classes3.dex", CompressionMethod::Deflated, fixture_dex()),
+    ])
+    .unwrap();
+    let err = protect(&apk, &options).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("below required threshold 80.0%"),
+        "expected ratio gate error, got: {msg}"
+    );
+    assert!(
+        msg.contains("exempted classes2.dex path:"),
+        "expected exempted path in audit, got: {msg}"
+    );
+    assert!(
+        msg.contains("truncated_frontier:"),
+        "expected truncated_frontier in audit, got: {msg}"
+    );
+}
+
+#[test]
+fn dex_encrypt_passes_when_ratio_meets_threshold() {
+    let config = dex_encrypt_config_with_min_ratio(0.4);
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let options = ProtectOptions {
+        config: &config,
+        r8_mapping: None,
+        signing_key: &key,
+        bridge_dex: Some(fixture_bridge_dex()),
+        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+        seed: Some(22),
+    };
+    let apk = write_zip(&[
+        WriteEntry::new(
+            "AndroidManifest.xml",
+            CompressionMethod::Deflated,
+            fixture_manifest_with_application_name(Some(".App")),
+        ),
+        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+        WriteEntry::new(
+            "classes2.dex",
+            CompressionMethod::Deflated,
+            fixture_dex_with_descriptor("Lcom/example/App;"),
+        ),
+        WriteEntry::new("classes3.dex", CompressionMethod::Deflated, fixture_dex()),
+    ])
+    .unwrap();
     let (_signed, report) = protect(&apk, &options).unwrap();
     assert!(report.dex_encrypt.enabled);
-    assert!(report.dex_encrypt.extracted.is_empty());
-    assert!(report.dex_encrypt.provider_authority.is_none());
-    assert!(report
-        .warnings
-        .iter()
-        .any(|w| w.contains("nothing was extracted")));
-    assert_eq!(report.coverage.extracted_methods, 0);
-    assert_eq!(report.coverage.plaintext_methods, 0);
-    assert_eq!(report.coverage.protected_methods, 2);
+    assert_eq!(report.dex_encrypt.extracted.len(), 1);
+    assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes3.dex");
 }
 
 #[test]

@@ -154,11 +154,13 @@ impl<'a> ProtectContext<'a> {
         let mut dex_encrypt_frontier: Vec<String> = Vec::new();
         if config.dex_encrypt_enabled {
             if secondary_dex_names.is_empty() {
-                input_warnings.push(
+                return Err(message(
                     "dexEncrypt is enabled but the APK has no secondary DEX \
-                 (classes2.dex or higher); nothing was extracted"
+                 (classes2.dex or higher); nothing can be encrypted without \
+                 an AppComponentFactory primary-DEX shell—disable dexEncrypt \
+                 or split code into secondary DEX files"
                         .to_string(),
-                );
+                ));
             } else {
                 // Extraction removes code from the APK, so the pieces
                 // that bring it back at startup are hard requirements,
@@ -234,6 +236,60 @@ impl<'a> ProtectContext<'a> {
                      be encrypted; disable dexEncrypt or move startup \
                      classes out of the secondary DEX files\n\
                      dexEncrypt audit (encryption_rate_percent: 0.00):",
+                    );
+                    for warning in input_warnings
+                        .iter()
+                        .filter(|warning| warning.starts_with("dexEncrypt:"))
+                    {
+                        audit.push_str(&format!("\n  {warning}"));
+                    }
+                    for exempted in &dex_encrypt_exempted {
+                        audit.push_str(&format!(
+                            "\n  exempted {} path: {}",
+                            exempted.dex_entry, exempted.path
+                        ));
+                    }
+                    audit.push_str(&format!(
+                        "\n  truncated_frontier: [{}]",
+                        dex_encrypt_frontier.join(", ")
+                    ));
+                    return Err(message(audit));
+                }
+                // Extraction ratio gate: fail instead of silently shipping
+                // mostly plaintext secondary DEXes when startup closure
+                // exemptions eat up too much of the payload.
+                let mut total_secondary_bytes: u64 = 0;
+                let mut extracted_secondary_bytes: u64 = 0;
+                for name in &secondary_dex_names {
+                    let size = workspace
+                        .entry(name)
+                        .map(|entry| entry.data.len() as u64)
+                        .unwrap_or(0);
+                    total_secondary_bytes += size;
+                    let is_exempted = dex_encrypt_exempted
+                        .iter()
+                        .any(|exempted| &exempted.dex_entry == name);
+                    if !is_exempted {
+                        extracted_secondary_bytes += size;
+                    }
+                }
+                let extraction_ratio = if total_secondary_bytes == 0 {
+                    0.0
+                } else {
+                    extracted_secondary_bytes as f64 / total_secondary_bytes as f64
+                };
+                if extraction_ratio + 1e-9 < config.dex_encrypt_min_ratio {
+                    let mut audit = format!(
+                        "dexEncrypt: secondary DEX extraction ratio {:.1}% ({} / {} bytes) \
+                         is below required threshold {:.1}% (dexEncrypt.minRatio); \
+                         move startup classes out of secondary DEX files or lower \
+                         dexEncrypt.minRatio\n\
+                         dexEncrypt audit (encryption_rate_percent: {:.2}):",
+                        extraction_ratio * 100.0,
+                        extracted_secondary_bytes,
+                        total_secondary_bytes,
+                        config.dex_encrypt_min_ratio * 100.0,
+                        extraction_ratio * 100.0,
                     );
                     for warning in input_warnings
                         .iter()

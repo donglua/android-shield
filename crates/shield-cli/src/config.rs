@@ -205,7 +205,7 @@ pub struct EffectiveRules {
 }
 
 /// Parsed protection configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// `fast` is the only implemented mode; `hardened` is rejected
     /// at parse time until its backend lands.
@@ -224,7 +224,14 @@ pub struct Config {
     /// encrypted SHLD sections and remove them from the APK.
     /// Default off; the primary DEX always stays in place.
     pub dex_encrypt_enabled: bool,
+    /// Minimum fraction (`0.0..=1.0`) of secondary DEX bytes
+    /// (`classes2.dex` and up) that must be extracted & encrypted
+    /// when `dexEncrypt` is enabled (default `0.5`).
+    pub dex_encrypt_min_ratio: f64,
 }
+
+/// Default minimum secondary-DEX byte extraction ratio for `dexEncrypt`.
+pub const DEFAULT_DEX_ENCRYPT_MIN_RATIO: f64 = 0.5;
 
 impl Default for Config {
     fn default() -> Self {
@@ -238,6 +245,7 @@ impl Default for Config {
             skip_unsupported: true,
             optimize: OptimizeLevel::Off,
             dex_encrypt_enabled: false,
+            dex_encrypt_min_ratio: DEFAULT_DEX_ENCRYPT_MIN_RATIO,
         }
     }
 }
@@ -502,6 +510,17 @@ fn as_bool(node: &Node, line: usize, what: &str) -> Result<bool, ConfigError> {
     }
 }
 
+fn as_f64(node: &Node, line: usize, what: &str) -> Result<f64, ConfigError> {
+    let raw = as_scalar(node, line, what)?;
+    let value: f64 = raw
+        .parse()
+        .map_err(|_| err(line, format!("`{what}` must be a number, got {raw:?}")))?;
+    if !value.is_finite() {
+        return Err(err(line, format!("`{what}` must be finite, got {raw:?}")));
+    }
+    Ok(value)
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let lines = lex(text)?;
@@ -565,6 +584,18 @@ impl Config {
                             "enabled" => {
                                 config.dex_encrypt_enabled =
                                     as_bool(dex_node, *dex_line, "dexEncrypt.enabled")?;
+                            }
+                            "minRatio" => {
+                                let ratio = as_f64(dex_node, *dex_line, "dexEncrypt.minRatio")?;
+                                if !(0.0..=1.0).contains(&ratio) {
+                                    return Err(err(
+                                        *dex_line,
+                                        format!(
+                                            "`dexEncrypt.minRatio` must be between 0.0 and 1.0, got {ratio}"
+                                        ),
+                                    ));
+                                }
+                                config.dex_encrypt_min_ratio = ratio;
                             }
                             other => {
                                 return Err(err(
@@ -971,5 +1002,16 @@ vmp:
         assert!(Config::parse("dexEncrypt:\n  enabled: yes\n").is_err());
         assert!(Config::parse("dexEncrypt: true\n").is_err());
         assert!(Config::parse("dexEncrypt:\n  enabled: true\n  enabled: false\n").is_err());
+        assert!(
+            (Config::default().dex_encrypt_min_ratio - DEFAULT_DEX_ENCRYPT_MIN_RATIO).abs() < 1e-9
+        );
+        let custom = Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 0.75\n").unwrap();
+        assert!((custom.dex_encrypt_min_ratio - 0.75).abs() < 1e-9);
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 0\n").is_ok());
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 1\n").is_ok());
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: -0.1\n").is_err());
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 1.5\n").is_err());
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: NaN\n").is_err());
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: abc\n").is_err());
     }
 }
