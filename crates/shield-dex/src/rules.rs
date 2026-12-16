@@ -103,6 +103,10 @@ pub fn check_eligibility(
 /// `ACC_SYNTHETIC` access flag; class-level annotation rules do not
 /// cover synthetic methods (§4.1).
 pub const ACC_SYNTHETIC: u32 = 0x1000;
+/// `ACC_BRIDGE` method access flag: compiler-generated forwarder
+/// carrying the erased supertype signature of a generic or
+/// covariant override.
+pub const ACC_BRIDGE: u32 = 0x0040;
 /// `ACC_INTERFACE` class access flag.
 pub const ACC_INTERFACE: u32 = 0x0200;
 
@@ -1500,6 +1504,136 @@ fn reference_closure_stops_at(class_name: &str) -> bool {
         || is_runtime_class_name(class_name)
 }
 
+/// Split a parameter descriptor list (`(ILjava/lang/String;)`)
+/// into individual type descriptors.
+fn split_param_descriptors(params: &str) -> Vec<String> {
+    let inner = params.trim_start_matches('(').trim_end_matches(')');
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while !rest.is_empty() {
+        let mut end = 0;
+        while rest[end..].starts_with('[') {
+            end += 1;
+        }
+        if rest[end..].starts_with('L') {
+            match rest[end..].find(';') {
+                Some(pos) => end += pos + 1,
+                None => break,
+            }
+        } else {
+            end += 1;
+        }
+        out.push(rest[..end].to_string());
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn is_reference_descriptor(descriptor: &str) -> bool {
+    descriptor.starts_with('L') || descriptor.starts_with('[')
+}
+
+/// Distinctive framework-callback override shapes whose method
+/// name alone identifies the callback family, with the holder /
+/// state parameter left as any reference type so generic
+/// parameter specialization (`Adapter<MyHolder>` bind methods)
+/// matches whether or not a bridge method survives. Names here
+/// are framework-specific; a same-named business method with a
+/// different shape does not match.
+fn hot_override_shape(method_name: &str, params: &str, return_type: &str) -> bool {
+    let ps = split_param_descriptors(params);
+    let reference = |i: usize| ps.get(i).is_some_and(|d| is_reference_descriptor(d));
+    match method_name {
+        // RecyclerView.Adapter callbacks.
+        "onBindViewHolder" => {
+            return_type == "V"
+                && ((ps.len() == 2 && reference(0) && ps[1] == "I")
+                    || (ps.len() == 3
+                        && reference(0)
+                        && ps[1] == "I"
+                        && ps[2] == "Ljava/util/List;"))
+        }
+        "onCreateViewHolder" => {
+            ps.len() == 2
+                && ps[0] == "Landroid/view/ViewGroup;"
+                && ps[1] == "I"
+                && is_reference_descriptor(return_type)
+        }
+        "onViewRecycled" | "onViewAttachedToWindow" | "onViewDetachedFromWindow" => {
+            ps.len() == 1 && reference(0) && return_type == "V"
+        }
+        "onFailedToRecycleView" => ps.len() == 1 && reference(0) && return_type == "Z",
+        // RecyclerView.LayoutManager callbacks.
+        "onLayoutChildren" => ps.len() == 2 && reference(0) && reference(1) && return_type == "V",
+        "canScrollVertically" | "canScrollHorizontally" => ps.is_empty() && return_type == "Z",
+        "scrollVerticallyBy" | "scrollHorizontallyBy" => {
+            ps.len() == 3 && ps[0] == "I" && reference(1) && reference(2) && return_type == "I"
+        }
+        "supportsPredictiveItemAnimations" => ps.is_empty() && return_type == "Z",
+        // RecyclerView.ItemDecoration callbacks.
+        "onDrawOver" => {
+            ps.len() == 3
+                && ps[0] == "Landroid/graphics/Canvas;"
+                && reference(1)
+                && reference(2)
+                && return_type == "V"
+        }
+        "getItemOffsets" => {
+            ps.len() == 4
+                && ps[0] == "Landroid/graphics/Rect;"
+                && ps[1] == "Landroid/view/View;"
+                && reference(2)
+                && reference(3)
+                && return_type == "V"
+        }
+        _ => false,
+    }
+}
+
+/// Adapter count/id callbacks are too generic to identify a
+/// class alone; they count as overrides only beside a
+/// distinctive adapter callback in the same class.
+fn adapter_auxiliary_shape(method_name: &str, params: &str, return_type: &str) -> bool {
+    matches!(
+        (method_name, params, return_type),
+        ("getItemCount", "()", "I")
+            | ("getItemViewType", "(I)", "I")
+            | ("getItemId", "(I)", "J")
+            | ("getItem", "(I)", "Ljava/lang/Object;")
+            | ("getCount", "()", "I")
+    )
+}
+
+/// Specialized/covariant variant of a listed framework
+/// signature: same name and parameter count, each parameter
+/// either exact or a reference type where the framework
+/// signature has a reference type (generic parameter
+/// specialization), return exact or reference-for-reference
+/// (covariant return). Only applied inside classes already
+/// recognised as View / Fragment / Activity subclasses, where
+/// the inheritance evidence carries the identification.
+fn signature_matches_specialized(
+    signatures: &[HotSignature],
+    method_name: &str,
+    params: &str,
+    return_type: &str,
+) -> bool {
+    let actual = split_param_descriptors(params);
+    signatures.iter().any(|(name, p, r)| {
+        if *name != method_name {
+            return false;
+        }
+        let expected = split_param_descriptors(p);
+        expected.len() == actual.len()
+            && expected
+                .iter()
+                .zip(&actual)
+                .all(|(e, a)| e == a || (is_reference_descriptor(e) && is_reference_descriptor(a)))
+            && (*r == return_type
+                || (is_reference_descriptor(r) && is_reference_descriptor(return_type)))
+    })
+}
+
 /// Built-in hot-path exclusion index, unconditional like the
 /// AndroidX / Compose / Flutter layers: framework-invoked
 /// measure / layout / draw, page-populate, bind, and lifecycle
@@ -1529,6 +1663,16 @@ pub struct HotPathExcludeIndex {
     view_classes: std::collections::HashSet<String>,
     fragment_classes: std::collections::HashSet<String>,
     activity_classes: std::collections::HashSet<String>,
+    /// Method-level framework-callback overrides
+    /// `(class, name, params, return)` in DEX names: distinctive
+    /// adapter / layout-manager callback shapes (including
+    /// generic-specialized real methods), bridge forwarders of
+    /// hot callbacks together with their targets, and
+    /// specialized/covariant variants of listed entry points
+    /// inside recognised View / Fragment / Activity subclasses.
+    /// Method granularity keeps business methods of the same
+    /// class selectable.
+    override_methods: std::collections::HashSet<(String, String, String, String)>,
 }
 
 impl HotPathExcludeIndex {
@@ -1541,9 +1685,11 @@ impl HotPathExcludeIndex {
             view_classes: closure_from_parents(&parents, VIEW_ROOT_TYPES, r8),
             fragment_classes: closure_from_parents(&parents, FRAGMENT_ROOT_TYPES, r8),
             activity_classes: closure_from_parents(&parents, ACTIVITY_ROOT_TYPES, r8),
+            override_methods: std::collections::HashSet::new(),
         };
         index.add_signature_detected_classes(dexes);
         index.add_solver_reference_closure(dexes, r8);
+        index.add_override_methods(dexes, &parents);
         index
     }
 
@@ -1807,6 +1953,182 @@ impl HotPathExcludeIndex {
         }
     }
 
+    /// Collect method-level hot-callback overrides. A method
+    /// qualifies when it is a distinctive adapter /
+    /// layout-manager callback shape, a specialized or
+    /// covariant variant of a listed entry point inside a
+    /// recognised View / Fragment / Activity subclass, or a
+    /// bridge forwarder of such a callback — in which case the
+    /// same-named method it forwards to (the generic-specialized
+    /// or covariant real method) is collected with it.
+    /// `static` / `private` / constructor methods never override
+    /// and are never collected. Where the inheritance chain is
+    /// unreachable (open world) and no distinctive shape or
+    /// bridge evidence exists, nothing is guessed.
+    fn add_override_methods(
+        &mut self,
+        dexes: &[&DexFile],
+        parents: &std::collections::HashMap<String, Vec<String>>,
+    ) {
+        // Ancestor names of a class, iterative with a visited
+        // set, for bridge-target owner checks.
+        let ancestors_of = |class_name: &str| -> std::collections::HashSet<String> {
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![class_name.to_string()];
+            while let Some(name) = stack.pop() {
+                if let Some(parent_list) = parents.get(&name) {
+                    for parent in parent_list {
+                        if seen.insert(parent.clone()) {
+                            stack.push(parent.clone());
+                        }
+                    }
+                }
+            }
+            seen
+        };
+        for dex in dexes {
+            for (class_def_index, class_def) in dex.class_defs.iter().enumerate() {
+                let Some(Some(data)) = dex.class_data.get(class_def_index) else {
+                    continue;
+                };
+                let Some(desc) = dex.type_descriptor(class_def.class_idx) else {
+                    continue;
+                };
+                let class_name = normalize_class_name(desc);
+                let in_view = self.view_classes.contains(&class_name);
+                let in_fragment = self.fragment_classes.contains(&class_name);
+                let in_activity = self.activity_classes.contains(&class_name);
+                // Resolve every defined method once:
+                // (name, params, return, access_flags, code).
+                let mut methods: Vec<(
+                    String,
+                    String,
+                    String,
+                    u32,
+                    Option<&crate::model::CodeItem>,
+                )> = Vec::new();
+                for method in data.direct_methods.iter().chain(&data.virtual_methods) {
+                    let Some(method_id) = dex.methods.get(method.method_idx as usize) else {
+                        continue;
+                    };
+                    let Some(method_name) = dex.string(method_id.name_idx) else {
+                        continue;
+                    };
+                    let Some((params, return_type)) =
+                        proto_signature(dex, u32::from(method_id.proto_idx))
+                    else {
+                        continue;
+                    };
+                    methods.push((
+                        method_name.to_string(),
+                        params,
+                        return_type,
+                        method.access_flags,
+                        method.code.as_ref(),
+                    ));
+                }
+                let has_adapter_callback = methods.iter().any(|(name, params, ret, flags, _)| {
+                    flags & 0x000a == 0 && hot_override_shape(name, params, ret)
+                });
+                let is_hot = |name: &str, params: &str, ret: &str| -> bool {
+                    hot_override_shape(name, params, ret)
+                        || (has_adapter_callback && adapter_auxiliary_shape(name, params, ret))
+                        || (in_view
+                            && signature_matches_specialized(VIEW_HOT_METHODS, name, params, ret))
+                        || (in_fragment
+                            && signature_matches_specialized(
+                                FRAGMENT_HOT_METHODS,
+                                name,
+                                params,
+                                ret,
+                            ))
+                        || (in_activity
+                            && signature_matches_specialized(
+                                ACTIVITY_HOT_METHODS,
+                                name,
+                                params,
+                                ret,
+                            ))
+                };
+                let mut ancestors: Option<std::collections::HashSet<String>> = None;
+                for (name, params, ret, flags, code) in &methods {
+                    // ACC_PRIVATE | ACC_STATIC, constructors:
+                    // never virtual overrides.
+                    if flags & 0x000a != 0 || name == "<init>" || name == "<clinit>" {
+                        continue;
+                    }
+                    if is_hot(name, params, ret) {
+                        self.override_methods.insert((
+                            class_name.clone(),
+                            name.clone(),
+                            params.clone(),
+                            ret.clone(),
+                        ));
+                    }
+                    // Bridge forwarder of a hot callback: trace
+                    // same-named invoke targets owned by this
+                    // class or an ancestor and collect the real
+                    // (specialized/covariant) method with it,
+                    // even when its own shape is not recognised.
+                    if flags & ACC_BRIDGE == 0 || !is_hot(name, params, ret) {
+                        continue;
+                    }
+                    let Some(code) = code else { continue };
+                    let Ok(insns) = opcode::scan(&code.insns) else {
+                        continue;
+                    };
+                    for insn in insns {
+                        if insn.payload.is_some() {
+                            continue;
+                        }
+                        let Ok(operands) = opcode::index_operands(&code.insns, insn.pc) else {
+                            continue;
+                        };
+                        for (kind, index) in operands {
+                            if kind != opcode::IndexKind::Method {
+                                continue;
+                            }
+                            let Some(target_id) = dex.methods.get(index as usize) else {
+                                continue;
+                            };
+                            let Some(target_name) = dex.string(target_id.name_idx) else {
+                                continue;
+                            };
+                            if target_name != name {
+                                continue;
+                            }
+                            let Some(owner_desc) =
+                                dex.type_descriptor(u32::from(target_id.class_idx))
+                            else {
+                                continue;
+                            };
+                            let owner = normalize_class_name(owner_desc);
+                            if owner != class_name {
+                                let set =
+                                    ancestors.get_or_insert_with(|| ancestors_of(&class_name));
+                                if !set.contains(&owner) {
+                                    continue;
+                                }
+                            }
+                            let Some((t_params, t_ret)) =
+                                proto_signature(dex, u32::from(target_id.proto_idx))
+                            else {
+                                continue;
+                            };
+                            // Key by the defining class when the
+                            // target is declared here; an
+                            // inherited real method is keyed by
+                            // its owner so selection in that
+                            // class matches too.
+                            self.override_methods
+                                .insert((owner, name.clone(), t_params, t_ret));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// True if the class is a renamed ConstraintLayout solver
     /// internal (whole-class exclusion, framework bucket).
     pub fn is_solver_class(&self, class_name: &str, original_class_name: Option<&str>) -> bool {
@@ -1836,6 +2158,14 @@ impl HotPathExcludeIndex {
             || in_closure(&self.adapter_classes, class_name)
             || original_class_name.is_some_and(|orig| in_closure(&self.adapter_classes, orig))
         {
+            return true;
+        }
+        if self.override_methods.contains(&(
+            normalize_class_name(class_name),
+            method_name.to_string(),
+            params.to_string(),
+            return_type.to_string(),
+        )) {
             return true;
         }
         let in_set = |set: &std::collections::HashSet<String>| {
@@ -3699,6 +4029,10 @@ com.example.Unrenamed -> com.example.Unrenamed:
         /// (`new-instance` / `invoke-virtual` operands).
         code_types: Vec<&'static str>,
         code_methods: Vec<(&'static str, &'static str)>,
+        /// Invoke targets with explicit proto:
+        /// `(owner, name, params, return)`.
+        code_method_protos: Vec<(&'static str, &'static str, &'static str, &'static str)>,
+        access_flags: u32,
     }
 
     fn syn_method(
@@ -3712,6 +4046,8 @@ com.example.Unrenamed -> com.example.Unrenamed:
             return_type,
             code_types: Vec::new(),
             code_methods: Vec::new(),
+            code_method_protos: Vec::new(),
+            access_flags: 0x1,
         }
     }
 
@@ -3803,6 +4139,13 @@ com.example.Unrenamed -> com.example.Unrenamed:
                 }
                 for (owner, _) in &method.code_methods {
                     collect(owner, &mut descriptors);
+                }
+                for (owner, _, params, return_type) in &method.code_method_protos {
+                    collect(owner, &mut descriptors);
+                    collect(return_type, &mut descriptors);
+                    for param in split_params(params) {
+                        collect(&param, &mut descriptors);
+                    }
                 }
             }
         }
@@ -3920,10 +4263,39 @@ com.example.Unrenamed -> com.example.Unrenamed:
                     insns.push(owner_method_idx as u16);
                     insns.push(0x0000);
                 }
+                for (owner, name, params, return_type) in &method.code_method_protos {
+                    let owner_proto = proto_for(
+                        params,
+                        return_type,
+                        &mut protos,
+                        &mut proto_ids,
+                        &type_ids,
+                        &mut strings,
+                        &mut string_ids,
+                    );
+                    let owner_name_idx = intern_string(&mut strings, &mut string_ids, name);
+                    let owner_key = (
+                        owner.to_string(),
+                        name.to_string(),
+                        params.to_string(),
+                        return_type.to_string(),
+                    );
+                    let owner_method_idx = *method_ids.entry(owner_key).or_insert_with(|| {
+                        methods.push(MethodId {
+                            class_idx: type_ids[*owner] as u16,
+                            proto_idx: owner_proto as u16,
+                            name_idx: owner_name_idx,
+                        });
+                        (methods.len() - 1) as u32
+                    });
+                    insns.push(0x106e); // invoke-virtual {v0}, method
+                    insns.push(owner_method_idx as u16);
+                    insns.push(0x0000);
+                }
                 insns.push(0x000e); // return-void
                 encoded_methods.push(EncodedMethod {
                     method_idx,
-                    access_flags: 0x1,
+                    access_flags: method.access_flags,
                     code_off: 0,
                     code: Some(code(1, insns)),
                 });
@@ -4430,5 +4802,97 @@ com.example.Unrenamed -> com.example.Unrenamed:
         assert_eq!(outcome.selected[0].class_name, "com.example.Business");
         // Framework bucket counts the whole compose lambda class.
         assert_eq!(outcome.framework_methods, 2);
+    }
+
+    #[test]
+    fn hotpath_overrides_bridge_and_generic_specialization() {
+        // A RecyclerView adapter whose supertype chain was
+        // renamed past recognition and which lacks the full
+        // create+bind+count signature combination, so the
+        // whole-class adapter layer does not claim it. Generic
+        // erasure splits the bind callback in two: the bridge
+        // carries the erased base signature and forwards to the
+        // real method whose holder parameter is specialized.
+        // Both must stay plain; business methods in the same
+        // class stay selectable. A second adapter without a
+        // bridge (R8 eliminated it) is recognised by the
+        // specialized signature shape alone.
+        let dex = synthetic_dex(vec![
+            syn_class(
+                "Lcom/example/MyAdapter;",
+                Some("Lx/y;"),
+                vec![
+                    syn_method("onBindViewHolder", "(Lcom/example/MyHolder;I)", "V"),
+                    SyntheticMethod {
+                        access_flags: 0x1 | 0x0040 | ACC_SYNTHETIC,
+                        code_method_protos: vec![(
+                            "Lcom/example/MyAdapter;",
+                            "onBindViewHolder",
+                            "(Lcom/example/MyHolder;I)",
+                            "V",
+                        )],
+                        ..syn_method(
+                            "onBindViewHolder",
+                            "(Landroidx/recyclerview/widget/RecyclerView$ViewHolder;I)",
+                            "V",
+                        )
+                    },
+                    syn_method("calcSign", "([B)", "[B"),
+                ],
+            ),
+            syn_class(
+                "Lcom/example/NoBridgeAdapter;",
+                Some("Lx/y;"),
+                vec![
+                    syn_method(
+                        "onBindViewHolder",
+                        "(Lcom/example/MyHolder;ILjava/util/List;)",
+                        "V",
+                    ),
+                    syn_method(
+                        "onCreateViewHolder",
+                        "(Landroid/view/ViewGroup;I)",
+                        "Lcom/example/MyHolder;",
+                    ),
+                    syn_method("business", "()", "V"),
+                ],
+            ),
+            syn_class(
+                "Lcom/example/MyView;",
+                Some("Landroid/widget/LinearLayout;"),
+                vec![
+                    syn_method("onMeasure", "(II)", "V"),
+                    syn_method("onDraw", "(Landroid/graphics/Canvas;)", "V"),
+                    syn_method("business", "()", "V"),
+                ],
+            ),
+        ]);
+        let rules = RuleSet::parse(&[], &["com.example.*"], &[]).unwrap();
+        let outcome = select_methods_with_stats(&dex, &rules, None);
+        let selected: Vec<String> = outcome
+            .selected
+            .iter()
+            .map(|m| format!("{}#{}", m.class_name, m.method_name))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![
+                "com.example.MyAdapter#calcSign".to_string(),
+                "com.example.NoBridgeAdapter#business".to_string(),
+                "com.example.MyView#business".to_string(),
+            ],
+            "hot override methods must stay plain, business methods selectable"
+        );
+        // MyAdapter bridge + real bind, NoBridgeAdapter bind +
+        // create, MyView measure + draw.
+        assert_eq!(outcome.hotpath_excluded, 6);
+        assert!(
+            outcome
+                .hotpath_examples
+                .iter()
+                .any(|e| e.contains("onBindViewHolder(Lcom/example/MyHolder;I)V")),
+            "specialized real method in examples: {:?}",
+            outcome.hotpath_examples
+        );
     }
 }

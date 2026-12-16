@@ -9,6 +9,8 @@
 | 内置强制排除层（运行时、AndroidX、Compose、Flutter、UI 热路径）与 `core` 自动排除 | 已实现 |
 | R8 `mapping.txt` 原名还原（`--r8-mapping`） | 已实现 |
 | 跨 MultiDex 继承闭包、ConstraintLayout solver 有界引用闭包 | 已实现 |
+| 方法级 `overrides` 热路径排除（含 `ACC_BRIDGE` 转发追踪，§6） | 已实现（阶段一） |
+| 全局 CHA、SDK 骨架表三态查询、`enclosed_by` 分级解析（§9.2、§9.3） | 规划中 |
 | effective rules、逐条命中计数、排除计数与样例进 `report.json` | 已实现 |
 | 统一规则 IR（动作 / 类与成员模式 / `extends` / `implements` / 注解 / 优先级 / 来源） | 规划中 |
 | keep 风格 DSL 子集解析 | 规划中 |
@@ -77,7 +79,7 @@ vmp:
 3. **AndroidX** `androidx.*` 全部包（含 Compose 包，含 mapping 还原的原名）：强制排除，显式 `include` 与注解打标均不覆盖，计入 `coverage.androidx_excluded_methods`。
 4. **Jetpack Compose**：业务 `@Composable`（按 `Composer` 参数、`@Composable` 注解、`ComposableSingletons` 合成类识别）强制排除；含任一 composable 方法的类整类排除，含框架分发用的擦除签名桥接方法，计入 `coverage.compose_excluded_methods`（`androidx.*` 包内计入上一项，不重复计数）。
 5. **Flutter**：`io.flutter.*` 全部包及任意包下实现 Flutter 插件入口接口（`FlutterPlugin`、`ActivityAware`、`MethodChannel$MethodCallHandler`、`PlatformViewFactory`，含经子接口/插件基类传递与 `$*` 内部类）的类强制排除，计入 `coverage.flutter_excluded_methods`。
-6. **UI 热路径**：ConstraintLayout solver 引用闭包与 adapter/binding 类整类排除，`View` / `Fragment` / `Activity` 子类仅框架入口签名排除；强制排除，计入 `coverage.hotpath_excluded_methods` 并给出样例。
+6. **UI 热路径**：ConstraintLayout solver 引用闭包与 adapter/binding 类整类排除，`View` / `Fragment` / `Activity` 子类仅框架入口签名排除，方法级 `overrides` 精准排除高频框架回调重写方法（含泛型特化与 bridge 转发，§6）；强制排除，计入 `coverage.hotpath_excluded_methods` 并给出样例。
 7. **`scope: core` 自动排除**：跨 MultiDex UI 继承树（`Activity` / `Fragment` / `View` / `Dialog` / `PopupWindow` / `Adapter` / `RecyclerView$*` / `PagerAdapter` / `ViewBinding` / `ViewDataBinding` / `Application` 及其 `$*` 内部类）与生成代码（`*.R` / `*.R$*` / `*.BR` / `*.BuildConfig` / `*.databinding.*`、Dagger/Hilt、`*$serializer`）；计入 `coverage.auto_excluded_methods`。仅此层可被 `annotations` 显式打标穿透。
 8. **入选集合**：`(annotations ∪ include) \ exclude`，其中 `include` 含 §1 的 scope 基线。
 9. **资格校验降级**：构造器、`<clinit>`、`native`、`abstract` 等保持明文并记入跳过原因（见 `docs/shield-dex.md` §4.3），不属于规则排除。
@@ -112,6 +114,7 @@ vmp:
 
 - **继承闭包**：跨全部 `classes*.dex` 的 `superclass` / `interfaces` 传递闭包，结合 mapping 原名；`$*` 内部类按外层类归属。链在未定义类处终止——框架 widget 类名因此直接列为 View 根，自定义 View 继承 `TextView` / `ViewGroup` 等即可识别，不要求链到 `android.view.View` 本身。
 - **solver 引用闭包**：以已定义的 `androidx.constraintlayout.*` 类为种子，沿字段类型、方法签名类型、父类/接口与代码中的类型/字段/方法引用传播；经 solver 接口/抽象基类分发的实现类与子类沿反向继承边一并纳入（正向引用图不命名具体实现类），继承边不消耗引用深度；只进已定义类，平台与已排除包止步，引用深度上限 8。库 widget 代码不引用应用业务类，reachable 集为库内部类；种子不存在（widget 类名亦被改名且未提供 mapping）时此路不生效。被 View 子类引用的业务类不因引用关系被排除——引用闭包只从框架库种子出发，不从业务类出发。
+- **方法级 `overrides` 排除（阶段一）**：adapter / layout-manager 等高频回调以特征签名形状识别，holder/state 参数为任意引用类型，泛型参数特化的真实方法（如 `Adapter<MyHolder>` 的 bind 方法）无 bridge 时亦命中；带 `ACC_BRIDGE` 的转发方法解析其同名 invoke 目标，bridge 与被转发的真实方法一并排除；已识别的 `View` / `Fragment` / `Activity` 子类内，入口签名的特化/协变变体（参数引用类型特化、返回类型协变）同样排除。`static` / `private` / 构造器永不按 overrides 排除；继承链不可达且无特征形状或 bridge 证据时不猜测。方法粒度排除不影响同类业务方法入选，计数与样例同属 `hotpath_excluded_methods` / `hotpath_examples`。完整谓词语义与后续阶段见 §9.3、§9.4。
 - **签名组合识别**：父类链被改名时，以特征签名组合识别 adapter/view/fragment 类（pager 至少两个特征签名、recycler 需 create+bind+count 齐备、view/fragment 至少两个框架入口签名）；单个同名同签名方法不足以定性，同名不同签名的业务重载不命中。
 
 **有界调用图传播为规划中，当前不做。** 原因是混淆后自有包与库包同为短名，「到 App 自有包边界即停」在无 mapping 时没有可靠边界，传播易误排除业务代码、造成覆盖率塌陷与保护面空洞。落地前置条件（规划）：种子仅限已排除的框架热入口；传播目标须同时满足库式特征（短名、主要被框架调用、无业务包引用）；深度与扇出设硬上限；到自有包（mapping 还原后判定）即停；排除清单全量进 `report.json` 可审计并可逐条用用户 `include` 覆盖。在此之前，热路径覆盖以 mapping 还原、继承闭包、引用闭包与签名识别为界。
