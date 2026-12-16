@@ -529,8 +529,7 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
         }
         type_list_offsets.insert(list.clone(), offset);
     }
-    if !type_lists.is_empty() {
-        let first = *type_list_offsets.values().min().expect("non-empty");
+    if let Some(&first) = type_list_offsets.values().min() {
         layout
             .map_entries
             .push((map_type::TYPE_LIST, type_lists.len() as u32, first));
@@ -559,8 +558,7 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
     for values in &dex.call_sites {
         call_site_offsets.push(encoded_array(&mut layout, values));
     }
-    if !encoded_arrays.is_empty() {
-        let first = *encoded_arrays.values().min().expect("non-empty");
+    if let Some(&first) = encoded_arrays.values().min() {
         layout.map_entries.push((
             0x2005, // encoded_array_item
             encoded_arrays.len() as u32,
@@ -604,8 +602,7 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
             });
         }
     }
-    if !annotation_items.is_empty() {
-        let first = *annotation_items.values().min().expect("non-empty");
+    if let Some(&first) = annotation_items.values().min() {
         layout.map_entries.push((
             0x2004, // annotation_item
             annotation_items.len() as u32,
@@ -646,8 +643,7 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
         let offset = set_offset(&mut layout, set)?;
         resolved_sets.insert(*set as *const _ as usize, offset);
     }
-    if !annotation_sets.is_empty() {
-        let first = *annotation_sets.values().min().expect("non-empty");
+    if let Some(&first) = annotation_sets.values().min() {
         layout.map_entries.push((
             0x1003, // annotation_set_item
             annotation_sets.len() as u32,
@@ -686,8 +682,7 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
             entries,
         )?);
     }
-    if !ref_lists.is_empty() {
-        let first = *ref_lists.values().min().expect("non-empty");
+    if let Some(&first) = ref_lists.values().min() {
         layout.map_entries.push((
             0x1002, // annotation_set_ref_list
             ref_lists.len() as u32,
@@ -695,12 +690,7 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
         ));
     }
     let directory_count = directory_offsets.iter().filter(|&&o| o != 0).count();
-    if directory_count > 0 {
-        let first = *directory_offsets
-            .iter()
-            .filter(|&&o| o != 0)
-            .min()
-            .expect("non-empty");
+    if let Some(&first) = directory_offsets.iter().filter(|&&o| o != 0).min() {
         layout.map_entries.push((
             0x2006, // annotations_directory_item
             directory_count as u32,
@@ -761,14 +751,12 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
         };
         code_offsets.insert(position, offset);
     }
-    if !debug_items.is_empty() {
-        let first = *debug_items.values().min().expect("non-empty");
+    if let Some(&first) = debug_items.values().min() {
         layout
             .map_entries
             .push((0x2003, debug_items.len() as u32, first)); // debug_info_item
     }
-    if !code_items.is_empty() {
-        let first = *code_items.values().min().expect("non-empty");
+    if let Some(&first) = code_items.values().min() {
         layout
             .map_entries
             .push((map_type::CODE_ITEM, code_items.len() as u32, first));
@@ -793,8 +781,7 @@ pub fn write_dex(dex: &DexFile) -> Result<Vec<u8>, WriterError> {
         };
         class_data_offsets.push(offset);
     }
-    if !class_data_items.is_empty() {
-        let first = *class_data_items.values().min().expect("non-empty");
+    if let Some(&first) = class_data_items.values().min() {
         layout.map_entries.push((
             map_type::CLASS_DATA_ITEM,
             class_data_items.len() as u32,
