@@ -125,15 +125,16 @@ Nonce 与密钥派生约定：
 ### 3.6 DEX 加密抽取层（`dexEncrypt`，默认关）
 
 配置 `dexEncrypt.enabled: true` 或 CLI `--dex-encrypt` 开启。开启后
-`classes2.dex` 起全部次级 DEX 在虚拟化 Stub 改写与保守优化之后整包
-抽取，主 DEX（`classes.dex`）始终保留在 APK 中：
+`classes2.dex` 起次级 DEX 在虚拟化 Stub 改写与保守优化之后整包
+抽取，主 DEX（`classes.dex`）始终保留在 APK 中，定义启动类
+的次级 DEX 豁免抽取（见下「边界」）：
 
 - **主机端**：每个次级 DEX 以最终字节做 raw DEFLATE 压缩，写入
   `SHLD` 容器 `0x0100` 段（每 DEX 一段，按原 DEX 序号升序，段
   flags=1）；段明文为 `dex_index | raw_size | compressed_size |
   crc32`（各 u32）加 DEFLATE 流，与 VMP 段共用同一容器、会话密钥
-  与 AEAD。抽取的 DEX 条目随后从 APK 移除，桥接 DEX 顺延为
-  `classes2.dex`。二进制 Manifest 结构化改写注入
+  与 AEAD。抽取的 DEX 条目随后从 APK 移除，桥接 DEX 追加为现有
+  最大 DEX 序号的下一位（无豁免时即 `classes2.dex`）。二进制 Manifest 结构化改写注入
   `<provider android:name="com.shield.rt.ShieldProvider"
   android:authorities="<manifest包名>.shield.provider"
   android:exported="false" android:initOrder="2147483647">` 作为
@@ -158,12 +159,24 @@ Nonce 与密钥派生约定：
   Android 版本若收紧，安装会显式抛错而非静默缺类；多版本真机
   矩阵验证尚未完成，启用前应在目标版本实测。
 - **边界**：`Application` 子类、`AppComponentFactory` 及其
-  超类/接口链必须位于主 DEX（Provider 安装前系统已实例化
-  Application）；protect 前置校验定位 Manifest 声明的启动类
-  所在 DEX，位于次级 DEX（或未定义）时明确报错且不产出
-  产物，提示以 R8/AGP main-dex keep 规则保留到主 DEX。
-  attach 阶段触达的其他类仍须位于主 DEX；次级 DEX
-  中的 Manifest 组件与其他 Provider 在抽取装载后解析。抽取不
+  超类/接口链在 Provider 安装前就被系统实例化/加载，定义
+  它们的 DEX 不能抽取。protect 前置定位 Manifest 声明的
+  启动类所在 DEX：位于次级 DEX 时该 DEX 自动豁免抽取、
+  保留明文在 APK 中（console 警告，`report.json` 的
+  `dex_encrypt.exempted[]` 与 `coverage.per_dex[].exempted_dex`
+  明示豁免 DEX 与原因），其余次级 DEX 照常加密；启动类
+  未在任何 DEX 定义时仍明确报错且不产出产物。注意
+  `minSdk >= 21` 原生 MultiDex 下 AGP/D8 忽略
+  `multiDexKeepProguard`、`-keep` 只防裁剪混淆不控制分包，
+  构建侧把启动类放进主 DEX 只能靠 AGP 8+ DEX 布局优化
+  （Baseline/Startup Profile），属可选优化而非接入前提。
+  attach 阶段经反射触达的类静态扫描不到，仍可能位于被
+  抽取 DEX，需真机冷启动验证；次级 DEX 中的 Manifest
+  组件与其他 Provider 在抽取装载后解析。后续规划（未
+  实施）：精准 Boot DEX 启动闭包剥离（只剥离启动类闭包、
+  其余整包加密）；`AppComponentFactory` 代理入口仅覆盖
+  API 28+，目标 `minSdk` 24 时必须保留本豁免/Boot DEX
+  作为低版本降级双轨。抽取不
   改变虚拟化选中口径：被虚拟化方法的 Stub 随所在 DEX 一起加密，
   未选中/跳过方法以明文字节码形态存放在加密段内。coverage 按
   虚拟化 / 抽取 / 明文三划分总方法数（见

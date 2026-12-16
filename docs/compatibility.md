@@ -56,7 +56,7 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
    - 被改写方法所在的源 DEX 仍需按需新增 `VmpRuntime` 与 `Float`/`Double` 位转换的 `method_ids` / `type_ids` / `proto_ids` 引用（完整契约 13 方法 + 5 类型，实际按签名选档注入子集）；**Pass 1 资格校验**在改写前精确核查源 DEX 剩余槽位，若已逼近 `65535` 上限则自动跳过该 DEX 并在 `report.json` 给出拆分告警，防止产出越界文件。
 2. **DEX 加密抽取（`dexEncrypt`，默认关）**：
    - 次级 DEX（`classes2.dex` 起）整包压缩加密进载荷并从 APK 移除，主 DEX 保留、桥接 DEX 顺延 `classes2.dex`；启动时最高 `initOrder` 的 `ShieldProvider` 解密并合并进应用 `ClassLoader` 的 `dexElements`（API 26+ 内存装载，API 24/25 经私有 code cache 文件回退，明文落盘）。机制与边界见 `docs/architecture.md` §3.6。
-   - `Application` 子类、`AppComponentFactory` 及其超类/接口链必须在主 DEX，protect 前置校验不满足时报错且不产出产物（按提示以 R8/AGP main-dex keep 规则保留后重编）；attach 阶段触达的其他类同样必须在主 DEX；`dexElements` 合并依赖灰名单反射，未来 Android 版本收紧时显式报错。多 Android 版本真机矩阵尚未验证，启用前应在目标版本与厂商 ROM 实测冷启动、其他 Provider 顺序与多进程场景。
+   - `Application` 子类、`AppComponentFactory` 及其超类/接口链在 Provider 前被系统加载：定义它们的次级 DEX 自动豁免抽取并保留明文（`report.json` `dex_encrypt.exempted[]` 明示），其余次级 DEX 照常加密；启动类未定义仍报错不产出产物。`minSdk >= 21` 时 `multiDexKeepProguard` 被 AGP/D8 忽略、`-keep` 不控制分包，不要靠它把启动类挪进主 DEX（构建侧 DEX 布局优化为 AGP 8+ Baseline/Startup Profile，可选）。attach 阶段反射触达的类可能位于被抽取 DEX；`dexElements` 合并依赖灰名单反射，未来 Android 版本收紧时显式报错。多 Android 版本真机矩阵尚未验证，启用前应在目标版本与厂商 ROM 实测冷启动、其他 Provider 顺序与多进程场景。规划：精准 Boot DEX 闭包剥离；`AppComponentFactory` 入口仅 API 28+，`minSdk` 24 需保留豁免/Boot DEX 低版本降级。
 3. **DEX 格式版本**：
    - 完整支持主流 AGP / D8 产出的 **DEX v35–v40** 单文件格式。
    - Android 15 及以上引入的 **DEX v41 多容器单文件格式**（多个 DEX 合并存放于同一文件中）在当前基线中会显式识别并拒绝处理，留待后续阶段扩展支持。
@@ -161,6 +161,7 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `extracted_methods` / `extracted_percent_of_total` | 未虚拟化但位于抽取加密 DEX 内的方法数及占比（`dexEncrypt` 关闭时为 0） |
 | `plaintext_methods` / `plaintext_percent_of_total` | 未虚拟化且留在明文 DEX 条目中的方法数及占比；`protected + extracted + plaintext = total` |
 | `per_dex[].extracted_dex` | 该 DEX 是否已被抽取移除（其未虚拟化方法计入 `extracted_methods` 而非明文） |
+| `per_dex[].exempted_dex` / `dex_encrypt.exempted[]` | 该次级 DEX 是否因定义启动类（Application/AppComponentFactory 及其层级）被豁免抽取、保留明文，及豁免原因；其未虚拟化方法计入明文 |
 | `skipped_methods` | 选中但被资格校验/lowering 跳过的方法数，仍为明文 DEX |
 | `skip_reasons[]` | 按原因聚合的跳过计数与示例签名；`CONSTRUCTOR_OR_CLINIT` 与 `NATIVE_OR_ABSTRACT` 是结构性跳过，`UNSUPPORTED_OPCODE`（含 invoke-custom 等）是覆盖率损失的主要来源 |
 | `not_selected_methods` | 未被规则选中的方法数（规则外或被 exclude） |
@@ -171,7 +172,7 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `auto_excluded_methods` | `scope: core` 下被跨 DEX UI 继承树或生成代码自动排除的方法数（`not_selected_methods` 的子集） |
 | `per_dex[]` | 按 DEX 条目拆分的同一组计数，定位某个 DEX 覆盖异常时看这个 |
 
-判断顺序：先看三桶——框架排除多少、自有虚拟化占自有代码多少、自有明文还剩多少（`own_plaintext_methods`）；整包占比被框架体积灌水，不作保护面判据。`dexEncrypt` 开启后自有明文应只剩主 DEX 未虚拟化部分；偏低时看
+判断顺序：先看三桶——框架排除多少、自有虚拟化占自有代码多少、自有明文还剩多少（`own_plaintext_methods`）；整包占比被框架体积灌水，不作保护面判据。`dexEncrypt` 开启后自有明文应只剩主 DEX 与豁免 DEX 的未虚拟化部分；偏低时看
 `selected_methods` 是否过小（规则太窄或 `auto_excluded_methods` 较多，可按需切 `--scope app`/`all`）还是 `skipped_methods` 过大（规则
 选到了不可虚拟化代码），再按 `skip_reasons` 的 Top 原因决定收窄规则、
 接受明文还是等待对应指令支持。`androidx_excluded_methods`、`compose_excluded_methods`、`flutter_excluded_methods`、`hotpath_excluded_methods` 与 `auto_excluded_methods` 单独列出是为了

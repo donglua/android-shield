@@ -149,6 +149,11 @@ pub struct DexCoverage {
     /// Whether this DEX was extracted into an encrypted SHLD
     /// section and removed from the APK (`dexEncrypt`).
     pub extracted_dex: bool,
+    /// Whether this secondary DEX was exempted from extraction
+    /// because it defines a startup class (Application /
+    /// AppComponentFactory or their hierarchy); it stays in the
+    /// APK in plaintext.
+    pub exempted_dex: bool,
     /// Non-virtualized methods carried inside the encrypted DEX
     /// section. Zero for DEX files that stay in the APK.
     pub extracted_methods: usize,
@@ -357,11 +362,25 @@ pub struct ExtractedDex {
     pub compressed_bytes: u64,
 }
 
+/// One secondary DEX exempted from extraction because it defines
+/// a startup class the system instantiates before the decrypting
+/// provider runs. It remains in the APK in plaintext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExemptedDex {
+    /// Original entry name (`classes2.dex`, ...).
+    pub dex_entry: String,
+    /// Why it was exempted (startup role and class).
+    pub reason: String,
+}
+
 /// DEX extraction (`dexEncrypt`) accounting for a `protect` run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DexEncryptReport {
     pub enabled: bool,
     pub extracted: Vec<ExtractedDex>,
+    /// Secondary DEX files kept in the APK because they define
+    /// startup classes (see [`ExemptedDex`]).
+    pub exempted: Vec<ExemptedDex>,
     /// Authority of the injected provider, when extraction ran.
     pub provider_authority: Option<String>,
 }
@@ -704,22 +723,24 @@ fn manifest_class_descriptor(package: Option<&str>, name: &str) -> String {
     format!("L{};", qualified.replace('.', "/"))
 }
 
-/// Startup gate for `dexEncrypt`: extraction removes every
-/// secondary DEX from the APK, and the injected provider only
-/// decrypts them when it is instantiated. The system creates the
-/// `AppComponentFactory` and the `Application` subclass *before*
-/// any provider runs, so either class (or a superclass/interface
-/// it loads with) living in a secondary DEX is a guaranteed
-/// `ClassNotFoundException` at launch. Refuse to emit that APK.
-/// Declared providers are instantiated after the injected
-/// highest-`initOrder` provider, so secondary-DEX providers only
-/// earn a warning.
+/// Startup exemption for `dexEncrypt`: extraction removes
+/// secondary DEX files from the APK, and the injected provider
+/// only decrypts them when it is instantiated. The system
+/// creates the `AppComponentFactory` and the `Application`
+/// subclass *before* any provider runs, so a DEX defining either
+/// class (or a superclass/interface it loads with) cannot be
+/// extracted — it is exempted and stays in the APK in plaintext,
+/// with a warning, while the remaining secondary DEX files are
+/// still encrypted. A startup class defined in no DEX at all is
+/// still a hard error. Declared providers are instantiated after
+/// the injected highest-`initOrder` provider, so secondary-DEX
+/// providers only earn a warning (unless already exempted).
 fn check_dex_encrypt_startup_classes(
     manifest: &shield_apk::axml::ManifestInfo,
     workspace: &ApkWorkspace,
     dex_names: &[String],
     warnings: &mut Vec<String>,
-) -> Result<(), PipelineError> {
+) -> Result<Vec<ExemptedDex>, PipelineError> {
     // descriptor -> (dex entry, superclass, interfaces)
     let mut defined: std::collections::HashMap<String, (String, Option<String>, Vec<String>)> =
         std::collections::HashMap::new();
@@ -750,6 +771,28 @@ fn check_dex_encrypt_startup_classes(
         }
     }
     let package = manifest.package.as_deref();
+    let mut exempted: Vec<ExemptedDex> = Vec::new();
+    let mut exempt = |dex_entry: &str, reason: String, warnings: &mut Vec<String>| {
+        if dex_entry == "classes.dex" {
+            return;
+        }
+        if let Some(existing) = exempted.iter_mut().find(|e| e.dex_entry == dex_entry) {
+            if !existing.reason.contains(&reason) {
+                existing.reason.push_str("; ");
+                existing.reason.push_str(&reason);
+            }
+            return;
+        }
+        warnings.push(format!(
+            "dexEncrypt: {dex_entry} is exempted from extraction and stays \
+             in the APK in plaintext ({reason}); the system instantiates \
+             startup classes before the decrypting provider runs"
+        ));
+        exempted.push(ExemptedDex {
+            dex_entry: dex_entry.to_string(),
+            reason,
+        });
+    };
     let startup = [
         ("Application", manifest.application_name.as_deref()),
         (
@@ -773,18 +816,12 @@ fn check_dex_encrypt_startup_classes(
                  fail to launch with ClassNotFoundException"
             )));
         };
-        if dex_entry != "classes.dex" {
-            return Err(message(format!(
-                "dexEncrypt: manifest {role} class {class_name} is defined \
-                 in {dex_entry}, which extraction removes from the APK; \
-                 the system instantiates it before the decrypting provider \
-                 runs, so the protected APK would crash at launch with \
-                 ClassNotFoundException. Keep the {role} class in the \
-                 primary DEX (R8/AGP: main-dex keep rules, e.g. \
-                 multiDexKeepProguard / -keep class {class_name}) and \
-                 rebuild, or disable dexEncrypt"
-            )));
-        }
+        let dex_entry = dex_entry.clone();
+        exempt(
+            &dex_entry,
+            format!("defines manifest {role} class {class_name}"),
+            warnings,
+        );
         // Loading the startup class also loads its superclass chain
         // and interfaces; any of those defined only in an extracted
         // DEX breaks launch the same way.
@@ -803,16 +840,15 @@ fn check_dex_encrypt_startup_classes(
             }
             for parent in parents {
                 if let Some((parent_dex, _, _)) = defined.get(parent) {
-                    if parent_dex != "classes.dex" {
-                        return Err(message(format!(
-                            "dexEncrypt: manifest {role} class {class_name} \
-                             loads {parent} from {parent_dex}, which \
-                             extraction removes from the APK; keep the \
-                             {role} hierarchy in the primary DEX (R8/AGP \
-                             main-dex keep rules) and rebuild, or disable \
-                             dexEncrypt"
-                        )));
-                    }
+                    let parent_dex = parent_dex.clone();
+                    exempt(
+                        &parent_dex,
+                        format!(
+                            "defines {parent}, loaded with manifest {role} \
+                             class {class_name}"
+                        ),
+                        warnings,
+                    );
                     queue.push(parent.clone());
                 }
             }
@@ -821,7 +857,7 @@ fn check_dex_encrypt_startup_classes(
     for provider in &manifest.provider_names {
         let descriptor = manifest_class_descriptor(package, provider);
         if let Some((dex_entry, _, _)) = defined.get(&descriptor) {
-            if dex_entry != "classes.dex" {
+            if dex_entry != "classes.dex" && !exempted.iter().any(|e| &e.dex_entry == dex_entry) {
                 warnings.push(format!(
                     "dexEncrypt: declared provider {provider} is defined in \
                      {dex_entry}; it is instantiated after the decrypting \
@@ -830,7 +866,8 @@ fn check_dex_encrypt_startup_classes(
             }
         }
     }
-    Ok(())
+    exempted.sort_by(|a, b| a.dex_entry.cmp(&b.dex_entry));
+    Ok(exempted)
 }
 
 pub fn protect(
@@ -923,6 +960,7 @@ pub fn protect(
         .filter(|name| dex_index(name).is_some_and(|index| index >= 2))
         .cloned()
         .collect();
+    let mut dex_encrypt_exempted: Vec<ExemptedDex> = Vec::new();
     if config.dex_encrypt_enabled {
         if secondary_dex_names.is_empty() {
             input_warnings.push(
@@ -979,7 +1017,7 @@ pub fn protect(
                         .to_string(),
                 ));
             }
-            check_dex_encrypt_startup_classes(
+            dex_encrypt_exempted = check_dex_encrypt_startup_classes(
                 &manifest,
                 &workspace,
                 &dex_names,
@@ -1027,6 +1065,7 @@ pub fn protect(
         },
         dex_encrypt: DexEncryptReport {
             enabled: config.dex_encrypt_enabled,
+            exempted: dex_encrypt_exempted,
             ..DexEncryptReport::default()
         },
     };
@@ -1658,7 +1697,17 @@ pub fn protect(
     // sections back into the class loader at startup. The
     // primary DEX always stays in place.
     let extracted_names: Vec<String> = if config.dex_encrypt_enabled {
-        secondary_dex_names.clone()
+        secondary_dex_names
+            .iter()
+            .filter(|name| {
+                !report
+                    .dex_encrypt
+                    .exempted
+                    .iter()
+                    .any(|e| &e.dex_entry == *name)
+            })
+            .cloned()
+            .collect()
     } else {
         Vec::new()
     };
@@ -2014,6 +2063,11 @@ fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> CoverageRep
                 .extracted
                 .iter()
                 .any(|extracted| &extracted.dex_entry == name),
+            exempted_dex: report
+                .dex_encrypt
+                .exempted
+                .iter()
+                .any(|exempted| &exempted.dex_entry == name),
             extracted_methods: 0,
             plaintext_methods: 0,
             framework_methods: counts.framework.get(i).copied().unwrap_or(0),
@@ -2347,7 +2401,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"hotpath_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
+                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"hotpath_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"exempted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
                 json_escape(&d.dex_entry),
                 d.total_methods,
                 d.selected_methods,
@@ -2360,6 +2414,7 @@ fn coverage_json(cov: &CoverageReport) -> String {
                 d.hotpath_excluded_methods,
                 d.auto_excluded_methods,
                 d.extracted_dex,
+                d.exempted_dex,
                 d.extracted_methods,
                 d.plaintext_methods,
                 d.framework_methods,
@@ -2461,10 +2516,22 @@ fn dex_encrypt_json(report: &ProtectReport) -> String {
             )
         })
         .collect();
+    let exempted: Vec<String> = dex
+        .exempted
+        .iter()
+        .map(|entry| {
+            format!(
+                "{{\"dex\": \"{}\", \"reason\": \"{}\"}}",
+                json_escape(&entry.dex_entry),
+                json_escape(&entry.reason),
+            )
+        })
+        .collect();
     format!(
-        "  \"dex_encrypt\": {{\"enabled\": {}, \"extracted\": [{}], \"provider_authority\": {}}},\n",
+        "  \"dex_encrypt\": {{\"enabled\": {}, \"extracted\": [{}], \"exempted\": [{}], \"provider_authority\": {}}},\n",
         dex.enabled,
         extracted.join(", "),
+        exempted.join(", "),
         dex.provider_authority
             .as_ref()
             .map(|authority| format!("\"{}\"", json_escape(authority)))
@@ -4459,7 +4526,7 @@ mod tests {
     }
 
     #[test]
-    fn dex_encrypt_rejects_application_in_secondary_dex() {
+    fn dex_encrypt_exempts_startup_dex_and_extracts_the_rest() {
         let config = dex_encrypt_config();
         let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
         let options = ProtectOptions {
@@ -4470,9 +4537,9 @@ mod tests {
             native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
             seed: Some(11),
         };
-        // Application class only in classes2.dex: extraction would
-        // remove it and the system instantiates Application before
-        // the decrypting provider, so protect must refuse.
+        // Application class only in classes2.dex: that DEX is
+        // exempted (stays in the APK in plaintext) while
+        // classes3.dex is still extracted and encrypted.
         let apk = write_zip(&[
             WriteEntry::new(
                 "AndroidManifest.xml",
@@ -4485,15 +4552,34 @@ mod tests {
                 CompressionMethod::Deflated,
                 fixture_dex_with_descriptor("Lcom/example/App;"),
             ),
+            WriteEntry::new("classes3.dex", CompressionMethod::Deflated, fixture_dex()),
         ])
         .unwrap();
-        let error = protect(&apk, &options).unwrap_err();
-        assert!(error.to_string().contains("Application"), "{error}");
-        assert!(error.to_string().contains("classes2.dex"), "{error}");
-        assert!(error.to_string().contains("primary DEX"), "{error}");
+        let (signed, report) = protect(&apk, &options).unwrap();
+        assert_eq!(report.dex_encrypt.exempted.len(), 1);
+        assert_eq!(report.dex_encrypt.exempted[0].dex_entry, "classes2.dex");
+        assert!(report.dex_encrypt.exempted[0]
+            .reason
+            .contains("Application"));
+        assert_eq!(report.dex_encrypt.extracted.len(), 1);
+        assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes3.dex");
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("classes2.dex") && w.contains("exempted")));
+        let workspace = ApkWorkspace::load(&signed).unwrap();
+        assert!(workspace.entry("classes2.dex").is_some());
+        assert!(workspace.entry("classes3.dex").is_some()); // bridge DEX
+        assert_eq!(report.bridge_dex_entry.as_deref(), Some("classes3.dex"));
+        assert!(report.coverage.per_dex[1].exempted_dex);
+        assert!(!report.coverage.per_dex[1].extracted_dex);
+        assert!(report.coverage.per_dex[2].extracted_dex);
+        let json = report_json(&report);
+        assert!(json.contains("\"exempted\": [{\"dex\": \"classes2.dex\""));
+        assert!(json.contains("\"exempted_dex\": true"));
 
-        // Same layout with the Application class in classes.dex
-        // protects normally.
+        // Application class in classes.dex: every secondary DEX
+        // is extracted, nothing exempted.
         let apk = write_zip(&[
             WriteEntry::new(
                 "AndroidManifest.xml",
@@ -4509,7 +4595,27 @@ mod tests {
         ])
         .unwrap();
         let (_signed, report) = protect(&apk, &options).unwrap();
+        assert!(report.dex_encrypt.exempted.is_empty());
         assert_eq!(report.dex_encrypt.extracted.len(), 1);
+
+        // Application class defined nowhere: still a hard error,
+        // with no misleading main-dex keep advice.
+        let apk = write_zip(&[
+            WriteEntry::new(
+                "AndroidManifest.xml",
+                CompressionMethod::Deflated,
+                fixture_manifest_with_application_name(Some(".Missing")),
+            ),
+            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+            WriteEntry::new("classes2.dex", CompressionMethod::Deflated, fixture_dex()),
+        ])
+        .unwrap();
+        let error = protect(&apk, &options).unwrap_err();
+        assert!(error.to_string().contains("not defined"), "{error}");
+        assert!(
+            !error.to_string().contains("multiDexKeepProguard"),
+            "{error}"
+        );
     }
 
     #[test]
