@@ -335,23 +335,6 @@ pub fn size_summary(report: &ProtectReport) -> String {
     out
 }
 
-/// JSON string escaping for report generation.
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Render one rule pattern as `class#method(params)`.
 pub(super) fn render_rule(rule: &shield_dex::rules::MethodPattern) -> String {
     format!(
@@ -362,299 +345,541 @@ pub(super) fn render_rule(rule: &shield_dex::rules::MethodPattern) -> String {
     )
 }
 
-/// Render the `coverage` object of `report.json`.
-fn coverage_json(cov: &CoverageReport) -> String {
-    let reasons: Vec<String> = cov
-        .skip_reasons
-        .iter()
-        .map(|r| {
-            format!(
-                "{{\"reason\": \"{}\", \"count\": {}, \"examples\": [{}]}}",
-                json_escape(&r.reason),
-                r.count,
-                r.examples
-                    .iter()
-                    .map(|e| format!("\"{}\"", json_escape(e)))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-        })
-        .collect();
-    let per_dex: Vec<String> = cov
-        .per_dex
-        .iter()
-        .map(|d| {
-            format!(
-                "{{\"dex\": \"{}\", \"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"hotpath_excluded_methods\": {}, \"auto_excluded_methods\": {}, \"extracted_dex\": {}, \"exempted_dex\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}}}",
-                json_escape(&d.dex_entry),
-                d.total_methods,
-                d.selected_methods,
-                d.protected_methods,
-                d.skipped_methods,
-                d.not_selected_methods,
-                d.androidx_excluded_methods,
-                d.compose_excluded_methods,
-                d.flutter_excluded_methods,
-                d.hotpath_excluded_methods,
-                d.auto_excluded_methods,
-                d.extracted_dex,
-                d.exempted_dex,
-                d.extracted_methods,
-                d.plaintext_methods,
-                d.framework_methods,
-                d.own_methods,
-                d.own_virtualized_methods,
-                d.own_extracted_methods,
-                d.own_plaintext_methods,
-                percent(d.own_virtualized_methods, d.own_methods),
-                percent(d.own_plaintext_methods, d.own_methods),
-                percent(d.protected_methods, d.total_methods),
-                percent(d.extracted_methods, d.total_methods),
-                percent(d.plaintext_methods, d.total_methods),
-            )
-        })
-        .collect();
-    format!(
-        "  \"coverage\": {{\"total_methods\": {}, \"selected_methods\": {}, \"protected_methods\": {}, \"skipped_methods\": {}, \"not_selected_methods\": {}, \"androidx_excluded_methods\": {}, \"compose_excluded_methods\": {}, \"flutter_excluded_methods\": {}, \"hotpath_excluded_methods\": {}, \"hotpath_examples\": [{}], \"auto_excluded_methods\": {}, \"extracted_methods\": {}, \"plaintext_methods\": {}, \"framework_methods\": {}, \"own_methods\": {}, \"own_virtualized_methods\": {}, \"own_extracted_methods\": {}, \"own_plaintext_methods\": {}, \"own_virtualized_percent_of_own\": {:.2}, \"own_plaintext_percent_of_own\": {:.2}, \"protected_percent_of_total\": {:.2}, \"protected_percent_of_selected\": {:.2}, \"extracted_percent_of_total\": {:.2}, \"plaintext_percent_of_total\": {:.2}, \"skip_reasons\": [{}], \"per_dex\": [{}]}},\n",
-        cov.total_methods,
-        cov.selected_methods,
-        cov.protected_methods,
-        cov.skipped_methods,
-        cov.not_selected_methods,
-        cov.androidx_excluded_methods,
-        cov.compose_excluded_methods,
-        cov.flutter_excluded_methods,
-        cov.hotpath_excluded_methods,
-        cov.hotpath_examples
-            .iter()
-            .map(|e| format!("\"{}\"", json_escape(e)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        cov.auto_excluded_methods,
-        cov.extracted_methods,
-        cov.plaintext_methods,
-        cov.framework_methods,
-        cov.own_methods,
-        cov.own_virtualized_methods,
-        cov.own_extracted_methods,
-        cov.own_plaintext_methods,
-        cov.own_virtualized_percent_of_own(),
-        cov.own_plaintext_percent_of_own(),
-        cov.protected_percent_of_total(),
-        cov.protected_percent_of_selected(),
-        cov.extracted_percent_of_total(),
-        cov.plaintext_percent_of_total(),
-        reasons.join(", "),
-        per_dex.join(", "),
-    )
+// `report.json` serialization: lightweight `Serialize` DTOs
+// borrowing from the report, so string escaping and number
+// formatting are serde_json's job instead of hand-built strings.
+// `shield-dex` stays dependency-free; only shield-cli links
+// serde. The custom formatter below preserves the established
+// layout (root object indented, nested objects compact,
+// `protected`/`skipped` one entry per line, percents with two
+// decimals) so existing report consumers see no format change.
+mod dto {
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    pub(super) struct Protected<'a> {
+        pub method_id: u32,
+        #[serde(rename = "dex")]
+        pub dex_entry: &'a str,
+        #[serde(rename = "class")]
+        pub class_name: &'a str,
+        #[serde(rename = "method")]
+        pub method_name: &'a str,
+        pub params: &'a str,
+        #[serde(rename = "return")]
+        pub return_type: &'a str,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Skipped<'a> {
+        #[serde(rename = "dex")]
+        pub dex_entry: &'a str,
+        #[serde(rename = "class")]
+        pub class_name: &'a str,
+        #[serde(rename = "method")]
+        pub method_name: &'a str,
+        pub params: &'a str,
+        #[serde(rename = "return")]
+        pub return_type: &'a str,
+        pub skip_reason: &'a str,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct SkipReason<'a> {
+        pub reason: &'a str,
+        pub count: usize,
+        pub examples: &'a [String],
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct PerDex<'a> {
+        #[serde(rename = "dex")]
+        pub dex_entry: &'a str,
+        pub total_methods: usize,
+        pub selected_methods: usize,
+        pub protected_methods: usize,
+        pub skipped_methods: usize,
+        pub not_selected_methods: usize,
+        pub androidx_excluded_methods: usize,
+        pub compose_excluded_methods: usize,
+        pub flutter_excluded_methods: usize,
+        pub hotpath_excluded_methods: usize,
+        pub auto_excluded_methods: usize,
+        pub extracted_dex: bool,
+        pub exempted_dex: bool,
+        pub extracted_methods: usize,
+        pub plaintext_methods: usize,
+        pub framework_methods: usize,
+        pub own_methods: usize,
+        pub own_virtualized_methods: usize,
+        pub own_extracted_methods: usize,
+        pub own_plaintext_methods: usize,
+        pub own_virtualized_percent_of_own: f64,
+        pub own_plaintext_percent_of_own: f64,
+        pub protected_percent_of_total: f64,
+        pub extracted_percent_of_total: f64,
+        pub plaintext_percent_of_total: f64,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Coverage<'a> {
+        pub total_methods: usize,
+        pub selected_methods: usize,
+        pub protected_methods: usize,
+        pub skipped_methods: usize,
+        pub not_selected_methods: usize,
+        pub androidx_excluded_methods: usize,
+        pub compose_excluded_methods: usize,
+        pub flutter_excluded_methods: usize,
+        pub hotpath_excluded_methods: usize,
+        pub hotpath_examples: &'a [String],
+        pub auto_excluded_methods: usize,
+        pub extracted_methods: usize,
+        pub plaintext_methods: usize,
+        pub framework_methods: usize,
+        pub own_methods: usize,
+        pub own_virtualized_methods: usize,
+        pub own_extracted_methods: usize,
+        pub own_plaintext_methods: usize,
+        pub own_virtualized_percent_of_own: f64,
+        pub own_plaintext_percent_of_own: f64,
+        pub protected_percent_of_total: f64,
+        pub protected_percent_of_selected: f64,
+        pub extracted_percent_of_total: f64,
+        pub plaintext_percent_of_total: f64,
+        pub skip_reasons: Vec<SkipReason<'a>>,
+        pub per_dex: Vec<PerDex<'a>>,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Removed<'a> {
+        #[serde(rename = "dex")]
+        pub dex_entry: &'a str,
+        #[serde(rename = "class")]
+        pub class_name: &'a str,
+        #[serde(rename = "method")]
+        pub method_name: &'a str,
+        pub params: &'a str,
+        #[serde(rename = "return")]
+        pub return_type: &'a str,
+        pub code_bytes: usize,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Optimize<'a> {
+        pub level: &'a str,
+        pub removed_methods: Vec<Removed<'a>>,
+        pub removed_code_bytes: usize,
+        pub dropped_strings: usize,
+        pub dropped_string_bytes: usize,
+        pub duplicate_string_values: usize,
+        pub hierarchy_classes: usize,
+        #[serde(serialize_with = "super::serialize_pairs_as_map")]
+        pub kept_reasons: &'a [(String, usize)],
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Extracted<'a> {
+        #[serde(rename = "dex")]
+        pub dex_entry: &'a str,
+        pub methods: usize,
+        pub raw_bytes: u64,
+        pub compressed_bytes: u64,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Exempted<'a> {
+        #[serde(rename = "dex")]
+        pub dex_entry: &'a str,
+        pub reason: &'a str,
+        pub path: &'a str,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct DexEncrypt<'a> {
+        pub enabled: bool,
+        pub extracted: Vec<Extracted<'a>>,
+        pub exempted: Vec<Exempted<'a>>,
+        pub truncated_frontier: &'a [String],
+        pub secondary_dex_count: usize,
+        pub extracted_dex_count: usize,
+        pub exempted_dex_count: usize,
+        pub encryption_rate_percent: f64,
+        pub provider_authority: Option<&'a str>,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct RuleHits<'a> {
+        pub include: &'a [usize],
+        pub exclude: &'a [usize],
+        pub annotations: &'a [usize],
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Sizes<'a> {
+        pub input_bytes: u64,
+        pub output_bytes: u64,
+        pub growth_bytes: i64,
+        pub input_dex_bytes: u64,
+        pub output_dex_bytes: u64,
+        pub payload_bytes: u64,
+        pub extracted_payload_bytes: u64,
+        pub injected_native_bytes: u64,
+        pub input_other_bytes: u64,
+        pub output_other_bytes: u64,
+        pub input_overhead_bytes: u64,
+        pub output_overhead_bytes: u64,
+        pub shield_16kb_ok: bool,
+        pub preexisting_non_16kb_libraries: &'a [String],
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Report<'a> {
+        pub protected: Vec<Protected<'a>>,
+        pub skipped: Vec<Skipped<'a>>,
+        pub coverage: Coverage<'a>,
+        pub optimize: Optimize<'a>,
+        pub dex_encrypt: DexEncrypt<'a>,
+        pub rules_source: &'a str,
+        pub scope: &'a str,
+        pub include_rules: &'a [String],
+        pub exclude_rules: &'a [String],
+        pub annotation_rules: &'a [String],
+        pub rule_hits: RuleHits<'a>,
+        pub payload_injected: bool,
+        pub bridge_dex_entry: Option<&'a str>,
+        pub injected_native_libraries: &'a [String],
+        pub signer_certificate_sha256: &'a str,
+        pub sizes: Sizes<'a>,
+        pub warnings: &'a [String],
+    }
+}
+
+fn serialize_pairs_as_map<S>(pairs: &[(String, usize)], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(pairs.len()))?;
+    for (key, value) in pairs {
+        map.serialize_entry(key, value)?;
+    }
+    map.end()
+}
+
+/// Formatter preserving the established `report.json` layout:
+/// root keys indented two spaces, nested values compact with
+/// `, ` / `: ` separators, `protected`/`skipped` entries one
+/// per line, floats (percents) with two decimals.
+#[derive(Default)]
+struct ReportFormatter {
+    stack: Vec<Frame>,
+    pending_key: Option<String>,
+    capturing_key: bool,
+}
+
+enum Frame {
+    Object { root: bool },
+    Array { multiline: bool },
+}
+
+impl serde_json::ser::Formatter for ReportFormatter {
+    fn begin_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        let root = self.stack.is_empty();
+        self.stack.push(Frame::Object { root });
+        writer.write_all(b"{")
+    }
+
+    fn end_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        match self.stack.pop() {
+            Some(Frame::Object { root: true }) => writer.write_all(b"\n}"),
+            _ => writer.write_all(b"}"),
+        }
+    }
+
+    fn begin_object_key<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        self.capturing_key = true;
+        self.pending_key = Some(String::new());
+        match self.stack.last() {
+            Some(Frame::Object { root: true }) => {
+                if !first {
+                    writer.write_all(b",")?;
+                }
+                writer.write_all(b"\n  ")
+            }
+            _ if !first => writer.write_all(b", "),
+            _ => Ok(()),
+        }
+    }
+
+    fn end_object_key<W: ?Sized + std::io::Write>(
+        &mut self,
+        _writer: &mut W,
+    ) -> std::io::Result<()> {
+        self.capturing_key = false;
+        Ok(())
+    }
+
+    fn begin_object_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        writer.write_all(b": ")
+    }
+
+    fn begin_array<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        let multiline = self.stack.len() == 1
+            && matches!(self.pending_key.as_deref(), Some("protected" | "skipped"));
+        self.stack.push(Frame::Array { multiline });
+        writer.write_all(b"[")
+    }
+
+    fn end_array<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        match self.stack.pop() {
+            Some(Frame::Array { multiline: true }) => writer.write_all(b"\n  ]"),
+            _ => writer.write_all(b"]"),
+        }
+    }
+
+    fn begin_array_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        match self.stack.last() {
+            Some(Frame::Array { multiline: true }) => {
+                if !first {
+                    writer.write_all(b",")?;
+                }
+                writer.write_all(b"\n    ")
+            }
+            _ if !first => writer.write_all(b", "),
+            _ => Ok(()),
+        }
+    }
+
+    fn write_string_fragment<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> std::io::Result<()> {
+        if self.capturing_key {
+            if let Some(key) = &mut self.pending_key {
+                key.push_str(fragment);
+            }
+        }
+        writer.write_all(fragment.as_bytes())
+    }
+
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        write!(writer, "{value:.2}")
+    }
 }
 
 /// Render `report.json` for a protect run.
-fn optimize_json(opt: &OptimizeReport) -> String {
-    let removed: Vec<String> = opt
-        .removed_methods
-        .iter()
-        .map(|m| {
-            format!(
-                "{{\"dex\": \"{}\", \"class\": \"{}\", \"method\": \"{}\", \"params\": \"{}\", \"return\": \"{}\", \"code_bytes\": {}}}",
-                json_escape(&m.dex_entry),
-                json_escape(&m.class_name),
-                json_escape(&m.method_name),
-                json_escape(&m.params),
-                json_escape(&m.return_type),
-                m.code_bytes,
-            )
-        })
-        .collect();
-    let kept: Vec<String> = opt
-        .kept_reasons
-        .iter()
-        .map(|(reason, count)| format!("\"{}\": {}", json_escape(reason), count))
-        .collect();
-    format!(
-        "  \"optimize\": {{\"level\": \"{}\", \"removed_methods\": [{}], \"removed_code_bytes\": {}, \"dropped_strings\": {}, \"dropped_string_bytes\": {}, \"duplicate_string_values\": {}, \"hierarchy_classes\": {}, \"kept_reasons\": {{{}}}}},\n",
-        json_escape(&opt.level),
-        removed.join(", "),
-        opt.removed_code_bytes,
-        opt.dropped_strings,
-        opt.dropped_string_bytes,
-        opt.duplicate_string_values,
-        opt.hierarchy_classes,
-        kept.join(", "),
-    )
-}
-
-/// Render the `dex_encrypt` object of `report.json`.
-fn dex_encrypt_json(report: &ProtectReport) -> String {
-    let dex = &report.dex_encrypt;
-    let extracted: Vec<String> = dex
-        .extracted
-        .iter()
-        .map(|entry| {
-            format!(
-                "{{\"dex\": \"{}\", \"methods\": {}, \"raw_bytes\": {}, \"compressed_bytes\": {}}}",
-                json_escape(&entry.dex_entry),
-                entry.method_count,
-                entry.raw_bytes,
-                entry.compressed_bytes
-            )
-        })
-        .collect();
-    let exempted: Vec<String> = dex
-        .exempted
-        .iter()
-        .map(|entry| {
-            format!(
-                "{{\"dex\": \"{}\", \"reason\": \"{}\", \"path\": \"{}\"}}",
-                json_escape(&entry.dex_entry),
-                json_escape(&entry.reason),
-                json_escape(&entry.path)
-            )
-        })
-        .collect();
-    let frontier: Vec<String> = dex
-        .truncated_frontier
-        .iter()
-        .map(|entry| format!("\"{}\"", json_escape(entry)))
-        .collect();
-    let secondary = dex.extracted.len() + dex.exempted.len();
-    let rate = if secondary == 0 {
-        0.0
-    } else {
-        dex.extracted.len() as f64 * 100.0 / secondary as f64
-    };
-    format!(
-        "  \"dex_encrypt\": {{\"enabled\": {}, \"extracted\": [{}], \"exempted\": [{}], \"truncated_frontier\": [{}], \"secondary_dex_count\": {}, \"extracted_dex_count\": {}, \"exempted_dex_count\": {}, \"encryption_rate_percent\": {:.2}, \"provider_authority\": {}}},\n",
-        dex.enabled,
-        extracted.join(", "),
-        exempted.join(", "),
-        frontier.join(", "),
-        secondary,
-        dex.extracted.len(),
-        dex.exempted.len(),
-        rate,
-        dex.provider_authority
-            .as_deref()
-            .map(|authority| format!("\"{}\"", json_escape(authority)))
-            .unwrap_or_else(|| "null".to_string())
-    )
-}
-
 pub fn report_json(report: &ProtectReport) -> String {
-    let mut out = String::from("{\n  \"protected\": [");
-    for (i, method) in report.protected.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "\n    {{\"method_id\": {}, \"dex\": \"{}\", \"class\": \"{}\", \"method\": \"{}\", \"params\": \"{}\", \"return\": \"{}\"}}",
-            method.method_id,
-            json_escape(&method.dex_entry),
-            json_escape(&method.class_name),
-            json_escape(&method.method_name),
-            json_escape(&method.params),
-            json_escape(&method.return_type),
-        ));
+    let cov = &report.coverage;
+    let opt = &report.optimize;
+    let dex = &report.dex_encrypt;
+    let secondary = dex.extracted.len() + dex.exempted.len();
+    let dto = dto::Report {
+        protected: report
+            .protected
+            .iter()
+            .map(|m| dto::Protected {
+                method_id: m.method_id,
+                dex_entry: &m.dex_entry,
+                class_name: &m.class_name,
+                method_name: &m.method_name,
+                params: &m.params,
+                return_type: &m.return_type,
+            })
+            .collect(),
+        skipped: report
+            .skipped
+            .iter()
+            .map(|m| dto::Skipped {
+                dex_entry: &m.dex_entry,
+                class_name: &m.class_name,
+                method_name: &m.method_name,
+                params: &m.params,
+                return_type: &m.return_type,
+                skip_reason: m.reason.as_str(),
+            })
+            .collect(),
+        coverage: dto::Coverage {
+            total_methods: cov.total_methods,
+            selected_methods: cov.selected_methods,
+            protected_methods: cov.protected_methods,
+            skipped_methods: cov.skipped_methods,
+            not_selected_methods: cov.not_selected_methods,
+            androidx_excluded_methods: cov.androidx_excluded_methods,
+            compose_excluded_methods: cov.compose_excluded_methods,
+            flutter_excluded_methods: cov.flutter_excluded_methods,
+            hotpath_excluded_methods: cov.hotpath_excluded_methods,
+            hotpath_examples: &cov.hotpath_examples,
+            auto_excluded_methods: cov.auto_excluded_methods,
+            extracted_methods: cov.extracted_methods,
+            plaintext_methods: cov.plaintext_methods,
+            framework_methods: cov.framework_methods,
+            own_methods: cov.own_methods,
+            own_virtualized_methods: cov.own_virtualized_methods,
+            own_extracted_methods: cov.own_extracted_methods,
+            own_plaintext_methods: cov.own_plaintext_methods,
+            own_virtualized_percent_of_own: cov.own_virtualized_percent_of_own(),
+            own_plaintext_percent_of_own: cov.own_plaintext_percent_of_own(),
+            protected_percent_of_total: cov.protected_percent_of_total(),
+            protected_percent_of_selected: cov.protected_percent_of_selected(),
+            extracted_percent_of_total: cov.extracted_percent_of_total(),
+            plaintext_percent_of_total: cov.plaintext_percent_of_total(),
+            skip_reasons: cov
+                .skip_reasons
+                .iter()
+                .map(|r| dto::SkipReason {
+                    reason: &r.reason,
+                    count: r.count,
+                    examples: &r.examples,
+                })
+                .collect(),
+            per_dex: cov
+                .per_dex
+                .iter()
+                .map(|d| dto::PerDex {
+                    dex_entry: &d.dex_entry,
+                    total_methods: d.total_methods,
+                    selected_methods: d.selected_methods,
+                    protected_methods: d.protected_methods,
+                    skipped_methods: d.skipped_methods,
+                    not_selected_methods: d.not_selected_methods,
+                    androidx_excluded_methods: d.androidx_excluded_methods,
+                    compose_excluded_methods: d.compose_excluded_methods,
+                    flutter_excluded_methods: d.flutter_excluded_methods,
+                    hotpath_excluded_methods: d.hotpath_excluded_methods,
+                    auto_excluded_methods: d.auto_excluded_methods,
+                    extracted_dex: d.extracted_dex,
+                    exempted_dex: d.exempted_dex,
+                    extracted_methods: d.extracted_methods,
+                    plaintext_methods: d.plaintext_methods,
+                    framework_methods: d.framework_methods,
+                    own_methods: d.own_methods,
+                    own_virtualized_methods: d.own_virtualized_methods,
+                    own_extracted_methods: d.own_extracted_methods,
+                    own_plaintext_methods: d.own_plaintext_methods,
+                    own_virtualized_percent_of_own: percent(
+                        d.own_virtualized_methods,
+                        d.own_methods,
+                    ),
+                    own_plaintext_percent_of_own: percent(d.own_plaintext_methods, d.own_methods),
+                    protected_percent_of_total: percent(d.protected_methods, d.total_methods),
+                    extracted_percent_of_total: percent(d.extracted_methods, d.total_methods),
+                    plaintext_percent_of_total: percent(d.plaintext_methods, d.total_methods),
+                })
+                .collect(),
+        },
+        optimize: dto::Optimize {
+            level: &opt.level,
+            removed_methods: opt
+                .removed_methods
+                .iter()
+                .map(|m| dto::Removed {
+                    dex_entry: &m.dex_entry,
+                    class_name: &m.class_name,
+                    method_name: &m.method_name,
+                    params: &m.params,
+                    return_type: &m.return_type,
+                    code_bytes: m.code_bytes,
+                })
+                .collect(),
+            removed_code_bytes: opt.removed_code_bytes,
+            dropped_strings: opt.dropped_strings,
+            dropped_string_bytes: opt.dropped_string_bytes,
+            duplicate_string_values: opt.duplicate_string_values,
+            hierarchy_classes: opt.hierarchy_classes,
+            kept_reasons: &opt.kept_reasons,
+        },
+        dex_encrypt: dto::DexEncrypt {
+            enabled: dex.enabled,
+            extracted: dex
+                .extracted
+                .iter()
+                .map(|e| dto::Extracted {
+                    dex_entry: &e.dex_entry,
+                    methods: e.method_count,
+                    raw_bytes: e.raw_bytes,
+                    compressed_bytes: e.compressed_bytes,
+                })
+                .collect(),
+            exempted: dex
+                .exempted
+                .iter()
+                .map(|e| dto::Exempted {
+                    dex_entry: &e.dex_entry,
+                    reason: &e.reason,
+                    path: &e.path,
+                })
+                .collect(),
+            truncated_frontier: &dex.truncated_frontier,
+            secondary_dex_count: secondary,
+            extracted_dex_count: dex.extracted.len(),
+            exempted_dex_count: dex.exempted.len(),
+            encryption_rate_percent: if secondary == 0 {
+                0.0
+            } else {
+                dex.extracted.len() as f64 * 100.0 / secondary as f64
+            },
+            provider_authority: dex.provider_authority.as_deref(),
+        },
+        rules_source: &report.rules_source,
+        scope: &report.scope,
+        include_rules: &report.include_rules,
+        exclude_rules: &report.exclude_rules,
+        annotation_rules: &report.annotation_rules,
+        rule_hits: dto::RuleHits {
+            include: &report.include_rule_hits,
+            exclude: &report.exclude_rule_hits,
+            annotations: &report.annotation_rule_hits,
+        },
+        payload_injected: report.payload_injected,
+        bridge_dex_entry: report.bridge_dex_entry.as_deref(),
+        injected_native_libraries: &report.injected_native_libraries,
+        signer_certificate_sha256: &report.signer_certificate_sha256,
+        sizes: dto::Sizes {
+            input_bytes: report.sizes.input_bytes,
+            output_bytes: report.sizes.output_bytes,
+            growth_bytes: report.sizes.growth_bytes(),
+            input_dex_bytes: report.sizes.input_dex_bytes,
+            output_dex_bytes: report.sizes.output_dex_bytes,
+            payload_bytes: report.sizes.payload_bytes,
+            extracted_payload_bytes: report.sizes.extracted_payload_bytes,
+            injected_native_bytes: report.sizes.injected_native_bytes,
+            input_other_bytes: report.sizes.input_other_bytes,
+            output_other_bytes: report.sizes.output_other_bytes,
+            input_overhead_bytes: report.sizes.input_overhead_bytes,
+            output_overhead_bytes: report.sizes.output_overhead_bytes,
+            shield_16kb_ok: report.sizes.shield_16kb_ok,
+            preexisting_non_16kb_libraries: &report.sizes.preexisting_non_16kb_libraries,
+        },
+        warnings: &report.warnings,
+    };
+    let mut buf = Vec::new();
+    let mut serializer =
+        serde_json::ser::Serializer::with_formatter(&mut buf, ReportFormatter::default());
+    // DTO serialization into an in-memory buffer cannot fail for
+    // these plain data types; fall back to an empty object rather
+    // than panicking if it ever does.
+    if serde::Serialize::serialize(&dto, &mut serializer).is_err() {
+        return "{}\n".to_string();
     }
-    out.push_str("\n  ],\n  \"skipped\": [");
-    for (i, method) in report.skipped.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "\n    {{\"dex\": \"{}\", \"class\": \"{}\", \"method\": \"{}\", \"params\": \"{}\", \"return\": \"{}\", \"skip_reason\": \"{}\"}}",
-            json_escape(&method.dex_entry),
-            json_escape(&method.class_name),
-            json_escape(&method.method_name),
-            json_escape(&method.params),
-            json_escape(&method.return_type),
-            method.reason.as_str(),
-        ));
-    }
-    out.push_str("\n  ],\n");
-    out.push_str(&coverage_json(&report.coverage));
-    out.push_str(&optimize_json(&report.optimize));
-    out.push_str(&dex_encrypt_json(report));
-    out.push_str(&format!(
-        "  \"rules_source\": \"{}\",\n  \"scope\": \"{}\",\n  \"include_rules\": [{}],\n  \"exclude_rules\": [{}],\n  \"annotation_rules\": [{}],\n  \"rule_hits\": {{\"include\": [{}], \"exclude\": [{}], \"annotations\": [{}]}},\n  \"payload_injected\": {},\n  \"bridge_dex_entry\": {},\n  \"injected_native_libraries\": [{}],\n  \"signer_certificate_sha256\": \"{}\",\n  \"sizes\": {{\"input_bytes\": {}, \"output_bytes\": {}, \"growth_bytes\": {}, \"input_dex_bytes\": {}, \"output_dex_bytes\": {}, \"payload_bytes\": {}, \"extracted_payload_bytes\": {}, \"injected_native_bytes\": {}, \"input_other_bytes\": {}, \"output_other_bytes\": {}, \"input_overhead_bytes\": {}, \"output_overhead_bytes\": {}, \"shield_16kb_ok\": {}, \"preexisting_non_16kb_libraries\": [{}]}},\n  \"warnings\": [{}]\n}}\n",
-        json_escape(&report.rules_source),
-        json_escape(&report.scope),
-        report
-            .include_rules
-            .iter()
-            .map(|rule| format!("\"{}\"", json_escape(rule)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        report
-            .exclude_rules
-            .iter()
-            .map(|rule| format!("\"{}\"", json_escape(rule)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        report
-            .annotation_rules
-            .iter()
-            .map(|rule| format!("\"{}\"", json_escape(rule)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        report
-            .include_rule_hits
-            .iter()
-            .map(|hits| hits.to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-        report
-            .exclude_rule_hits
-            .iter()
-            .map(|hits| hits.to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-        report
-            .annotation_rule_hits
-            .iter()
-            .map(|hits| hits.to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-        report.payload_injected,
-        report
-            .bridge_dex_entry
-            .as_ref()
-            .map(|name| format!("\"{}\"", json_escape(name)))
-            .unwrap_or_else(|| "null".to_string()),
-        report
-            .injected_native_libraries
-            .iter()
-            .map(|name| format!("\"{}\"", json_escape(name)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        json_escape(&report.signer_certificate_sha256),
-        report.sizes.input_bytes,
-        report.sizes.output_bytes,
-        report.sizes.growth_bytes(),
-        report.sizes.input_dex_bytes,
-        report.sizes.output_dex_bytes,
-        report.sizes.payload_bytes,
-        report.sizes.extracted_payload_bytes,
-        report.sizes.injected_native_bytes,
-        report.sizes.input_other_bytes,
-        report.sizes.output_other_bytes,
-        report.sizes.input_overhead_bytes,
-        report.sizes.output_overhead_bytes,
-        report.sizes.shield_16kb_ok,
-        report
-            .sizes
-            .preexisting_non_16kb_libraries
-            .iter()
-            .map(|name| format!("\"{}\"", json_escape(name)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        report
-            .warnings
-            .iter()
-            .map(|warning| format!("\"{}\"", json_escape(warning)))
-            .collect::<Vec<_>>()
-            .join(", "),
-    ));
+    let mut out = String::from_utf8(buf).unwrap_or_default();
+    out.push('\n');
     out
 }
 
