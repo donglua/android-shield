@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <shield/apk_mmap.hpp>
+#include <shield/resolution_cache.hpp>
 #include <shield/runtime_state.hpp>
 #include <shield/vmp_interpreter.hpp>
 #include <shld_isa.h>
@@ -18,6 +19,15 @@ namespace {
 // fallback yields no bytes the program stays unloaded and exec*
 // entry points throw with the recorded load status.
 void throw_runtime(JNIEnv* env, const std::string& message) {
+    const shield::runtime::ResolutionHandle cached =
+        shield::runtime::resolve_class_cached(env, "java/lang/RuntimeException");
+    if (cached) {
+        env->ThrowNew(cached.cls(), message.c_str());
+        return;
+    }
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+    }
     jclass exc = env->FindClass("java/lang/RuntimeException");
     if (exc != nullptr) {
         env->ThrowNew(exc, message.c_str());
@@ -238,12 +248,8 @@ const shield::container::VmpProgram* require_program(JNIEnv* env) {
     const shield::container::VmpProgram* program =
         shield::runtime::loaded_program();
     if (program == nullptr) {
-        jclass exc = env->FindClass("java/lang/RuntimeException");
-        if (exc != nullptr) {
-            env->ThrowNew(exc, shield::status_to_string(
-                                   shield::runtime::load_status()));
-            env->DeleteLocalRef(exc);
-        }
+        throw_runtime(env, shield::status_to_string(
+                               shield::runtime::load_status()));
     }
     return program;
 }

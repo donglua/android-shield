@@ -581,11 +581,26 @@ jclass load_via_app_loader(JNIEnv* env, const char* findclass_name,
     if (!for_name) {
         return nullptr;
     }
-    std::string dotted(findclass_name);
-    for (char& ch : dotted) {
-        if (ch == '/') ch = '.';
+    const std::size_t name_len =
+        findclass_name != nullptr ? std::strlen(findclass_name) : 0;
+    char dotted_stack[256];
+    std::string dotted_heap;
+    const char* dotted_cstr = nullptr;
+    if (name_len < sizeof(dotted_stack)) {
+        for (std::size_t i = 0; i < name_len; ++i) {
+            const char ch = findclass_name[i];
+            dotted_stack[i] = (ch == '/') ? '.' : ch;
+        }
+        dotted_stack[name_len] = '\0';
+        dotted_cstr = dotted_stack;
+    } else {
+        dotted_heap.assign(findclass_name, name_len);
+        for (char& ch : dotted_heap) {
+            if (ch == '/') ch = '.';
+        }
+        dotted_cstr = dotted_heap.c_str();
     }
-    jstring name_str = env->NewStringUTF(dotted.c_str());
+    jstring name_str = env->NewStringUTF(dotted_cstr);
     if (name_str == nullptr) {
         return nullptr;
     }

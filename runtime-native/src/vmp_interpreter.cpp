@@ -1239,6 +1239,7 @@ private:
         kLocalCtorObject = 6,
         kLocalArrayClass = 7,
         kLocalPrimitiveTypeField = 8,
+        kLocalArrayElemClass = 9,
     };
     static std::uint64_t local_key(std::uint32_t idx,
                                    std::uint32_t kind) noexcept {
@@ -1989,7 +1990,8 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
     if (env_ == nullptr) return fail_flow(Status::kUnsupported);
     Flow flow;
 
-    auto new_array_of = [&](const char* desc, jsize length, jobject& out) -> bool {
+    auto new_array_of = [&](std::uint32_t type_idx, const char* desc,
+                            jsize length, jobject& out) -> bool {
         // desc is the array descriptor, e.g. "[I" or "[Ljava/lang/String;".
         if (desc == nullptr || desc[0] != '[' || desc[1] == '\0') return false;
         switch (desc[1]) {
@@ -2003,17 +2005,33 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             case 'D': out = env_->NewDoubleArray(length); return true;
             default: break;
         }
-        // Object / nested array component.
-        std::string component;
-        if (desc[1] == 'L') {
-            const std::size_t len = std::strlen(desc);
-            if (len < 4 || desc[len - 1] != ';') return false;
-            component.assign(desc + 2, len - 3);
-        } else {
-            component = desc + 1;
-        }
-        const runtime::ResolutionHandle elem_cls =
-            runtime::resolve_class_cached(env_, component.c_str());
+        // Object / nested array component (per-frame + global cached,
+        // stack-buffered for normal class names to avoid heap churn).
+        const runtime::ResolutionHandle& elem_cls = local_resolve(
+            local_key(type_idx, kLocalArrayElemClass),
+            [&]() -> runtime::ResolutionHandle {
+                char stack_buf[256];
+                std::string heap_buf;
+                const char* comp_name = nullptr;
+                if (desc[1] == 'L') {
+                    const std::size_t len = std::strlen(desc);
+                    if (len < 4 || desc[len - 1] != ';') {
+                        return runtime::ResolutionHandle{};
+                    }
+                    const std::size_t comp_len = len - 3;
+                    if (comp_len < sizeof(stack_buf)) {
+                        std::memcpy(stack_buf, desc + 2, comp_len);
+                        stack_buf[comp_len] = '\0';
+                        comp_name = stack_buf;
+                    } else {
+                        heap_buf.assign(desc + 2, comp_len);
+                        comp_name = heap_buf.c_str();
+                    }
+                } else {
+                    comp_name = desc + 1;
+                }
+                return runtime::resolve_class_cached(env_, comp_name);
+            });
         if (!elem_cls) return false;
         out = env_->NewObjectArray(length, elem_cls.cls(), nullptr);
         return true;
@@ -2030,9 +2048,10 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                 return raise("java/lang/NegativeArraySizeException",
                              Status::kJniException, message);
             }
-            const char* array_desc = type_descriptor(read_u32_le(c + 3));
+            const std::uint32_t type_idx = read_u32_le(c + 3);
+            const char* array_desc = type_descriptor(type_idx);
             jobject array = nullptr;
-            if (!new_array_of(array_desc, length, array)) {
+            if (!new_array_of(type_idx, array_desc, length, array)) {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
             }
@@ -2278,7 +2297,7 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
             if (!need(6 + argc)) return fail_flow(Status::kPcOutOfBounds);
             const char* desc = type_descriptor(type_idx);
             jobject array = nullptr;
-            if (!new_array_of(desc, static_cast<jsize>(argc), array)) {
+            if (!new_array_of(type_idx, desc, static_cast<jsize>(argc), array)) {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
             }
