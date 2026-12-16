@@ -1744,7 +1744,15 @@ pub fn protect(
     let unsigned = workspace.repack()?;
     let signed = sign_apk(&unsigned, options.signing_key, &SignOptions::default())?;
     // Self-verify before handing the artifact back.
-    verify_apk(&signed, Some(&report.signer_certificate_sha256))?;
+    let verification = verify_apk(&signed, Some(&report.signer_certificate_sha256))?;
+    if !verification.alignment_violations.is_empty() {
+        return Err(PipelineError::Apk(ApkError::BadWorkspace {
+            reason: format!(
+                "repacked APK has {} alignment violation(s)",
+                verification.alignment_violations.len()
+            ),
+        }));
+    }
     report.sizes = size_breakdown(
         input,
         &input_archive,

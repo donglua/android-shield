@@ -415,6 +415,12 @@ mod tests {
         let shield_so = archive.entry("lib/arm64-v8a/libshield.so").unwrap();
         assert_eq!(shield_so.method, CompressionMethod::Stored);
         assert_eq!(shield_so.data_offset % 16_384, 0);
+        let arsc = archive.entry("resources.arsc").unwrap();
+        assert_eq!(arsc.data_offset % 4, 0);
+        assert_eq!(
+            archive.entry("AndroidManifest.xml").unwrap().method,
+            CompressionMethod::Deflated
+        );
         let payload = archive.entry(SHIELD_DAT_PATH).unwrap();
         assert_eq!(payload.method, CompressionMethod::Stored);
         assert_eq!(payload.data_offset % 4, 0);
