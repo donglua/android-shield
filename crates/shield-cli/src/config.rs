@@ -226,6 +226,10 @@ pub struct Config {
     /// Skip high-frequency Android UI rendering, layout, touch, scrolling,
     /// adapter, animation, and GL frame callbacks (default `true`).
     pub skip_hot_ui: bool,
+    /// Skip `androidx.*` and common open-source third-party library classes
+    /// by default (even under `scope: all`) unless explicitly opted in
+    /// via `vmp.rules.include` or `vmp.rules.annotations` (default `true`).
+    pub skip_third_party: bool,
     /// Pre-virtualization optimization level (default `Off`).
     pub optimize: OptimizeLevel,
     /// Extract secondary DEX files (`classes2.dex` and up) into
@@ -290,6 +294,7 @@ impl Default for Config {
             skip_unsupported: true,
             skip_trivial: true,
             skip_hot_ui: true,
+            skip_third_party: true,
             optimize: OptimizeLevel::Off,
             dex_encrypt_enabled: false,
             dex_encrypt_min_ratio: DEFAULT_DEX_ENCRYPT_MIN_RATIO,
@@ -707,6 +712,10 @@ impl Config {
                             "skipHotUi" => {
                                 config.skip_hot_ui = as_bool(vmp_node, *vmp_line, "vmp.skipHotUi")?;
                             }
+                            "skipThirdParty" => {
+                                config.skip_third_party =
+                                    as_bool(vmp_node, *vmp_line, "vmp.skipThirdParty")?;
+                            }
                             "rules" => {
                                 for (rule_key, rule_node, rule_line) in
                                     as_map(vmp_node, *vmp_line, "vmp.rules")?
@@ -1108,6 +1117,9 @@ vmp:
         assert!(Config::default().skip_hot_ui);
         let no_hot_ui_cfg = Config::parse("vmp:\n  skipHotUi: false\n").unwrap();
         assert!(!no_hot_ui_cfg.skip_hot_ui);
+        assert!(Config::default().skip_third_party);
+        let no_third_party_cfg = Config::parse("vmp:\n  skipThirdParty: false\n").unwrap();
+        assert!(!no_third_party_cfg.skip_third_party);
         let provider_cfg =
             Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: provider\n").unwrap();
         assert_eq!(provider_cfg.dex_entry_mode, DexEntryMode::Provider);

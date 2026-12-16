@@ -56,6 +56,9 @@ pub enum SkipReason {
     /// High-frequency Android UI rendering, layout, touch, scrolling,
     /// adapter, animation, or GL frame callback skipped to preserve frame rate.
     HotUiMethod,
+    /// AndroidX or common open-source third-party library class skipped
+    /// by default to avoid interpreter/JNI overhead on public SDK code.
+    ThirdPartyLibrary,
 }
 
 impl SkipReason {
@@ -75,6 +78,7 @@ impl SkipReason {
             SkipReason::CallerClassLoaderSensitive => "CALLER_CLASSLOADER_SENSITIVE",
             SkipReason::TrivialMethod => "TRIVIAL_METHOD",
             SkipReason::HotUiMethod => "HOT_UI_METHOD",
+            SkipReason::ThirdPartyLibrary => "THIRD_PARTY_LIBRARY",
         }
     }
 }
@@ -3113,6 +3117,38 @@ pub fn check_hot_ui_method(
     }
 }
 
+/// Package prefixes of AndroidX and common open-source third-party
+/// libraries skipped by default when `vmp.skipThirdParty` is enabled.
+pub const THIRD_PARTY_PACKAGE_PREFIXES: &[&str] = &[
+    "androidx.",
+    "android.support.",
+    "kotlin.",
+    "kotlinx.",
+    "com.google.android.material.",
+    "com.google.gson.",
+    "com.google.protobuf.",
+    "okhttp3.",
+    "okio.",
+    "retrofit2.",
+    "io.netty.",
+    "org.jetbrains.",
+];
+
+/// Return [`Err(SkipReason::ThirdPartyLibrary)`] when `class_descriptor`
+/// (in either Dalvik `L...;` or dotted form) belongs to AndroidX or a
+/// well-known open-source third-party library package.
+pub fn check_third_party_library(class_descriptor: &str) -> Result<(), SkipReason> {
+    let normalized = normalize_class_name(class_descriptor);
+    if THIRD_PARTY_PACKAGE_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        Err(SkipReason::ThirdPartyLibrary)
+    } else {
+        Ok(())
+    }
+}
+
 /// §4.3 `UNSUPPORTED_DEX_FEATURE`: the DEX is skipped whole when a
 /// rewrite would silently lose or corrupt data:
 /// - a `hiddenapi_class_data_item` (`0xF000`) section, whose flags
@@ -3270,6 +3306,10 @@ mod tests {
         );
         assert_eq!(SkipReason::TrivialMethod.as_str(), "TRIVIAL_METHOD");
         assert_eq!(SkipReason::HotUiMethod.as_str(), "HOT_UI_METHOD");
+        assert_eq!(
+            SkipReason::ThirdPartyLibrary.as_str(),
+            "THIRD_PARTY_LIBRARY"
+        );
     }
     #[test]
     fn glob_matching_boundaries() {
@@ -4145,6 +4185,42 @@ com.example.Unrenamed -> com.example.Unrenamed:
                 Ok(()),
                 "{cls}->{name}{params}"
             );
+        }
+    }
+
+    #[test]
+    fn third_party_library_skips_oss_sdks_and_keeps_app_classes() {
+        let skipped = [
+            "Landroidx/core/app/ActivityCompat;",
+            "Landroid/support/v4/app/Fragment;",
+            "Lkotlin/collections/CollectionsKt;",
+            "Lkotlinx/coroutines/BuildersKt;",
+            "Lcom/google/android/material/button/MaterialButton;",
+            "Lcom/google/gson/Gson;",
+            "Lcom/google/protobuf/MessageLite;",
+            "Lokhttp3/OkHttpClient;",
+            "okhttp3.Request",
+            "Lokio/Buffer;",
+            "Lretrofit2/Retrofit;",
+            "Lio/netty/channel/ChannelHandler;",
+            "Lorg/jetbrains/annotations/NotNull;",
+        ];
+        for cls in skipped {
+            assert_eq!(
+                check_third_party_library(cls),
+                Err(SkipReason::ThirdPartyLibrary),
+                "{cls}"
+            );
+        }
+
+        let kept = [
+            "Lcom/example/app/App;",
+            "Lcom/example/Calc;",
+            "Lcom/example/androidx/Helper;",
+            "Lokhttp3fake/Client;",
+        ];
+        for cls in kept {
+            assert_eq!(check_third_party_library(cls), Ok(()), "{cls}");
         }
     }
 

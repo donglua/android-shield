@@ -675,6 +675,7 @@ impl<'a> ProtectContext<'a> {
                     capacity.check()
                 }
             });
+                let explicit_includes = &effective.rules.include[effective.baseline_include_len..];
                 for method in selected {
                     let skip = |report: &mut ProtectReport, reason: SkipReason| {
                         report.skipped.push(SkippedMethod {
@@ -726,6 +727,26 @@ impl<'a> ProtectContext<'a> {
                                             &method.method_name,
                                             &method.params,
                                         )
+                                    } else {
+                                        Ok(())
+                                    }
+                                })
+                                .and_then(|()| {
+                                    if config.skip_third_party && !method.via_annotation {
+                                        let explicitly_included =
+                                            explicit_includes.iter().any(|pat| {
+                                                pat.matches(
+                                                    &method.class_name,
+                                                    &method.method_name,
+                                                    &method.params,
+                                                    &method.return_type,
+                                                )
+                                            });
+                                        if explicitly_included {
+                                            Ok(())
+                                        } else {
+                                            check_third_party_library(&method.class_name)
+                                        }
                                     } else {
                                         Ok(())
                                     }
