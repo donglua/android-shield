@@ -223,6 +223,9 @@ pub struct Config {
     /// empty/const returns, simple getters/setters, 1-call delegators)
     /// to avoid unnecessary JNI round-trips (default `true`).
     pub skip_trivial: bool,
+    /// Skip high-frequency Android UI rendering, layout, touch, scrolling,
+    /// adapter, animation, and GL frame callbacks (default `true`).
+    pub skip_hot_ui: bool,
     /// Pre-virtualization optimization level (default `Off`).
     pub optimize: OptimizeLevel,
     /// Extract secondary DEX files (`classes2.dex` and up) into
@@ -286,6 +289,7 @@ impl Default for Config {
             rules_source: RulesSource::Default,
             skip_unsupported: true,
             skip_trivial: true,
+            skip_hot_ui: true,
             optimize: OptimizeLevel::Off,
             dex_encrypt_enabled: false,
             dex_encrypt_min_ratio: DEFAULT_DEX_ENCRYPT_MIN_RATIO,
@@ -700,6 +704,9 @@ impl Config {
                                 config.skip_trivial =
                                     as_bool(vmp_node, *vmp_line, "vmp.skipTrivial")?;
                             }
+                            "skipHotUi" => {
+                                config.skip_hot_ui = as_bool(vmp_node, *vmp_line, "vmp.skipHotUi")?;
+                            }
                             "rules" => {
                                 for (rule_key, rule_node, rule_line) in
                                     as_map(vmp_node, *vmp_line, "vmp.rules")?
@@ -1098,6 +1105,9 @@ vmp:
         assert!(Config::default().skip_trivial);
         let no_trivial_cfg = Config::parse("vmp:\n  skipTrivial: false\n").unwrap();
         assert!(!no_trivial_cfg.skip_trivial);
+        assert!(Config::default().skip_hot_ui);
+        let no_hot_ui_cfg = Config::parse("vmp:\n  skipHotUi: false\n").unwrap();
+        assert!(!no_hot_ui_cfg.skip_hot_ui);
         let provider_cfg =
             Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: provider\n").unwrap();
         assert_eq!(provider_cfg.dex_entry_mode, DexEntryMode::Provider);

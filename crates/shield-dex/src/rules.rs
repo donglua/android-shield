@@ -53,6 +53,9 @@ pub enum SkipReason {
     /// empty `return-void`, constant return, simple field getter/setter,
     /// or 1-call tail delegator) skipped to avoid unnecessary JNI overhead.
     TrivialMethod,
+    /// High-frequency Android UI rendering, layout, touch, scrolling,
+    /// adapter, animation, or GL frame callback skipped to preserve frame rate.
+    HotUiMethod,
 }
 
 impl SkipReason {
@@ -71,6 +74,7 @@ impl SkipReason {
             SkipReason::ValidationFailed => "VALIDATION_FAILED",
             SkipReason::CallerClassLoaderSensitive => "CALLER_CLASSLOADER_SENSITIVE",
             SkipReason::TrivialMethod => "TRIVIAL_METHOD",
+            SkipReason::HotUiMethod => "HOT_UI_METHOD",
         }
     }
 }
@@ -3059,6 +3063,56 @@ pub fn check_trivial_method(access_flags: u32, code: &CodeItem) -> Result<(), Sk
     }
 }
 
+/// Return [`Err(SkipReason::HotUiMethod)`] when a method matches a
+/// high-frequency Android UI rendering, layout, touch, scrolling, adapter,
+/// animation, Choreographer, or OpenGL frame callback whose per-frame JNI
+/// overhead would degrade frame rates in full-VMP mode.
+///
+/// Generic names such as `draw` are gated on Android UI framework parameter
+/// descriptors (e.g. `(Landroid/graphics/Canvas;)`) so unrelated business
+/// methods are not over-skipped.
+pub fn check_hot_ui_method(
+    class_descriptor: &str,
+    method_name: &str,
+    proto_or_params: &str,
+) -> Result<(), SkipReason> {
+    let _ = class_descriptor;
+    let params = proto_or_params
+        .find(')')
+        .map_or(proto_or_params, |end| &proto_or_params[..=end]);
+
+    let is_hot = match method_name {
+        "onDraw" | "dispatchDraw" | "draw" => params == "(Landroid/graphics/Canvas;)",
+        "onMeasure" => params == "(II)",
+        "onLayout" => params == "(ZIIII)",
+        "onSizeChanged" | "onScrollChanged" => params == "(IIII)",
+        "onTouchEvent" | "dispatchTouchEvent" | "onInterceptTouchEvent" => {
+            params == "(Landroid/view/MotionEvent;)"
+        }
+        "computeScroll" => params == "()",
+        "onBindViewHolder" => {
+            params.starts_with("(L")
+                && (params.ends_with(";I)") || params.ends_with(";ILjava/util/List;)"))
+        }
+        "onCreateViewHolder" => params == "(Landroid/view/ViewGroup;I)",
+        "getView" => params == "(ILandroid/view/View;Landroid/view/ViewGroup;)",
+        "bindView" => {
+            params == "(Landroid/view/View;Landroid/content/Context;Landroid/database/Cursor;)"
+        }
+        "getItemViewType" => params == "(I)",
+        "onAnimationUpdate" => params == "(Landroid/animation/ValueAnimator;)",
+        "doFrame" => params == "(J)",
+        "onDrawFrame" => params == "(Ljavax/microedition/khronos/opengles/GL10;)",
+        _ => false,
+    };
+
+    if is_hot {
+        Err(SkipReason::HotUiMethod)
+    } else {
+        Ok(())
+    }
+}
+
 /// §4.3 `UNSUPPORTED_DEX_FEATURE`: the DEX is skipped whole when a
 /// rewrite would silently lose or corrupt data:
 /// - a `hiddenapi_class_data_item` (`0xF000`) section, whose flags
@@ -3214,6 +3268,8 @@ mod tests {
             SkipReason::UnsupportedDexFeature.as_str(),
             "UNSUPPORTED_DEX_FEATURE"
         );
+        assert_eq!(SkipReason::TrivialMethod.as_str(), "TRIVIAL_METHOD");
+        assert_eq!(SkipReason::HotUiMethod.as_str(), "HOT_UI_METHOD");
     }
     #[test]
     fn glob_matching_boundaries() {
@@ -3986,6 +4042,110 @@ com.example.Unrenamed -> com.example.Unrenamed:
         );
         // Arithmetic (add-int; return) is NOT trivial.
         assert_eq!(check_trivial_method(0x0001, &add_code), Ok(()));
+    }
+
+    #[test]
+    fn hot_ui_method_skips_frame_callbacks_and_keeps_business_methods() {
+        let hot_cases = [
+            (
+                "Lcom/example/ChartView;",
+                "onDraw",
+                "(Landroid/graphics/Canvas;)",
+            ),
+            (
+                "Lcom/example/ChartView;",
+                "dispatchDraw",
+                "(Landroid/graphics/Canvas;)V",
+            ),
+            (
+                "Lcom/example/ChartView;",
+                "draw",
+                "(Landroid/graphics/Canvas;)",
+            ),
+            ("Lcom/example/ChartView;", "onMeasure", "(II)"),
+            ("Lcom/example/ChartView;", "onLayout", "(ZIIII)"),
+            ("Lcom/example/ChartView;", "onSizeChanged", "(IIII)"),
+            (
+                "Lcom/example/ChartView;",
+                "onTouchEvent",
+                "(Landroid/view/MotionEvent;)",
+            ),
+            (
+                "Lcom/example/ChartView;",
+                "dispatchTouchEvent",
+                "(Landroid/view/MotionEvent;)",
+            ),
+            (
+                "Lcom/example/ChartView;",
+                "onInterceptTouchEvent",
+                "(Landroid/view/MotionEvent;)",
+            ),
+            ("Lcom/example/ChartView;", "onScrollChanged", "(IIII)"),
+            ("Lcom/example/ChartView;", "computeScroll", "()"),
+            (
+                "Lcom/example/OrderAdapter;",
+                "onBindViewHolder",
+                "(Lcom/example/OrderAdapter$VH;I)",
+            ),
+            (
+                "Lcom/example/OrderAdapter;",
+                "onBindViewHolder",
+                "(Landroidx/recyclerview/widget/RecyclerView$ViewHolder;ILjava/util/List;)",
+            ),
+            (
+                "Lcom/example/OrderAdapter;",
+                "onCreateViewHolder",
+                "(Landroid/view/ViewGroup;I)",
+            ),
+            (
+                "Lcom/example/LegacyAdapter;",
+                "getView",
+                "(ILandroid/view/View;Landroid/view/ViewGroup;)",
+            ),
+            (
+                "Lcom/example/CursorListAdapter;",
+                "bindView",
+                "(Landroid/view/View;Landroid/content/Context;Landroid/database/Cursor;)",
+            ),
+            ("Lcom/example/OrderAdapter;", "getItemViewType", "(I)"),
+            (
+                "Lcom/example/FadeAnim;",
+                "onAnimationUpdate",
+                "(Landroid/animation/ValueAnimator;)",
+            ),
+            ("Lcom/example/VsyncTicker;", "doFrame", "(J)"),
+            (
+                "Lcom/example/KLineRenderer;",
+                "onDrawFrame",
+                "(Ljavax/microedition/khronos/opengles/GL10;)",
+            ),
+        ];
+        for (cls, name, params) in hot_cases {
+            assert_eq!(
+                check_hot_ui_method(cls, name, params),
+                Err(SkipReason::HotUiMethod),
+                "{cls}->{name}{params}"
+            );
+        }
+
+        let keep_cases = [
+            ("Lcom/example/Lottery;", "draw", "()"),
+            ("Lcom/example/Lottery;", "draw", "(I)"),
+            ("Lcom/example/Repo;", "getView", "(Ljava/lang/String;)"),
+            (
+                "Lcom/example/RiskEngine;",
+                "evaluate",
+                "(Ljava/lang/String;J)",
+            ),
+            ("Lcom/example/ChartView;", "onDraw", "(I)"),
+        ];
+        for (cls, name, params) in keep_cases {
+            assert_eq!(
+                check_hot_ui_method(cls, name, params),
+                Ok(()),
+                "{cls}->{name}{params}"
+            );
+        }
     }
 
     #[test]

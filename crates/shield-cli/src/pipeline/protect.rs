@@ -719,6 +719,17 @@ impl<'a> ProtectContext<'a> {
                                         Ok(())
                                     }
                                 })
+                                .and_then(|()| {
+                                    if config.skip_hot_ui {
+                                        check_hot_ui_method(
+                                            &method.class_name,
+                                            &method.method_name,
+                                            &method.params,
+                                        )
+                                    } else {
+                                        Ok(())
+                                    }
+                                })
                         })
                         .unwrap_or(Ok(()))
                     });
