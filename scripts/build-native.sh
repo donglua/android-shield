@@ -23,6 +23,7 @@
 #                      to CMake as SHIELD_CLANG_BIN
 #   SHIELD_OLLVM_FLAGS Optional extra flags, forwarded to CMake
 #   SHIELD_DEBUG_LOGS  Set to 1 to keep debug logcat output; default 0 (stripped)
+#   SHIELD_PRIVATE_PEPPER Optional private release factor mixed into key shares
 #
 # Usage: scripts/build-native.sh [--check]
 #   --check  Validate the toolchain and print the commands that
@@ -128,6 +129,11 @@ build_abi() {
         cmake_args+=("-DSHIELD_DEBUG_LOGS=ON")
     else
         cmake_args+=("-DSHIELD_DEBUG_LOGS=OFF")
+    fi
+    if [[ -n "${SHIELD_PRIVATE_PEPPER:-}" ]]; then
+        local pepper_hex
+        pepper_hex="$(python3 -c 'import hashlib,os; print(hashlib.sha256(b"SHLD_PEPPER_V1" + os.environ["SHIELD_PRIVATE_PEPPER"].encode()).hexdigest())')"
+        cmake_args+=("-DSHIELD_PRIVATE_PEPPER_HEX=$pepper_hex")
     fi
     if [[ -n "${SHIELD_CLANG_BIN:-}" ]]; then
         cmake_args+=("-DSHIELD_CLANG_BIN=$SHIELD_CLANG_BIN")

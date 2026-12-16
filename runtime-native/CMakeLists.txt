@@ -10,12 +10,18 @@ project(shield_runtime VERSION 0.1.0 LANGUAGES CXX)
 
 set(SHIELD_OLLVM_FLAGS "" CACHE STRING "Additional flags for an OLLVM-compatible Clang")
 option(SHIELD_DEBUG_LOGS "Enable debug logcat output in runtime-native" OFF)
+set(SHIELD_PRIVATE_PEPPER_HEX "" CACHE STRING "Optional 64-hex-char private pepper digest")
 
 add_library(shield_build_flags INTERFACE)
 target_compile_features(shield_build_flags INTERFACE cxx_std_17)
 target_compile_definitions(shield_build_flags INTERFACE
     SHIELD_DEBUG_LOGS=$<BOOL:${SHIELD_DEBUG_LOGS}>
 )
+if(SHIELD_PRIVATE_PEPPER_HEX)
+    target_compile_definitions(shield_build_flags INTERFACE
+        SHIELD_PRIVATE_PEPPER_HEX="${SHIELD_PRIVATE_PEPPER_HEX}"
+    )
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(shield_build_flags INTERFACE

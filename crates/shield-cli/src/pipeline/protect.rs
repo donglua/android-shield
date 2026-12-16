@@ -1,4 +1,8 @@
-use super::crypto::{derive_payload_key, random_u64, splitmix, vmp_section};
+use super::crypto::{
+    derive_payload_key, derive_payload_key_with_root, has_patchable_key_slot,
+    patch_libshield_key_slot, private_pepper_digest, random_bytes, random_u64, splitmix,
+    vmp_section,
+};
 use super::dex_encrypt::check_dex_encrypt_startup_classes;
 use super::report::{build_coverage, render_rule, size_breakdown, DexCounts};
 use super::*;
@@ -1185,6 +1189,7 @@ impl<'a> ProtectContext<'a> {
 
         // Emit one SHLD container: VMP sections when methods were
         // virtualized, one DEX_ENCRYPTED section per extracted DEX.
+        let mut per_apk_master_key: Option<[u8; 32]> = None;
         if !report.protected.is_empty() || !extracted_dex_bytes.is_empty() {
             let seed = match options.seed {
                 Some(seed) => seed,
@@ -1197,7 +1202,23 @@ impl<'a> ProtectContext<'a> {
             base_nonce[8..].copy_from_slice(&splitmix(&mut stream).to_le_bytes()[..4]);
             let salt_words = splitmix(&mut stream).to_le_bytes();
             let salt = [salt_words[0], salt_words[1], salt_words[2], salt_words[3]];
-            let key = derive_payload_key(&salt);
+            // Per-APK key only when every injected ABI library carries a
+            // patchable slot; a single unpatched (older) .so would fall
+            // back to the fast-mode root key and fail to decrypt.
+            let patchable_native = !options.native_libraries.is_empty()
+                && options
+                    .native_libraries
+                    .iter()
+                    .all(|(_, bytes)| has_patchable_key_slot(bytes));
+            per_apk_master_key = if patchable_native {
+                Some(random_bytes::<32>()?)
+            } else {
+                None
+            };
+            let key = match per_apk_master_key {
+                Some(ref master) => derive_payload_key_with_root(master, &salt),
+                None => derive_payload_key(&salt),
+            };
             let header = ShldHeader::new(base_nonce, salt, 0, 0);
             let mut sections: Vec<SectionInput> = Vec::new();
             if !report.protected.is_empty() {
@@ -1346,10 +1367,19 @@ impl<'a> ProtectContext<'a> {
             );
         }
         if !options.native_libraries.is_empty() {
-            let libraries = &options.native_libraries;
+            let pepper_digest = private_pepper_digest();
+            let mut patched_libraries: Vec<(String, Vec<u8>)> =
+                Vec::with_capacity(options.native_libraries.len());
+            for (abi, bytes) in &options.native_libraries {
+                let mut lib_bytes = bytes.clone();
+                if let Some(ref master) = per_apk_master_key {
+                    patch_libshield_key_slot(&mut lib_bytes, master, &pepper_digest)?;
+                }
+                patched_libraries.push((abi.clone(), lib_bytes));
+            }
             report.injected_native_libraries =
                 workspace.inject_native_libraries(config.abi_filter, &|abi| {
-                    libraries
+                    patched_libraries
                         .iter()
                         .find(|(name, _)| name == abi)
                         .map(|(_, bytes)| bytes.clone())

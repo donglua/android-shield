@@ -1,13 +1,17 @@
 use super::*;
 
-pub(super) fn random_u64() -> Result<u64, PipelineError> {
+pub(super) fn random_bytes<const N: usize>() -> Result<[u8; N], PipelineError> {
     use std::io::Read;
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; N];
     let mut file = std::fs::File::open("/dev/urandom")
         .map_err(|e| message(format!("failed to open /dev/urandom for CSPRNG: {e}")))?;
     file.read_exact(&mut buf)
         .map_err(|e| message(format!("failed to read /dev/urandom for CSPRNG: {e}")))?;
-    Ok(u64::from_le_bytes(buf))
+    Ok(buf)
+}
+
+pub(super) fn random_u64() -> Result<u64, PipelineError> {
+    Ok(u64::from_le_bytes(random_bytes::<8>()?))
 }
 
 /// Wrap one VMP section for the container. Bytecode, pool tables
@@ -66,9 +70,133 @@ pub(crate) const FAST_MODE_ROOT_KEY: [u8; 32] = [
 /// and the salt in the SHLD file header, so no key material is
 /// stored in the APK. Certificate binding is a hardened-mode /
 /// RASP concern and is not part of fast-mode derivation.
-pub(super) fn derive_payload_key(salt: &[u8; 4]) -> [u8; 32] {
+pub(super) fn derive_payload_key_with_root(root_key: &[u8; 32], salt: &[u8; 4]) -> [u8; 32] {
     let mut material = Vec::with_capacity(36);
-    material.extend_from_slice(&FAST_MODE_ROOT_KEY);
+    material.extend_from_slice(root_key);
     material.extend_from_slice(salt);
     sha256(&material)
+}
+
+pub(super) fn derive_payload_key(salt: &[u8; 4]) -> [u8; 32] {
+    derive_payload_key_with_root(&FAST_MODE_ROOT_KEY, salt)
+}
+
+pub(super) const KEY_SLOT_SIZE: usize = 112;
+pub(super) const KEY_SLOT_SENTINEL: [u8; 16] = [
+    b'S', b'H', b'L', b'D', b'_', b'K', b'S', b'L', b'O', b'T', b'_', b'V', b'1', 0, 0, 0,
+];
+
+pub(super) fn private_pepper_digest() -> [u8; 32] {
+    match std::env::var("SHIELD_PRIVATE_PEPPER") {
+        Ok(val) if !val.is_empty() => {
+            let mut buf = Vec::with_capacity(14 + val.len());
+            buf.extend_from_slice(b"SHLD_PEPPER_V1");
+            buf.extend_from_slice(val.as_bytes());
+            sha256(&buf)
+        }
+        _ => [0u8; 32],
+    }
+}
+
+pub(super) fn build_obfuscated_key_slot(
+    master_key: &[u8; 32],
+    pepper_digest: &[u8; 32],
+) -> Result<[u8; KEY_SLOT_SIZE], PipelineError> {
+    let mut nonce = random_bytes::<16>()?;
+    if nonce == KEY_SLOT_SENTINEL {
+        nonce[0] ^= 0xff;
+    }
+    let share_a = random_bytes::<32>()?;
+    let share_b = random_bytes::<32>()?;
+    let mut slot = [0u8; KEY_SLOT_SIZE];
+    slot[..16].copy_from_slice(&nonce);
+    slot[16..48].copy_from_slice(&share_a);
+    slot[48..80].copy_from_slice(&share_b);
+    for i in 0..32 {
+        let masked = master_key[i] ^ share_a[i] ^ pepper_digest[i];
+        let rot = u32::from((nonce[i & 15] ^ share_b[i]) & 7);
+        let rotated = masked.rotate_left(rot);
+        let add_mask = share_b[i] ^ nonce[(i + 5) & 15];
+        slot[80 + i] = rotated.wrapping_add(add_mask);
+    }
+    Ok(slot)
+}
+
+#[cfg(test)]
+pub(super) fn reconstruct_key_from_slot(
+    slot: &[u8; KEY_SLOT_SIZE],
+    pepper_digest: &[u8; 32],
+) -> [u8; 32] {
+    let nonce = &slot[..16];
+    let share_a = &slot[16..48];
+    let share_b = &slot[48..80];
+    let share_c = &slot[80..112];
+    let mut key = [0u8; 32];
+    for i in 0..32 {
+        let add_mask = share_b[i] ^ nonce[(i + 5) & 15];
+        let rotated = share_c[i].wrapping_sub(add_mask);
+        let rot = u32::from((nonce[i & 15] ^ share_b[i]) & 7);
+        let masked = rotated.rotate_right(rot);
+        key[i] = masked ^ share_a[i] ^ pepper_digest[i];
+    }
+    key
+}
+
+fn find_key_slot(so_bytes: &[u8]) -> Option<usize> {
+    // The unpatched slot is sentinel || 96 zero bytes. Requiring the zero
+    // tail avoids matching a standalone sentinel constant elsewhere in
+    // .rodata (e.g. the comparison copy in root_key.cpp), which would
+    // patch the wrong bytes and leave the real slot unpatched.
+    so_bytes
+        .windows(KEY_SLOT_SIZE)
+        .position(|w| w[..16] == KEY_SLOT_SENTINEL && w[16..].iter().all(|&b| b == 0))
+}
+
+pub(super) fn has_patchable_key_slot(so_bytes: &[u8]) -> bool {
+    find_key_slot(so_bytes).is_some()
+}
+
+pub(super) fn patch_libshield_key_slot(
+    so_bytes: &mut [u8],
+    master_key: &[u8; 32],
+    pepper_digest: &[u8; 32],
+) -> Result<bool, PipelineError> {
+    let Some(offset) = find_key_slot(so_bytes) else {
+        return Ok(false);
+    };
+    let slot = build_obfuscated_key_slot(master_key, pepper_digest)?;
+    so_bytes[offset..offset + KEY_SLOT_SIZE].copy_from_slice(&slot);
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_apk_csprng_key_and_obfuscated_slot_roundtrip_and_uniqueness() {
+        let key1 = random_bytes::<32>().unwrap();
+        let key2 = random_bytes::<32>().unwrap();
+        assert_ne!(key1, key2);
+        assert_ne!(key1, FAST_MODE_ROOT_KEY);
+
+        let pepper = sha256(b"SHLD_PEPPER_V1release-secret");
+        let slot1 = build_obfuscated_key_slot(&key1, &pepper).unwrap();
+        let slot2 = build_obfuscated_key_slot(&key1, &pepper).unwrap();
+        // Same key produces distinct obfuscated shares each run.
+        assert_ne!(slot1, slot2);
+        assert_ne!(&slot1[..16], &KEY_SLOT_SENTINEL);
+        assert_eq!(reconstruct_key_from_slot(&slot1, &pepper), key1);
+        assert_eq!(reconstruct_key_from_slot(&slot2, &pepper), key1);
+        // Wrong pepper cannot reconstruct the master key.
+        assert_ne!(reconstruct_key_from_slot(&slot1, &[0u8; 32]), key1);
+
+        let mut mock_elf = vec![0u8; 256];
+        mock_elf[64..64 + 16].copy_from_slice(&KEY_SLOT_SENTINEL);
+        assert!(has_patchable_key_slot(&mock_elf));
+        assert!(patch_libshield_key_slot(&mut mock_elf, &key1, &pepper).unwrap());
+        assert!(!has_patchable_key_slot(&mock_elf));
+        let patched: [u8; KEY_SLOT_SIZE] = mock_elf[64..64 + KEY_SLOT_SIZE].try_into().unwrap();
+        assert_eq!(reconstruct_key_from_slot(&patched, &pepper), key1);
+    }
 }
