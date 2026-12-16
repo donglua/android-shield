@@ -300,6 +300,9 @@ fn parse_pkcs1_rsa(der: &[u8]) -> Result<RsaPrivateKey, ApkError> {
             reason: "RSA modulus smaller than 1024 bits",
         });
     }
+    if key.prime1.is_empty() || key.prime2.is_empty() {
+        return Err(bad);
+    }
     Ok(key)
 }
 

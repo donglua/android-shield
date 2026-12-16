@@ -296,6 +296,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
         static_cast<jint>(sizeof(kMethods) / sizeof(kMethods[0])));
     env->DeleteLocalRef(bridge);
     if (registered != JNI_OK) {
+        env->ExceptionClear();
         return JNI_ERR;
     }
     // ShieldProvider ships in the same bridge DEX. When an older

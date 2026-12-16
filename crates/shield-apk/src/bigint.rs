@@ -102,6 +102,9 @@ pub(crate) fn big_mul(a: &BigUint, b: &BigUint) -> BigUint {
 /// reductions (Montgomery setup, CRT recombination), not in the
 /// exponentiation loop.
 pub(crate) fn big_mod(mut value: BigUint, modulus: &BigUint) -> BigUint {
+    if modulus.is_empty() {
+        return Vec::new();
+    }
     if big_cmp(&value, modulus) == std::cmp::Ordering::Less {
         return value;
     }
@@ -366,5 +369,11 @@ mod tests {
         assert_eq!(big_mod(vec![10], &vec![10]), Vec::<u32>::new());
         assert_eq!(big_mod(vec![9], &vec![10]), vec![9]);
         assert_eq!(big_mod(vec![0, 1], &vec![3]), vec![1]); // 2^32 mod 3
+    }
+
+    #[test]
+    fn big_mod_zero_modulus_does_not_panic() {
+        assert_eq!(big_mod(vec![], &vec![]), Vec::<u32>::new());
+        assert_eq!(big_mod(vec![42], &vec![]), Vec::<u32>::new());
     }
 }

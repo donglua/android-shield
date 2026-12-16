@@ -155,9 +155,14 @@ pub(crate) fn decode_u32(insns: &[u16], pc: usize) -> u32 {
 pub(crate) fn branch_target(insns: &[u16], insn: &Instruction) -> Option<i64> {
     let pc = insn.pc as i64;
     let off = match insn.opcode {
-        0x28 => (insns[insn.pc] >> 8) as u8 as i8 as i64,
-        0x29 | 0x32..=0x3d => insns[insn.pc + 1] as i16 as i64,
-        0x2a => decode_u32(insns, insn.pc) as i32 as i64,
+        0x28 => (*insns.get(insn.pc)? >> 8) as u8 as i8 as i64,
+        0x29 | 0x32..=0x3d => *insns.get(insn.pc + 1)? as i16 as i64,
+        0x2a => {
+            if insn.pc + 2 >= insns.len() {
+                return None;
+            }
+            decode_u32(insns, insn.pc) as i32 as i64
+        }
         _ => return None,
     };
     Some(pc + off)
@@ -343,14 +348,18 @@ pub fn build_cfg(code: &CodeItem) -> Result<Cfg, ExtractError> {
         let next = insn.pc + insn.len;
         let mut succ = Vec::new();
         if is_unconditional_branch(insn.opcode) {
-            let t = check_target(insn.pc, branch_target(insns, insn).unwrap())?;
+            let target = branch_target(insns, insn)
+                .ok_or_else(|| malformed(insn.pc, "missing branch target"))?;
+            let t = check_target(insn.pc, target)?;
             leaders.insert(t);
             succ.push(Successor {
                 target_pc: t,
                 kind: EdgeKind::Branch,
             });
         } else if is_conditional_branch(insn.opcode) {
-            let t = check_target(insn.pc, branch_target(insns, insn).unwrap())?;
+            let target = branch_target(insns, insn)
+                .ok_or_else(|| malformed(insn.pc, "missing branch target"))?;
+            let t = check_target(insn.pc, target)?;
             leaders.insert(t);
             succ.push(Successor {
                 target_pc: t,
@@ -3329,5 +3338,16 @@ mod tests {
             lower_method(&dup_switch, &static_sig(&["I"]), &symbols()),
             Err(ExtractError::Skip(SkipReason::ValidationFailed))
         );
+    }
+
+    #[test]
+    fn branch_target_rejects_truncated_instruction() {
+        let insn = Instruction {
+            pc: 0,
+            len: 2,
+            opcode: 0x29,
+            payload: None,
+        };
+        assert_eq!(branch_target(&[0x0029], &insn), None);
     }
 }
