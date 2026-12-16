@@ -158,19 +158,30 @@ Nonce 与密钥派生约定：
   `BaseDexClassLoader.pathList` 反射（灰名单隐藏 API），未来
   Android 版本若收紧，安装会显式抛错而非静默缺类；多版本真机
   矩阵验证尚未完成，启用前应在目标版本实测。
-- **边界**：`Application` 子类、`AppComponentFactory` 及其
-  超类/接口链在 Provider 安装前就被系统实例化/加载，定义
-  它们的 DEX 不能抽取。protect 前置定位 Manifest 声明的
-  启动类所在 DEX：位于次级 DEX 时该 DEX 自动豁免抽取、
-  保留明文在 APK 中（console 警告，`report.json` 的
+- **边界**：`Application` 子类、`AppComponentFactory` 在
+  Provider 安装前就被系统实例化/加载，且类加载与验证会
+  触达其传递引用闭包（超类/接口、字段与方法签名类型、
+  注解、内部类、`<init>`/`<clinit>`/`attachBaseContext`/
+  `onCreate` 代码引用；深度上限 6、总量上限 8192 类，超限
+  豁免全部次级 DEX）。定义闭包内类的 DEX 不能抽取：
+  protect 前置扫描闭包，相关次级 DEX 自动豁免抽取、保留
+  明文在 APK 中（console 警告含闭包规模，`report.json` 的
   `dex_encrypt.exempted[]` 与 `coverage.per_dex[].exempted_dex`
-  明示豁免 DEX 与原因），其余次级 DEX 照常加密；启动类
-  未在任何 DEX 定义时仍明确报错且不产出产物。注意
+  明示豁免 DEX 与原因），其余次级 DEX 照常加密，豁免 DEX
+  不进入解密载荷（不重复挂载）；保留 DEX 重编号连续
+  （豁免 `classes3.dex` 而抽取 `classes2.dex` 时前者改名
+  `classes2.dex`、桥接 DEX 顺延），避免原生 MultiDex
+  断号停载。声明 `initOrder >= 2147483647` 的 Provider 与
+  解密 Provider 同级、可能先实例化，按启动类同等豁免其
+  闭包；更低 `initOrder` 的 Provider 在解密后安装，只
+  警告。全部次级 DEX 都被豁免（实际加密数为 0）时
+  protect 直接报错不产出产物，避免假开启全明文；启动类
+  未在任何 DEX 定义时同样报错。注意
   `minSdk >= 21` 原生 MultiDex 下 AGP/D8 忽略
   `multiDexKeepProguard`、`-keep` 只防裁剪混淆不控制分包，
   构建侧把启动类放进主 DEX 只能靠 AGP 8+ DEX 布局优化
   （Baseline/Startup Profile），属可选优化而非接入前提。
-  attach 阶段经反射触达的类静态扫描不到，仍可能位于被
+  Known Gap：attach 阶段经反射（如 `Class.forName`）触达的类静态扫描不到，仍可能位于被
   抽取 DEX，需真机冷启动验证；次级 DEX 中的 Manifest
   组件与其他 Provider 在抽取装载后解析。后续规划（未
   实施）：精准 Boot DEX 启动闭包剥离（只剥离启动类闭包、

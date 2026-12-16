@@ -192,6 +192,29 @@ impl ApkWorkspace {
         Ok(())
     }
 
+    /// Rename an entry in place (DEX renumbering after extraction
+    /// removes middle entries). Missing source or an existing
+    /// target is an error.
+    pub fn rename_entry(&mut self, from: &str, to: &str) -> Result<(), ApkError> {
+        if from == to {
+            return Ok(());
+        }
+        if self.entry(to).is_some() {
+            return Err(ApkError::BadWorkspace {
+                reason: format!("cannot rename {from} over existing entry {to}"),
+            });
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.name == from)
+            .ok_or(ApkError::BadWorkspace {
+                reason: format!("cannot rename missing entry {from}"),
+            })?;
+        entry.name = to.to_string();
+        Ok(())
+    }
+
     /// Insert an entry, or replace it in place when it already
     /// exists (re-protecting an already protected APK refreshes the
     /// payload instead of duplicating it).

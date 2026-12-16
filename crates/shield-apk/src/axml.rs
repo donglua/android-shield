@@ -42,9 +42,16 @@ pub struct ManifestInfo {
     /// `android:appComponentFactory` of `<application>`: also
     /// instantiated before providers, ahead of the Application.
     pub app_component_factory: Option<String>,
-    /// `android:name` of every declared `<provider>`, in
-    /// declaration order.
-    pub provider_names: Vec<String>,
+    /// Every declared `<provider>`, in declaration order.
+    pub providers: Vec<ProviderInfo>,
+}
+
+/// One declared `<provider>`: class name and `android:initOrder`
+/// (`None` when absent, which the platform treats as 0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderInfo {
+    pub name: String,
+    pub init_order: Option<i32>,
 }
 
 impl ManifestInfo {
@@ -300,6 +307,8 @@ fn collect_element(
         return;
     }
     let attributes_at = offset + 16 + attribute_start;
+    let mut provider_name: Option<String> = None;
+    let mut provider_init_order: Option<i32> = None;
     for i in 0..attribute_count {
         let Some(at) = i
             .checked_mul(attribute_size)
@@ -344,11 +353,23 @@ fn collect_element(
                 info.app_component_factory = non_empty(&v);
             }
             ("provider", "name", Some(AttrValue::Str(v))) => {
-                if let Some(name) = non_empty(&v) {
-                    info.provider_names.push(name);
-                }
+                provider_name = non_empty(&v);
+            }
+            ("provider", "initOrder", Some(AttrValue::Int(v))) => {
+                provider_init_order = Some(v as i32);
+            }
+            ("provider", "initOrder", Some(AttrValue::Str(v))) => {
+                provider_init_order = v.trim().parse().ok();
             }
             _ => {}
+        }
+    }
+    if element == "provider" {
+        if let Some(name) = provider_name {
+            info.providers.push(ProviderInfo {
+                name,
+                init_order: provider_init_order,
+            });
         }
     }
 }
