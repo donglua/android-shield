@@ -219,6 +219,10 @@ pub struct Config {
     /// Skip unsupported methods with a report entry instead of
     /// failing the whole run.
     pub skip_unsupported: bool,
+    /// Skip trivial/synthetic methods (`ACC_SYNTHETIC`, `ACC_BRIDGE`,
+    /// empty/const returns, simple getters/setters, 1-call delegators)
+    /// to avoid unnecessary JNI round-trips (default `true`).
+    pub skip_trivial: bool,
     /// Pre-virtualization optimization level (default `Off`).
     pub optimize: OptimizeLevel,
     /// Extract secondary DEX files (`classes2.dex` and up) into
@@ -281,6 +285,7 @@ impl Default for Config {
             rules: RuleSet::default(),
             rules_source: RulesSource::Default,
             skip_unsupported: true,
+            skip_trivial: true,
             optimize: OptimizeLevel::Off,
             dex_encrypt_enabled: false,
             dex_encrypt_min_ratio: DEFAULT_DEX_ENCRYPT_MIN_RATIO,
@@ -691,6 +696,10 @@ impl Config {
                                 config.skip_unsupported =
                                     as_bool(vmp_node, *vmp_line, "vmp.skipUnsupported")?;
                             }
+                            "skipTrivial" => {
+                                config.skip_trivial =
+                                    as_bool(vmp_node, *vmp_line, "vmp.skipTrivial")?;
+                            }
                             "rules" => {
                                 for (rule_key, rule_node, rule_line) in
                                     as_map(vmp_node, *vmp_line, "vmp.rules")?
@@ -1086,6 +1095,9 @@ vmp:
             Config::default().dex_entry_mode,
             DexEntryMode::StandaloneShell
         );
+        assert!(Config::default().skip_trivial);
+        let no_trivial_cfg = Config::parse("vmp:\n  skipTrivial: false\n").unwrap();
+        assert!(!no_trivial_cfg.skip_trivial);
         let provider_cfg =
             Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: provider\n").unwrap();
         assert_eq!(provider_cfg.dex_entry_mode, DexEntryMode::Provider);

@@ -49,6 +49,10 @@ pub enum SkipReason {
     /// whose native/ART stack-walk would observe `VmpRuntime`'s
     /// defining `PathClassLoader` instead of the app `ClassLoader`.
     CallerClassLoaderSensitive,
+    /// Trivial/synthetic method (e.g. `ACC_SYNTHETIC`, `ACC_BRIDGE`,
+    /// empty `return-void`, constant return, simple field getter/setter,
+    /// or 1-call tail delegator) skipped to avoid unnecessary JNI overhead.
+    TrivialMethod,
 }
 
 impl SkipReason {
@@ -66,6 +70,7 @@ impl SkipReason {
             SkipReason::UnsupportedDexFeature => "UNSUPPORTED_DEX_FEATURE",
             SkipReason::ValidationFailed => "VALIDATION_FAILED",
             SkipReason::CallerClassLoaderSensitive => "CALLER_CLASSLOADER_SENSITIVE",
+            SkipReason::TrivialMethod => "TRIVIAL_METHOD",
         }
     }
 }
@@ -3011,6 +3016,49 @@ pub fn check_caller_classloader_sensitive(
     Ok(())
 }
 
+/// Return [`Err(SkipReason::TrivialMethod)`] when a method is compiler-generated
+/// (`ACC_SYNTHETIC` / `ACC_BRIDGE`) or consists solely of trivial boilerplate
+/// (empty `return-void`, constant/parameter return, simple field getter/setter,
+/// or a single-call delegator) where JNI virtualization overhead outweighs any
+/// protection value.
+pub fn check_trivial_method(access_flags: u32, code: &CodeItem) -> Result<(), SkipReason> {
+    if access_flags & (ACC_SYNTHETIC | ACC_BRIDGE) != 0 {
+        return Err(SkipReason::TrivialMethod);
+    }
+    if !code.tries.is_empty() {
+        return Ok(());
+    }
+    let insns = opcode::scan(&code.insns).map_err(|_| SkipReason::UnsupportedOpcode)?;
+    if insns.iter().any(|insn| insn.payload.is_some()) {
+        return Ok(());
+    }
+    let is_return_void = |op: u8| op == 0x0e;
+    let is_return_val = |op: u8| matches!(op, 0x0f..=0x11);
+    let is_move = |op: u8| matches!(op, 0x01..=0x09);
+    let is_move_result = |op: u8| matches!(op, 0x0a..=0x0c);
+    let is_const = |op: u8| matches!(op, 0x12..=0x1c);
+    let is_field_get = |op: u8| matches!(op, 0x52..=0x58 | 0x60..=0x66);
+    let is_field_put = |op: u8| matches!(op, 0x59..=0x5f | 0x67..=0x6d);
+    let is_invoke = |op: u8| matches!(op, 0x6e..=0x72 | 0x74..=0x78);
+
+    let trivial = match insns.as_slice() {
+        [a] => is_return_void(a.opcode) || is_return_val(a.opcode),
+        [a, b] => {
+            ((is_const(a.opcode) || is_move(a.opcode) || is_field_get(a.opcode))
+                && is_return_val(b.opcode))
+                || (is_field_put(a.opcode) && is_return_void(b.opcode))
+                || (is_invoke(a.opcode) && is_return_void(b.opcode))
+        }
+        [a, b, c] => is_invoke(a.opcode) && is_move_result(b.opcode) && is_return_val(c.opcode),
+        _ => false,
+    };
+    if trivial {
+        Err(SkipReason::TrivialMethod)
+    } else {
+        Ok(())
+    }
+}
+
 /// §4.3 `UNSUPPORTED_DEX_FEATURE`: the DEX is skipped whole when a
 /// rewrite would silently lose or corrupt data:
 /// - a `hiddenapi_class_data_item` (`0xF000`) section, whose flags
@@ -3884,6 +3932,60 @@ com.example.Unrenamed -> com.example.Unrenamed:
             check_caller_classloader_sensitive(&dex, &invoke_static_1(m_normal)),
             Ok(())
         );
+    }
+
+    #[test]
+    fn trivial_methods_are_skipped_while_arithmetic_is_kept() {
+        let make_code = |insns: Vec<u16>| CodeItem {
+            registers_size: 4,
+            ins_size: 2,
+            outs_size: 2,
+            debug_info_off: 0,
+            debug_info: None,
+            insns,
+            tries: Vec::new(),
+            handlers: Vec::new(),
+        };
+        // ACC_SYNTHETIC / ACC_BRIDGE even with non-trivial body.
+        let add_code = make_code(vec![0x0090, 0x0302, 0x000f]);
+        assert_eq!(
+            check_trivial_method(ACC_SYNTHETIC, &add_code),
+            Err(SkipReason::TrivialMethod)
+        );
+        assert_eq!(
+            check_trivial_method(ACC_BRIDGE, &add_code),
+            Err(SkipReason::TrivialMethod)
+        );
+        // Empty return-void.
+        assert_eq!(
+            check_trivial_method(0x0001, &make_code(vec![0x000e])),
+            Err(SkipReason::TrivialMethod)
+        );
+        // Constant return: const/4 v0, 1; return v0.
+        assert_eq!(
+            check_trivial_method(0x0001, &make_code(vec![0x1012, 0x000f])),
+            Err(SkipReason::TrivialMethod)
+        );
+        // Field getter: iget v0, p0, field@0; return v0.
+        assert_eq!(
+            check_trivial_method(0x0001, &make_code(vec![0x1052, 0x0000, 0x000f])),
+            Err(SkipReason::TrivialMethod)
+        );
+        // Field setter: iput p1, p0, field@0; return-void.
+        assert_eq!(
+            check_trivial_method(0x0001, &make_code(vec![0x1059, 0x0000, 0x000e])),
+            Err(SkipReason::TrivialMethod)
+        );
+        // 1-call tail delegator: invoke-virtual; move-result v0; return v0.
+        assert_eq!(
+            check_trivial_method(
+                0x0001,
+                &make_code(vec![0x106e, 0x0000, 0x0001, 0x000a, 0x000f])
+            ),
+            Err(SkipReason::TrivialMethod)
+        );
+        // Arithmetic (add-int; return) is NOT trivial.
+        assert_eq!(check_trivial_method(0x0001, &add_code), Ok(()));
     }
 
     #[test]

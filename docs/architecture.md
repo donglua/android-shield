@@ -290,6 +290,7 @@ Nonce 与密钥派生约定：
 | `vmp.rules.annotations` | 列表，默认空 | 按注解选方法，见 §5.2（`core` 下可穿透自动 UI 排除） |
 | `vmp.rules.include` | 列表，默认空 | 入选/追加范围，见 §5.2 |
 | `vmp.rules.exclude` | 列表，默认空 | 排除范围，优先于一切选中与 `scope` |
+| `vmp.skipTrivial` | `true`（默认）/ `false` | `true` 时自动跳过 `ACC_SYNTHETIC`/`ACC_BRIDGE`、空 `return-void`、常量返回、简单字段 getter/setter 与单次调用转发等极小方法（记为 `TRIVIAL_METHOD`），避免无收益的 JNI 往返开销 |
 | `vmp.skipUnsupported` | `true`（默认）/ `false` | `true` 时无法虚拟化的选中方法跳过、保留原字节码、原因写入 `report.json`；`false` 时字节码降级阶段失败整单报错（适合 CI 要求选中即保护），但资格校验跳过（构造器/clinit、native/abstract、寄存器超限、不支持指令等）与整 DEX 跳过（索引溢出、不支持的 DEX 特性）两种取值下都只跳过记录 |
 
 ```bash

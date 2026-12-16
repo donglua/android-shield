@@ -47,7 +47,7 @@ use shield_dex::remap::{
 };
 use shield_dex::rules::{
     check_caller_classloader_sensitive, check_dex_features, check_eligibility,
-    check_invoke_super_interface, estimate_stub_additions_for_signatures,
+    check_invoke_super_interface, check_trivial_method, estimate_stub_additions_for_signatures,
     select_methods_with_indexes, AutoExcludeIndex, FlutterExcludeIndex, HotPathExcludeIndex,
     IndexCapacity, R8Mapping, SelectedMethod, SkipReason,
 };

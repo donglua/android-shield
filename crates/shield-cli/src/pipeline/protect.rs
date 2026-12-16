@@ -703,17 +703,25 @@ impl<'a> ProtectContext<'a> {
                             list.iter().find(|m| m.method_idx == method.method_idx)
                         })
                         .and_then(|m| m.code.as_ref());
-                    let eligibility =
-                        check_eligibility(&method.method_name, method.access_flags, code).and_then(
-                            |()| {
-                                code.map(|code| {
-                                    check_invoke_super_interface(dex, code).and_then(|()| {
-                                        check_caller_classloader_sensitive(dex, code)
-                                    })
+                    let eligibility = check_eligibility(
+                        &method.method_name,
+                        method.access_flags,
+                        code,
+                    )
+                    .and_then(|()| {
+                        code.map(|code| {
+                            check_invoke_super_interface(dex, code)
+                                .and_then(|()| check_caller_classloader_sensitive(dex, code))
+                                .and_then(|()| {
+                                    if config.skip_trivial {
+                                        check_trivial_method(method.access_flags, code)
+                                    } else {
+                                        Ok(())
+                                    }
                                 })
-                                .unwrap_or(Ok(()))
-                            },
-                        );
+                        })
+                        .unwrap_or(Ok(()))
+                    });
                     if let Err(reason) = eligibility {
                         skip(&mut report, reason);
                         continue;
