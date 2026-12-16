@@ -1,6 +1,12 @@
 #include <shield/container/shld_container.hpp>
 
 #include <shield/inflate.hpp>
+#include <shield/lz4.hpp>
+
+#include <pthread.h>
+
+#include <algorithm>
+#include <atomic>
 #include <shield/vmp_verifier.hpp>
 
 #include <cstring>
@@ -388,38 +394,43 @@ Status parse_and_decrypt_shld(
     }
 
     out.header = header;
-    out.sections.reserve(header.section_count);
-
-    for (std::uint16_t idx = 0; idx < header.section_count; ++idx) {
+    const std::size_t section_count = header.section_count;
+    out.sections.resize(section_count);
+    for (std::size_t idx = 0; idx < section_count; ++idx) {
         const std::size_t entry_pos =
             shld::container::HEADER_SIZE +
-            static_cast<std::size_t>(idx) * shld::container::SECTION_DIRECTORY_ENTRY_SIZE;
+            idx * shld::container::SECTION_DIRECTORY_ENTRY_SIZE;
         const std::uint8_t* entry = data + entry_pos;
-
-        const std::uint16_t section_type = read_u16_le(entry + 0);
         const std::uint8_t crypto_id = entry[2];
+        const std::uint32_t offset = read_u32_le(entry + 4);
+        const std::uint32_t raw_size = read_u32_le(entry + 8);
+        const std::uint32_t enc_size = read_u32_le(entry + 12);
+        if (crypto_id != shld::crypto::ALGORITHM_ID) {
+            out.sections.clear();
+            return Status::kUnsupportedCrypto;
+        }
+        if (raw_size != enc_size || offset < dir_end ||
+            !checked_range(offset, enc_size, size)) {
+            out.sections.clear();
+            return Status::kMalformedContainer;
+        }
+    }
+
+    std::vector<Status> statuses(section_count, Status::kOk);
+    auto decrypt_one = [&](std::size_t idx) noexcept {
+        const std::size_t entry_pos =
+            shld::container::HEADER_SIZE +
+            idx * shld::container::SECTION_DIRECTORY_ENTRY_SIZE;
+        const std::uint8_t* entry = data + entry_pos;
+        const std::uint16_t section_type = read_u16_le(entry + 0);
         const std::uint8_t flags = entry[3];
         const std::uint32_t offset = read_u32_le(entry + 4);
         const std::uint32_t raw_size = read_u32_le(entry + 8);
         const std::uint32_t enc_size = read_u32_le(entry + 12);
 
-        if (crypto_id != shld::crypto::ALGORITHM_ID) {
-            out.sections.clear();
-            return Status::kUnsupportedCrypto;
-        }
-        if (raw_size != enc_size) {
-            out.sections.clear();
-            return Status::kMalformedContainer;
-        }
-        if (offset < dir_end || !checked_range(offset, enc_size, size)) {
-            out.sections.clear();
-            return Status::kMalformedContainer;
-        }
-
         std::array<std::uint8_t, crypto::kTagSize> tag{};
         std::memcpy(tag.data(), entry + 16, crypto::kTagSize);
 
-        // AAD = header[0..32] || directory_entry[0..16]
         std::array<std::uint8_t, 48> aad{};
         std::memcpy(aad.data(), data, shld::container::HEADER_SIZE);
         std::memcpy(aad.data() + shld::container::HEADER_SIZE, entry, 16);
@@ -440,57 +451,167 @@ Status parse_and_decrypt_shld(
             tag,
             decrypted.plaintext);
         if (dec_status != Status::kOk) {
-            out.sections.clear();
-            return dec_status;
+            statuses[idx] = dec_status;
+            return;
         }
         if (decrypted.plaintext.size() != raw_size) {
-            out.sections.clear();
-            return Status::kMalformedContainer;
+            statuses[idx] = Status::kMalformedContainer;
+            return;
         }
-        out.sections.push_back(std::move(decrypted));
+        out.sections[idx] = std::move(decrypted);
+    };
+
+    if (section_count <= 1) {
+        for (std::size_t idx = 0; idx < section_count; ++idx) {
+            decrypt_one(idx);
+        }
+    } else {
+        struct DecryptCtx {
+            std::atomic<std::size_t> next{0};
+            std::size_t total{0};
+            decltype(decrypt_one)* fn{nullptr};
+        } ctx{0, section_count, &decrypt_one};
+        auto worker = [](void* arg) -> void* {
+            auto* c = static_cast<DecryptCtx*>(arg);
+            for (;;) {
+                const std::size_t idx = c->next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= c->total) {
+                    break;
+                }
+                (*c->fn)(idx);
+            }
+            return nullptr;
+        };
+        const std::size_t threads = std::min<std::size_t>(section_count, 4);
+        pthread_t tids[3]{};
+        std::size_t spawned = 0;
+        for (std::size_t t = 1; t < threads; ++t) {
+            if (pthread_create(&tids[spawned], nullptr, worker, &ctx) == 0) {
+                ++spawned;
+            }
+        }
+        worker(&ctx);
+        for (std::size_t t = 0; t < spawned; ++t) {
+            pthread_join(tids[t], nullptr);
+        }
     }
 
+    for (std::size_t idx = 0; idx < section_count; ++idx) {
+        if (statuses[idx] != Status::kOk) {
+            const Status err = statuses[idx];
+            out.sections.clear();
+            return err;
+        }
+    }
     return Status::kOk;
 }
 
 Status extract_encrypted_dexes(const ShldContainer& container,
                                std::vector<EncryptedDex>& out) noexcept {
     out.clear();
+    std::vector<const DecryptedSection*> dex_sections;
     std::uint32_t previous_index = 0;
     for (const DecryptedSection& section : container.sections) {
         if (section.section_type != shld::section::DEX_ENCRYPTED) {
             continue;
         }
         const std::vector<std::uint8_t>& plain = section.plaintext;
-        if (section.flags != 1 || plain.size() < 16) {
-            out.clear();
+        if (section.flags > 2 || plain.size() < 16) {
             return Status::kInvalidSection;
         }
         const std::uint32_t dex_index = read_u32_le(plain.data() + 0);
         const std::uint32_t raw_size = read_u32_le(plain.data() + 4);
         const std::uint32_t compressed_size = read_u32_le(plain.data() + 8);
-        const std::uint32_t expected_crc = read_u32_le(plain.data() + 12);
         if (dex_index <= previous_index || raw_size == 0 ||
             compressed_size != plain.size() - 16) {
-            out.clear();
             return Status::kInvalidSection;
         }
         previous_index = dex_index;
+        dex_sections.push_back(&section);
+    }
+
+    const std::size_t dex_count = dex_sections.size();
+    if (dex_count == 0) {
+        return Status::kOk;
+    }
+
+    out.resize(dex_count);
+    std::vector<Status> statuses(dex_count, Status::kOk);
+    auto decompress_one = [&](std::size_t idx) noexcept {
+        const DecryptedSection& section = *dex_sections[idx];
+        const std::vector<std::uint8_t>& plain = section.plaintext;
+        const std::uint32_t dex_index = read_u32_le(plain.data() + 0);
+        const std::uint32_t raw_size = read_u32_le(plain.data() + 4);
+        const std::uint32_t compressed_size = read_u32_le(plain.data() + 8);
+        const std::uint32_t expected_crc = read_u32_le(plain.data() + 12);
+
         EncryptedDex dex;
         dex.dex_index = dex_index;
-        const Status status = inflate_deflate(
-            plain.data() + 16, compressed_size, raw_size, dex.dex_bytes);
+        Status status = Status::kInvalidSection;
+        if (section.flags == 0) {
+            if (compressed_size == raw_size) {
+                dex.dex_bytes.assign(plain.data() + 16, plain.data() + 16 + raw_size);
+                status = Status::kOk;
+            }
+        } else if (section.flags == 1) {
+            status = inflate_deflate(
+                plain.data() + 16, compressed_size, raw_size, dex.dex_bytes);
+        } else if (section.flags == 2) {
+            status = decompress_lz4(
+                plain.data() + 16, compressed_size, raw_size, dex.dex_bytes);
+        }
         if (status != Status::kOk) {
-            out.clear();
-            return status;
+            statuses[idx] = status;
+            return;
         }
         if (dex.dex_bytes.size() < 8 ||
             std::memcmp(dex.dex_bytes.data(), "dex\n", 4) != 0 ||
             crc32(dex.dex_bytes.data(), dex.dex_bytes.size()) != expected_crc) {
-            out.clear();
-            return Status::kInvalidSection;
+            statuses[idx] = Status::kInvalidSection;
+            return;
         }
-        out.push_back(std::move(dex));
+        out[idx] = std::move(dex);
+    };
+
+    if (dex_count <= 1) {
+        decompress_one(0);
+    } else {
+        struct DecompressCtx {
+            std::atomic<std::size_t> next{0};
+            std::size_t total{0};
+            decltype(decompress_one)* fn{nullptr};
+        } ctx{0, dex_count, &decompress_one};
+        auto worker = [](void* arg) -> void* {
+            auto* c = static_cast<DecompressCtx*>(arg);
+            for (;;) {
+                const std::size_t idx = c->next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= c->total) {
+                    break;
+                }
+                (*c->fn)(idx);
+            }
+            return nullptr;
+        };
+        const std::size_t threads = std::min<std::size_t>(dex_count, 4);
+        pthread_t tids[3]{};
+        std::size_t spawned = 0;
+        for (std::size_t t = 1; t < threads; ++t) {
+            if (pthread_create(&tids[spawned], nullptr, worker, &ctx) == 0) {
+                ++spawned;
+            }
+        }
+        worker(&ctx);
+        for (std::size_t t = 0; t < spawned; ++t) {
+            pthread_join(tids[t], nullptr);
+        }
+    }
+
+    for (std::size_t idx = 0; idx < dex_count; ++idx) {
+        if (statuses[idx] != Status::kOk) {
+            const Status err = statuses[idx];
+            out.clear();
+            return err;
+        }
     }
     return Status::kOk;
 }

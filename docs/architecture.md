@@ -129,10 +129,11 @@ Nonce 与密钥派生约定：
 抽取，主 DEX（`classes.dex`）始终保留在 APK 中，定义启动类
 的次级 DEX 豁免抽取（见下「边界」）：
 
-- **主机端**：每个次级 DEX 以最终字节做 raw DEFLATE 压缩，写入
-  `SHLD` 容器 `0x0100` 段（每 DEX 一段，按原 DEX 序号升序，段
-  flags=1）；段明文为 `dex_index | raw_size | compressed_size |
-  crc32`（各 u32）加 DEFLATE 流，与 VMP 段共用同一容器、会话密钥
+- **主机端**：每个抽取 DEX 以最终字节优先做 raw LZ4 block 压缩
+  （无体积收益时原文），写入 `SHLD` 容器 `0x0100` 段（每 DEX
+  一段，按原 DEX 序号升序，段 flags=2，原文为 0；flags=1
+  DEFLATE 保留向后兼容）；段明文为 `dex_index | raw_size |
+  compressed_size | crc32`（各 u32）加对应载荷流，与 VMP 段共用同一容器、会话密钥
   与 AEAD。抽取的 DEX 条目随后从 APK 移除，桥接 DEX 追加为现有
   最大 DEX 序号的下一位（无豁免时即 `classes2.dex`）。二进制 Manifest 结构化改写注入
   `<provider android:name="com.shield.rt.ShieldProvider"
@@ -147,7 +148,7 @@ Nonce 与密钥派生约定：
   DEX 应用开启后只警告、不抽取、不注入 Provider。
 - **运行时**：`ShieldProvider` 以最高 `initOrder` 在其他 Provider
   与 `Application.onCreate` 之前安装：读 `assets/shield.dat`，
-  Native 侧解密容器、逐段 inflate 并校验序号单调、尺寸、CRC 与
+  Native 侧解密容器、逐段解压（LZ4/DEFLATE/原文）并校验序号单调、尺寸、CRC 与
   DEX magic（任一失败整包拒绝并抛错，不做部分装载），同时发布
   VMP 程序（无虚拟化方法时容器只有抽取段，程序为空表）；
   Java 侧把解密 DEX 合并进应用 `ClassLoader` 的 `dexElements`

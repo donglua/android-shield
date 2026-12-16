@@ -36,6 +36,7 @@ add_library(shield_runtime STATIC
     src/container/apk_mmap.cpp
     src/container/shld_container.cpp
     src/inflate.cpp
+    src/lz4.cpp
     src/root_key.cpp
     src/frame_arena.cpp
     src/resolution_cache.cpp
@@ -47,9 +48,11 @@ target_include_directories(shield_runtime PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 if(NOT ANDROID)
+    find_package(Threads REQUIRED)
     target_include_directories(shield_runtime PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/tests/mock_jni>
     )
+    target_link_libraries(shield_runtime PUBLIC Threads::Threads)
 endif()
 target_link_libraries(shield_runtime PUBLIC shield_build_flags)
 set_target_properties(shield_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)

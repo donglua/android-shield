@@ -57,17 +57,18 @@
 
 ## 3. DEX 加密段（`0x0100`）
 
-`dexEncrypt` 开启时，每个被抽取的次级 DEX（`classes2.dex` 起）占一个
-`DEX_ENCRYPTED` Section，按原 DEX 序号升序排列，段 `flags = 1`
-（DEFLATE）。段明文布局（Little-Endian）：
+`dexEncrypt` 开启时，每个被抽取的 DEX 占一个
+`DEX_ENCRYPTED` Section，按原 DEX 序号升序排列。段 `flags`：
+`0` = 原文，`1` = raw DEFLATE（向后兼容），`2` = raw LZ4 block
+（主机端优先，无体积收益时回退 `0`）。段明文布局（Little-Endian）：
 
 | 偏移 | 字段 | 长度 |
 | --- | --- | --- |
-| 0 | `dex_index` (`u32`，>= 2 且严格递增） | 4 |
+| 0 | `dex_index` (`u32`，>= 1 且严格递增） | 4 |
 | 4 | `raw_size` (`u32`，DEX 原始字节数） | 4 |
-| 8 | `compressed_size` (`u32`，其后 DEFLATE 流长度） | 4 |
+| 8 | `compressed_size` (`u32`，其后载荷流长度） | 4 |
 | 12 | `crc32` (`u32`，原始 DEX 的 ZIP CRC-32） | 4 |
-| 16 | raw DEFLATE 流（整包 DEX） | `compressed_size` |
+| 16 | 载荷流（整包 DEX，按 flags 解码） | `compressed_size` |
 
 运行时逐段校验 flags、序号单调、尺寸、CRC 与 DEX magic，任一失败
 整包拒绝。容器可只有 DEX 段（无虚拟化方法）或 VMP 段与 DEX 段共存。

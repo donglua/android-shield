@@ -1782,17 +1782,22 @@ fn dex_encrypt_extracts_secondary_dex_and_injects_provider() {
         .collect();
     assert_eq!(dex_sections.len(), 2);
     for (section, expect_index) in dex_sections.iter().zip([2u32, 3]) {
-        assert_eq!(section.flags, 1);
+        assert!(matches!(section.flags, 0 | 1 | 2));
         let plain = &section.plaintext;
         let read_u32 = |at: usize| u32::from_le_bytes(plain[at..at + 4].try_into().unwrap());
         assert_eq!(read_u32(0), expect_index);
         let raw_size = read_u32(4) as usize;
         let compressed_size = read_u32(8) as usize;
         assert_eq!(compressed_size, plain.len() - 16);
-        let inflated = shield_apk::deflate::inflate(&plain[16..], raw_size).unwrap();
-        assert_eq!(inflated.len(), raw_size);
-        assert_eq!(crc32(&inflated), read_u32(12));
-        DexFile::parse(&inflated).unwrap();
+        let restored = match section.flags {
+            0 => plain[16..].to_vec(),
+            1 => shield_apk::deflate::inflate(&plain[16..], raw_size).unwrap(),
+            2 => shield_apk::lz4::decompress(&plain[16..], raw_size).unwrap(),
+            other => unreachable!("unexpected DEX_ENCRYPTED flags {other}"),
+        };
+        assert_eq!(restored.len(), raw_size);
+        assert_eq!(crc32(&restored), read_u32(12));
+        DexFile::parse(&restored).unwrap();
     }
     // VMP sections coexist with the DEX sections.
     assert!(decoded.find_section(isa::section::VMP_METHODS).is_some());

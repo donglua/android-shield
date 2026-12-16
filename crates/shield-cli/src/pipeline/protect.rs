@@ -1205,16 +1205,21 @@ impl<'a> ProtectContext<'a> {
                 }
             }
             for (name, index, bytes) in &extracted_dex_bytes {
-                let compressed = deflate(bytes);
+                let lz4_bytes = shield_apk::lz4::compress(bytes);
+                let (section_flags, payload_slice): (u8, &[u8]) = if lz4_bytes.len() < bytes.len() {
+                    (2, &lz4_bytes)
+                } else {
+                    (0, bytes.as_slice())
+                };
                 // Section plaintext: dex_index | raw_size |
-                // compressed_size | crc32, then the DEFLATE stream
-                // (protocol/shld_spec.toml, DEX_ENCRYPTED).
-                let mut plaintext = Vec::with_capacity(16 + compressed.len());
+                // compressed_size | crc32, then payload stream
+                // (flags: 0 = raw, 1 = DEFLATE, 2 = LZ4; shld_spec.toml).
+                let mut plaintext = Vec::with_capacity(16 + payload_slice.len());
                 plaintext.extend_from_slice(&index.to_le_bytes());
                 plaintext.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                plaintext.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+                plaintext.extend_from_slice(&(payload_slice.len() as u32).to_le_bytes());
                 plaintext.extend_from_slice(&crc32(bytes).to_le_bytes());
-                plaintext.extend_from_slice(&compressed);
+                plaintext.extend_from_slice(payload_slice);
                 report.dex_encrypt.extracted.push(ExtractedDex {
                     dex_entry: name.clone(),
                     method_count: dex_totals
@@ -1222,11 +1227,11 @@ impl<'a> ProtectContext<'a> {
                         .copied()
                         .unwrap_or(0),
                     raw_bytes: bytes.len() as u64,
-                    compressed_bytes: compressed.len() as u64,
+                    compressed_bytes: payload_slice.len() as u64,
                 });
                 sections.push(SectionInput {
                     section_type: isa::section::DEX_ENCRYPTED,
-                    flags: 1,
+                    flags: section_flags,
                     plaintext,
                 });
             }

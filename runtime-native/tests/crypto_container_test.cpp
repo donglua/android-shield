@@ -1,6 +1,7 @@
 #include <shield/container/shld_container.hpp>
 #include <shield/crypto/chacha20_poly1305.hpp>
 #include <shield/inflate.hpp>
+#include <shield/lz4.hpp>
 
 #include <array>
 #include <cstdint>
@@ -783,6 +784,93 @@ int test_parse_vmp_dispatch_section() {
     return 0;
 }
 
+int test_decompress_lz4() {
+    // 1. Overlapping RLE-style match: "A" followed by match offset=1, len=19 -> 20 'A's.
+    const std::vector<std::uint8_t> rle_stream = {0x1f, 'A', 0x01, 0x00, 0x00};
+    std::vector<std::uint8_t> out;
+    CHECK(shield::decompress_lz4(rle_stream.data(), rle_stream.size(), 20, out) ==
+          shield::Status::kOk);
+    CHECK(out == std::vector<std::uint8_t>(20, 'A'));
+
+    // 2. Empty stream with expected_size=0.
+    CHECK(shield::decompress_lz4(nullptr, 0, 0, out) == shield::Status::kOk);
+    CHECK(out.empty());
+
+    // 3. Reject zero offset, OOB offset, truncated stream, and size mismatch.
+    const std::vector<std::uint8_t> zero_off = {0x10, 'A', 0x00, 0x00};
+    CHECK(shield::decompress_lz4(zero_off.data(), zero_off.size(), 5, out) ==
+          shield::Status::kInvalidSection);
+    const std::vector<std::uint8_t> oob_off = {0x10, 'A', 0x05, 0x00};
+    CHECK(shield::decompress_lz4(oob_off.data(), oob_off.size(), 5, out) ==
+          shield::Status::kInvalidSection);
+    const std::vector<std::uint8_t> trunc_lit = {0xf0};
+    CHECK(shield::decompress_lz4(trunc_lit.data(), trunc_lit.size(), 20, out) ==
+          shield::Status::kInvalidSection);
+    CHECK(shield::decompress_lz4(rle_stream.data(), rle_stream.size(), 19, out) ==
+          shield::Status::kInvalidSection);
+    return 0;
+}
+
+int test_parallel_multi_dex_decrypt() {
+    std::array<std::uint8_t, shield::crypto::kKeySize> key{};
+    for (std::size_t i = 0; i < key.size(); ++i) {
+        key[i] = static_cast<std::uint8_t>(0x30 + i);
+    }
+
+    // Build 8 LZ4-compressed DEX sections to exercise 4-thread parallel AEAD
+    // decryption and 4-thread parallel LZ4 decompression.
+    std::vector<std::vector<std::uint8_t>> expected_dexes(8);
+    std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>> sections;
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        expected_dexes[i].assign(64, static_cast<std::uint8_t>('B' + i));
+        std::memcpy(expected_dexes[i].data(), "dex\n039\0", 8);
+        // 9 literals ("dex\n039\0" + fill byte) + match offset=1, len=55 (ml_code=51 = 15 + 36).
+        const std::vector<std::uint8_t> lz4_payload = {
+            0x9f, 'd', 'e', 'x', '\n', '0', '3', '9', '\0',
+            static_cast<std::uint8_t>('B' + i),
+            0x01, 0x00, 36,
+        };
+        sections.emplace_back(
+            shld::section::DEX_ENCRYPTED,
+            dex_section_plaintext(i + 1, expected_dexes[i], lz4_payload));
+    }
+
+    const auto container_bytes = build_container(key, sections, 2);
+    shield::container::ShldContainer parsed;
+    CHECK(shield::container::parse_and_decrypt_shld(
+              container_bytes.data(), container_bytes.size(), key, parsed) ==
+          shield::Status::kOk);
+
+    std::vector<shield::container::EncryptedDex> dexes;
+    CHECK(shield::container::extract_encrypted_dexes(parsed, dexes) ==
+          shield::Status::kOk);
+    CHECK(dexes.size() == 8);
+    for (std::uint32_t i = 0; i < 8; ++i) {
+        CHECK(dexes[i].dex_index == i + 1);
+        CHECK(dexes[i].dex_bytes == expected_dexes[i]);
+    }
+
+    // Also verify uncompressed DEX sections (flags = 0).
+    std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>> raw_sections;
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        raw_sections.emplace_back(
+            shld::section::DEX_ENCRYPTED,
+            dex_section_plaintext(i + 1, expected_dexes[i], expected_dexes[i]));
+    }
+    const auto raw_container = build_container(key, raw_sections, 0);
+    shield::container::ShldContainer raw_parsed;
+    CHECK(shield::container::parse_and_decrypt_shld(
+              raw_container.data(), raw_container.size(), key, raw_parsed) ==
+          shield::Status::kOk);
+    std::vector<shield::container::EncryptedDex> raw_dexes;
+    CHECK(shield::container::extract_encrypted_dexes(raw_parsed, raw_dexes) ==
+          shield::Status::kOk);
+    CHECK(raw_dexes.size() == 2);
+    CHECK(raw_dexes[0].dex_bytes == expected_dexes[0]);
+    CHECK(raw_dexes[1].dex_bytes == expected_dexes[1]);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -805,6 +893,12 @@ int main() {
         return 1;
     }
     if (test_parse_vmp_dispatch_section() != 0) {
+        return 1;
+    }
+    if (test_decompress_lz4() != 0) {
+        return 1;
+    }
+    if (test_parallel_multi_dex_decrypt() != 0) {
         return 1;
     }
     std::cout << "crypto_container_test passed\n";

@@ -24,6 +24,7 @@ pub mod digest;
 pub mod elf_audit;
 pub mod error;
 pub mod keystore;
+pub mod lz4;
 pub(crate) mod pbe;
 pub mod pkcs12;
 pub mod signer;
