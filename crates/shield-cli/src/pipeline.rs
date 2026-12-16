@@ -612,21 +612,17 @@ fn split_params(params: &str) -> Vec<String> {
     out
 }
 
-fn random_u64() -> u64 {
+/// Seed from the OS entropy source. No weak fallback: a
+/// time/pid-derived seed would make the opcode permutation and
+/// container nonce predictable, so failure is a hard error.
+fn random_u64() -> Result<u64, PipelineError> {
+    use std::io::Read;
     let mut buf = [0u8; 8];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if file.read_exact(&mut buf).is_ok() {
-            return u64::from_le_bytes(buf);
-        }
-    }
-    // Fallback: time and pid. Only reached where /dev/urandom is
-    // unavailable; the permutation/nonce are not key material.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|e| message(format!("cannot open /dev/urandom for seed: {e}")))?;
+    file.read_exact(&mut buf)
+        .map_err(|e| message(format!("cannot read /dev/urandom for seed: {e}")))?;
+    Ok(u64::from_le_bytes(buf))
 }
 
 /// Wrap one VMP section for the container. Bytecode, pool tables
@@ -778,7 +774,7 @@ fn check_dex_encrypt_startup_classes(
     for name in dex_names {
         let entry = workspace
             .entry(name)
-            .expect("dex entry listed by workspace");
+            .ok_or_else(|| message(format!("{name}: DEX entry missing from workspace")))?;
         let dex = DexFile::parse(&entry.data)
             .map_err(|e| message(format!("{name}: cannot parse DEX: {e}")))?;
         for (position, class_def) in dex.class_defs.iter().enumerate() {
@@ -1475,7 +1471,7 @@ pub fn protect(
     for name in &dex_names {
         let entry = workspace
             .entry(name)
-            .expect("dex entry listed by workspace");
+            .ok_or_else(|| message(format!("{name}: DEX entry missing from workspace")))?;
         let dex = DexFile::parse(&entry.data)
             .map_err(|e| message(format!("{name}: cannot parse DEX: {e}")))?;
         dex_files.push(dex);
@@ -1736,7 +1732,12 @@ pub fn protect(
                     skip(&mut report, reason);
                     continue;
                 }
-                let code = code.expect("eligible methods have code");
+                let code = code.ok_or_else(|| {
+                    message(format!(
+                        "{}#{}: eligible method has no code",
+                        method.class_name, method.method_name
+                    ))
+                })?;
                 let signature = Signature {
                     is_static: method.access_flags & ACC_STATIC != 0,
                     // Only ACC_SYNCHRONIZED (0x0020) causes ART to lock
@@ -1988,9 +1989,11 @@ pub fn protect(
                 continue;
             }
             let dex_entry = &dex_names[dex_index];
-            let outcome = remap_outcomes[dex_index]
-                .take()
-                .expect("preflight remapped every DEX with pending methods");
+            let outcome = remap_outcomes[dex_index].take().ok_or_else(|| {
+                message(format!(
+                    "{dex_entry}: preflight remap outcome missing"
+                ))
+            })?;
             let mut dex = outcome.dex;
             let (returns, params) = stub_bridge_needs(dex_pending.iter().map(|item| {
                 (
@@ -2102,30 +2105,30 @@ pub fn protect(
     } else {
         Vec::new()
     };
-    let extracted_dex_bytes: Vec<(String, u32, Vec<u8>)> = extracted_names
-        .iter()
-        .map(|name| {
-            let bytes = workspace
-                .entry(name)
-                .expect("secondary DEX listed by workspace")
-                .data
-                .clone();
-            (name.clone(), dex_index(name).unwrap_or(0), bytes)
-        })
-        .collect();
+    let mut extracted_dex_bytes: Vec<(String, u32, Vec<u8>)> = Vec::new();
+    for name in &extracted_names {
+        let bytes = workspace
+            .entry(name)
+            .ok_or_else(|| message(format!("{name}: secondary DEX missing from workspace")))?
+            .data
+            .clone();
+        extracted_dex_bytes.push((name.clone(), dex_index(name).unwrap_or(0), bytes));
+    }
 
     // Emit one SHLD container: VMP sections when methods were
     // virtualized, one DEX_ENCRYPTED section per extracted DEX.
     if !report.protected.is_empty() || !extracted_dex_bytes.is_empty() {
-        let seed = options.seed.unwrap_or_else(random_u64);
+        let seed = match options.seed {
+            Some(seed) => seed,
+            None => random_u64()?,
+        };
         let mut stream = seed;
         let perm = OpcodePermutation::from_seed(splitmix(&mut stream));
         let mut base_nonce = [0u8; 12];
         base_nonce[..8].copy_from_slice(&splitmix(&mut stream).to_le_bytes());
         base_nonce[8..].copy_from_slice(&splitmix(&mut stream).to_le_bytes()[..4]);
-        let salt = splitmix(&mut stream).to_le_bytes()[..4]
-            .try_into()
-            .expect("4-byte salt");
+        let salt_bytes = splitmix(&mut stream).to_le_bytes();
+        let salt = [salt_bytes[0], salt_bytes[1], salt_bytes[2], salt_bytes[3]];
         let key = derive_payload_key(&salt);
         let header = ShldHeader::new(base_nonce, salt, 0, 0);
         let mut sections: Vec<SectionInput> = Vec::new();
@@ -2210,7 +2213,7 @@ pub fn protect(
         let authority = format!("{package}.shield.provider");
         let manifest_bytes = workspace
             .entry("AndroidManifest.xml")
-            .expect("manifest checked at load")
+            .ok_or_else(|| message("AndroidManifest.xml missing from workspace".to_string()))?
             .data
             .clone();
         let rewritten = inject_content_provider(
@@ -2524,7 +2527,10 @@ fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> CoverageRep
                     count: 0,
                     examples: Vec::new(),
                 });
-                reasons.last_mut().expect("just pushed")
+                match reasons.last_mut() {
+                    Some(entry) => entry,
+                    None => continue,
+                }
             }
         };
         entry.count += 1;
