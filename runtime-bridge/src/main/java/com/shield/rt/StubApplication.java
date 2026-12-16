@@ -1,10 +1,13 @@
 package com.shield.rt;
 
 import android.app.Application;
+import android.content.ComponentCallbacks;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.res.AssetManager;
 import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.os.Bundle;
 
 import java.lang.reflect.Field;
@@ -18,8 +21,9 @@ import java.util.List;
  * extracted DEXes (i.e. on API 24-27), {@link #attachBaseContext}
  * decrypts and mounts them via {@link NativeBridge#mountAndMerge}.
  * It then instantiates the original {@link Application} from
- * {@code meta-data}, attaches it, and rebinds {@code LoadedApk} /
- * {@code ActivityThread} references before {@link #onCreate}.
+ * {@code meta-data}, attaches it, and rebinds {@code ContextImpl} /
+ * {@code LoadedApk} / {@code ActivityThread} references before
+ * {@link #onCreate}, following {@code TinkerApplication} patterns.
  */
 public final class StubApplication extends Application {
 
@@ -30,16 +34,17 @@ public final class StubApplication extends Application {
     @Override
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
+        ClassLoader activeLoader = base.getClassLoader();
         if (!NativeBridge.isMounted()) {
             ApplicationInfo info = base.getApplicationInfo();
             String apkPath = info != null ? info.sourceDir : null;
-            NativeBridge.mountAndMerge(base, apkPath, base.getClassLoader());
+            activeLoader = NativeBridge.mountAndMerge(base, apkPath, activeLoader);
         }
         String origAppName = readOriginalApplicationName(base);
         if (origAppName != null && !origAppName.isEmpty()
                 && !StubApplication.class.getName().equals(origAppName)) {
             try {
-                Class<?> appClass = base.getClassLoader().loadClass(origAppName);
+                Class<?> appClass = activeLoader.loadClass(origAppName);
                 realApplication = (Application) appClass.getDeclaredConstructor().newInstance();
                 Method attach = Application.class.getDeclaredMethod("attach", Context.class);
                 attach.setAccessible(true);
@@ -92,6 +97,67 @@ public final class StubApplication extends Application {
         }
     }
 
+    @Override
+    public Context getBaseContext() {
+        return realApplication != null ? realApplication.getBaseContext() : super.getBaseContext();
+    }
+
+    @Override
+    public AssetManager getAssets() {
+        return realApplication != null ? realApplication.getAssets() : super.getAssets();
+    }
+
+    @Override
+    public Resources getResources() {
+        return realApplication != null ? realApplication.getResources() : super.getResources();
+    }
+
+    @Override
+    public String getPackageName() {
+        return realApplication != null ? realApplication.getPackageName() : super.getPackageName();
+    }
+
+    @Override
+    public ClassLoader getClassLoader() {
+        return realApplication != null ? realApplication.getClassLoader() : super.getClassLoader();
+    }
+
+    @Override
+    public void registerComponentCallbacks(ComponentCallbacks callback) {
+        if (realApplication != null) {
+            realApplication.registerComponentCallbacks(callback);
+        } else {
+            super.registerComponentCallbacks(callback);
+        }
+    }
+
+    @Override
+    public void unregisterComponentCallbacks(ComponentCallbacks callback) {
+        if (realApplication != null) {
+            realApplication.unregisterComponentCallbacks(callback);
+        } else {
+            super.unregisterComponentCallbacks(callback);
+        }
+    }
+
+    @Override
+    public void registerActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
+        if (realApplication != null) {
+            realApplication.registerActivityLifecycleCallbacks(callback);
+        } else {
+            super.registerActivityLifecycleCallbacks(callback);
+        }
+    }
+
+    @Override
+    public void unregisterActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
+        if (realApplication != null) {
+            realApplication.unregisterActivityLifecycleCallbacks(callback);
+        } else {
+            super.unregisterActivityLifecycleCallbacks(callback);
+        }
+    }
+
     private static String readOriginalApplicationName(Context base) {
         ApplicationInfo info = base.getApplicationInfo();
         Bundle meta = info != null ? info.metaData : null;
@@ -111,16 +177,26 @@ public final class StubApplication extends Application {
     private static void rebindApplicationReferences(
             Context baseContext, Application stubApp, Application realApp) {
         try {
-            // ContextImpl.setOuterContext(realApp)
+            // 1. ContextImpl.setOuterContext(realApp) (fallback to mOuterContext field)
             if (baseContext != null) {
+                boolean outerSet = false;
                 try {
                     Method setOuter = baseContext.getClass()
                             .getDeclaredMethod("setOuterContext", Context.class);
                     setOuter.setAccessible(true);
                     setOuter.invoke(baseContext, realApp);
+                    outerSet = true;
                 } catch (Exception ignored) {
                 }
-                // ContextImpl.mPackageInfo -> LoadedApk
+                if (!outerSet) {
+                    try {
+                        Field outerField = baseContext.getClass().getDeclaredField("mOuterContext");
+                        outerField.setAccessible(true);
+                        outerField.set(baseContext, realApp);
+                    } catch (Exception ignored) {
+                    }
+                }
+                // 2. ContextImpl.mPackageInfo -> LoadedApk.mApplication
                 try {
                     Field pkgInfoField = baseContext.getClass().getDeclaredField("mPackageInfo");
                     pkgInfoField.setAccessible(true);
@@ -133,7 +209,7 @@ public final class StubApplication extends Application {
                 } catch (Exception ignored) {
                 }
             }
-            // ActivityThread.mInitialApplication & mAllApplications
+            // 3. ActivityThread.mInitialApplication & mAllApplications (deduped)
             Class<?> atClass = Class.forName("android.app.ActivityThread");
             Object at = atClass.getMethod("currentActivityThread").invoke(null);
             if (at != null) {
@@ -147,9 +223,21 @@ public final class StubApplication extends Application {
                 Object allAppsObj = allAppsField.get(at);
                 if (allAppsObj instanceof List<?>) {
                     List<Application> allApps = (List<Application>) allAppsObj;
-                    for (int i = 0; i < allApps.size(); i++) {
+                    boolean hasReal = false;
+                    for (Application app : allApps) {
+                        if (app == realApp) {
+                            hasReal = true;
+                            break;
+                        }
+                    }
+                    for (int i = allApps.size() - 1; i >= 0; i--) {
                         if (allApps.get(i) == stubApp) {
-                            allApps.set(i, realApp);
+                            if (hasReal) {
+                                allApps.remove(i);
+                            } else {
+                                allApps.set(i, realApp);
+                                hasReal = true;
+                            }
                         }
                     }
                 }

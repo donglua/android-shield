@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.os.Build;
 import dalvik.system.DexClassLoader;
+import dalvik.system.PathClassLoader;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -64,13 +65,22 @@ final class NativeBridge {
     }
 
     /**
-     * API 24-28 path: decrypt DEXes and merge their {@code dexElements}
-     * into {@code appLoader} (using {@code InMemoryDexClassLoader} on API 26-28
-     * and {@link DexClassLoader} over private code cache on API 24-25).
+     * API 24-28 path:
+     * <ul>
+     *   <li>API 26-28: decrypt DEXes into direct buffers, construct
+     *       {@code InMemoryDexClassLoader}, and merge {@code dexElements}.</li>
+     *   <li>API 24-25: write DEXes to private code cache and apply
+     *       {@code NewClassLoaderInjector}-style {@link PathClassLoader}
+     *       replacement (avoiding ART 7.x mixed-compilation / app-image
+     *       issues), falling back to {@link DexClassLoader} +
+     *       {@code mergeDexElements} if replacement fails.</li>
+     * </ul>
+     * Returns the active application {@link ClassLoader}.
      */
-    static synchronized void mountAndMerge(Context context, String apkPath, ClassLoader appLoader) {
-        if (mounted) {
-            return;
+    static synchronized ClassLoader mountAndMerge(
+            Context context, String apkPath, ClassLoader appLoader) {
+        if (mounted && mountedLoader != null) {
+            return mountedLoader;
         }
         if (appLoader == null) {
             throw new IllegalStateException("shield: application class loader is unavailable");
@@ -80,12 +90,32 @@ final class NativeBridge {
             throw new IllegalStateException("shield: nativeMountDex returned no DEX buffers");
         }
         try {
-            ClassLoader extractedLoader = Build.VERSION.SDK_INT >= 26
-                    ? createInMemoryDexClassLoader(buffers, appLoader)
-                    : fileLoader(context, buffers, appLoader);
-            mergeDexElements(appLoader, extractedLoader);
+            if (Build.VERSION.SDK_INT >= 26) {
+                ClassLoader extractedLoader = createInMemoryDexClassLoader(buffers, appLoader);
+                mergeDexElements(appLoader, extractedLoader);
+                nativeSetAppClassLoader(appLoader);
+                mounted = true;
+                mountedLoader = appLoader;
+                return appLoader;
+            }
+            List<String> dexPaths = writeDexCacheFiles(context, buffers);
+            String joinedDexPath = joinPaths(dexPaths);
+            ClassLoader replaced = tryInjectNewPathClassLoader(context, appLoader, joinedDexPath);
+            if (replaced != null) {
+                nativeSetAppClassLoader(replaced);
+                mounted = true;
+                mountedLoader = replaced;
+                return replaced;
+            }
+            // Fallback if LoadedApk.mClassLoader replacement failed on an OEM ROM.
+            File optDir = new File(context.getCodeCacheDir(), "shield-dex");
+            ClassLoader fallbackLoader = new DexClassLoader(
+                    joinedDexPath, optDir.getAbsolutePath(), null, appLoader);
+            mergeDexElements(appLoader, fallbackLoader);
+            nativeSetAppClassLoader(appLoader);
             mounted = true;
             mountedLoader = appLoader;
+            return appLoader;
         } catch (IllegalStateException e) {
             throw e;
         } catch (Exception e) {
@@ -101,7 +131,7 @@ final class NativeBridge {
         return (ClassLoader) constructor.newInstance(buffers, parent);
     }
 
-    private static ClassLoader fileLoader(Context context, ByteBuffer[] buffers, ClassLoader parent)
+    private static List<String> writeDexCacheFiles(Context context, ByteBuffer[] buffers)
             throws IOException {
         if (context == null) {
             throw new IllegalStateException("shield: context required for API <26 DEX cache");
@@ -110,7 +140,7 @@ final class NativeBridge {
         if (!dir.isDirectory() && !dir.mkdirs()) {
             throw new IllegalStateException("shield: cannot create dex cache directory " + dir);
         }
-        List<String> paths = new ArrayList<>();
+        List<String> paths = new ArrayList<>(buffers.length);
         byte[] copyBuf = new byte[8192];
         for (int i = 0; i < buffers.length; i++) {
             String name = i == 0 ? "classes.dex" : ("classes" + (i + 1) + ".dex");
@@ -128,6 +158,10 @@ final class NativeBridge {
             }
             paths.add(file.getAbsolutePath());
         }
+        return paths;
+    }
+
+    private static String joinPaths(List<String> paths) {
         StringBuilder joined = new StringBuilder();
         for (String path : paths) {
             if (joined.length() > 0) {
@@ -135,7 +169,79 @@ final class NativeBridge {
             }
             joined.append(path);
         }
-        return new DexClassLoader(joined.toString(), dir.getAbsolutePath(), null, parent);
+        return joined.toString();
+    }
+
+    /**
+     * Tinker {@code NewClassLoaderInjector} pattern for API 24-25:
+     * create a fresh {@link PathClassLoader} chaining {@code appLoader}
+     * (so shell classes remain singly-loaded) and swap it into
+     * {@code LoadedApk.mClassLoader} and the thread context loader.
+     */
+    private static ClassLoader tryInjectNewPathClassLoader(
+            Context context, ClassLoader appLoader, String dexPath) {
+        try {
+            String libSearchPath = extractNativeLibraryPath(context, appLoader);
+            ClassLoader newLoader = new PathClassLoader(dexPath, libSearchPath, appLoader);
+            if (!replaceLoadedApkClassLoader(context, newLoader)) {
+                return null;
+            }
+            Thread.currentThread().setContextClassLoader(newLoader);
+            return newLoader;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String extractNativeLibraryPath(Context context, ClassLoader appLoader) {
+        List<String> libDirs = new ArrayList<>();
+        try {
+            Field pathListField = Class.forName("dalvik.system.BaseDexClassLoader")
+                    .getDeclaredField("pathList");
+            pathListField.setAccessible(true);
+            Object pathList = pathListField.get(appLoader);
+            if (pathList != null) {
+                Field nativeDirsField = pathList.getClass().getDeclaredField("nativeLibraryDirectories");
+                nativeDirsField.setAccessible(true);
+                Object dirsObj = nativeDirsField.get(pathList);
+                if (dirsObj instanceof List<?>) {
+                    for (File dir : (List<File>) dirsObj) {
+                        if (dir != null) {
+                            libDirs.add(dir.getAbsolutePath());
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (libDirs.isEmpty() && context != null && context.getApplicationInfo() != null) {
+            String nativeLibDir = context.getApplicationInfo().nativeLibraryDir;
+            if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
+                libDirs.add(nativeLibDir);
+            }
+        }
+        return libDirs.isEmpty() ? null : joinPaths(libDirs);
+    }
+
+    private static boolean replaceLoadedApkClassLoader(Context context, ClassLoader newLoader) {
+        try {
+            if (context == null) {
+                return false;
+            }
+            Field pkgInfoField = context.getClass().getDeclaredField("mPackageInfo");
+            pkgInfoField.setAccessible(true);
+            Object loadedApk = pkgInfoField.get(context);
+            if (loadedApk == null) {
+                return false;
+            }
+            Field classLoaderField = loadedApk.getClass().getDeclaredField("mClassLoader");
+            classLoaderField.setAccessible(true);
+            classLoaderField.set(loadedApk, newLoader);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private static void mergeDexElements(ClassLoader appLoader, ClassLoader extractedLoader)
