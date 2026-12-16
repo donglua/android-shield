@@ -456,7 +456,7 @@ Status parse_and_decrypt_shld(
 Status extract_encrypted_dexes(const ShldContainer& container,
                                std::vector<EncryptedDex>& out) noexcept {
     out.clear();
-    std::uint32_t previous_index = 1;
+    std::uint32_t previous_index = 0;
     for (const DecryptedSection& section : container.sections) {
         if (section.section_type != shld::section::DEX_ENCRYPTED) {
             continue;

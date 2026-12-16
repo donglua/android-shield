@@ -228,6 +228,38 @@ pub struct Config {
     /// (`classes2.dex` and up) that must be extracted & encrypted
     /// when `dexEncrypt` is enabled (default `0.5`).
     pub dex_encrypt_min_ratio: f64,
+    /// Entry-point strategy when `dexEncrypt` is enabled
+    /// (`Provider` by default, or `StandaloneShell` for dual-entry
+    /// `StubAppComponentFactory` + `StubApplication` full-DEX extraction).
+    pub dex_entry_mode: DexEntryMode,
+}
+
+/// Entry-point strategy for `dexEncrypt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DexEntryMode {
+    /// Legacy `ContentProvider` (`ShieldProvider`): primary `classes.dex`
+    /// remains in plaintext and secondary DEXes with startup classes are exempted.
+    #[default]
+    Provider,
+    /// Dual-entry standalone shell (`StubAppComponentFactory` for API 28+
+    /// and `StubApplication` fallback for API 24-27): extracts ALL
+    /// `classes*.dex` (including `classes.dex`) into the encrypted payload.
+    StandaloneShell,
+}
+
+impl DexEntryMode {
+    pub fn parse(value: &str) -> Result<Self, ()> {
+        match value {
+            "provider" => Ok(DexEntryMode::Provider),
+            "standalone-shell"
+            | "standalone_shell"
+            | "app-component-factory"
+            | "app_component_factory"
+            | "dual-entry"
+            | "dual_entry" => Ok(DexEntryMode::StandaloneShell),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Default minimum secondary-DEX byte extraction ratio for `dexEncrypt`.
@@ -246,6 +278,7 @@ impl Default for Config {
             optimize: OptimizeLevel::Off,
             dex_encrypt_enabled: false,
             dex_encrypt_min_ratio: DEFAULT_DEX_ENCRYPT_MIN_RATIO,
+            dex_entry_mode: DexEntryMode::Provider,
         }
     }
 }
@@ -596,6 +629,17 @@ impl Config {
                                     ));
                                 }
                                 config.dex_encrypt_min_ratio = ratio;
+                            }
+                            "entryMode" => {
+                                let raw = as_scalar(dex_node, *dex_line, "dexEncrypt.entryMode")?;
+                                config.dex_entry_mode = DexEntryMode::parse(raw).map_err(|_| {
+                                    err(
+                                        *dex_line,
+                                        format!(
+                                            "`dexEncrypt.entryMode` must be provider or standalone-shell, got {raw:?}"
+                                        ),
+                                    )
+                                })?;
                             }
                             other => {
                                 return Err(err(
@@ -1013,5 +1057,14 @@ vmp:
         assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 1.5\n").is_err());
         assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: NaN\n").is_err());
         assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: abc\n").is_err());
+        assert_eq!(Config::default().dex_entry_mode, DexEntryMode::Provider);
+        let shell_cfg =
+            Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: standalone-shell\n").unwrap();
+        assert_eq!(shell_cfg.dex_entry_mode, DexEntryMode::StandaloneShell);
+        let acf_cfg =
+            Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: app-component-factory\n")
+                .unwrap();
+        assert_eq!(acf_cfg.dex_entry_mode, DexEntryMode::StandaloneShell);
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: invalid\n").is_err());
     }
 }

@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include <shield/apk_mmap.hpp>
 #include <shield/runtime_state.hpp>
 #include <shield/vmp_interpreter.hpp>
 #include <shld_isa.h>
@@ -123,6 +124,93 @@ jobjectArray native_install_dex(JNIEnv* env, jclass, jbyteArray payload,
             reinterpret_cast<const jbyte*>(dex.data()));
         env->SetObjectArrayElement(result, static_cast<jsize>(i), entry);
         env->DeleteLocalRef(entry);
+        if (env->ExceptionCheck() == JNI_TRUE) {
+            env->DeleteLocalRef(result);
+            return nullptr;
+        }
+    }
+    return result;
+}
+
+// NativeBridge.nativeMountDex(String apkPath, ClassLoader): mmap base.apk
+// to locate STORED assets/shield.dat (falling back to VmpRuntime's
+// ClassLoader stream when apkPath is unavailable), decrypt all extracted
+// DEXes, and return them as DirectByteBuffer[] without extra Java copies.
+jobjectArray native_mount_dex(JNIEnv* env, jclass, jstring apk_path,
+                              jobject loader) {
+    shield::runtime::set_app_class_loader(env, loader);
+    if (!shield::runtime::payload_loaded()) {
+        bool loaded_from_mmap = false;
+        if (apk_path != nullptr) {
+            const char* raw_path = env->GetStringUTFChars(apk_path, nullptr);
+            if (raw_path != nullptr) {
+                shield::container::MappedApk apk;
+                const std::uint8_t* slice = nullptr;
+                std::size_t slice_size = 0;
+                if (apk.open(raw_path) &&
+                    apk.find_stored_entry(shld::bridge::PAYLOAD_PATH, slice,
+                                          slice_size)) {
+                    loaded_from_mmap =
+                        shield::runtime::load_payload(slice, slice_size) ==
+                        shield::Status::kOk;
+                }
+                // Deterministic munmap on scope exit.
+                apk.close();
+                env->ReleaseStringUTFChars(apk_path, raw_path);
+            } else {
+                env->ExceptionClear();
+            }
+        }
+        if (!loaded_from_mmap && !shield::runtime::payload_loaded()) {
+            jclass vmp_cls = env->FindClass("com/shield/rt/VmpRuntime");
+            if (vmp_cls != nullptr) {
+                native_init(env, vmp_cls, loader);
+                env->DeleteLocalRef(vmp_cls);
+            } else {
+                env->ExceptionClear();
+            }
+        }
+        if (!shield::runtime::payload_loaded()) {
+            throw_runtime(
+                env,
+                std::string("shield: failed to load payload: ") +
+                    shield::status_to_string(shield::runtime::load_status()));
+            return nullptr;
+        }
+    }
+    std::vector<shield::container::EncryptedDex> dexes =
+        shield::runtime::take_loaded_dexes();
+    if (dexes.empty()) {
+        throw_runtime(env,
+                      "shield: payload contains no encrypted dex sections");
+        return nullptr;
+    }
+    jclass bb_class = env->FindClass("java/nio/ByteBuffer");
+    if (bb_class == nullptr) {
+        return nullptr;
+    }
+    jobjectArray result = env->NewObjectArray(
+        static_cast<jsize>(dexes.size()), bb_class, nullptr);
+    env->DeleteLocalRef(bb_class);
+    if (result == nullptr) {
+        return nullptr;
+    }
+    for (std::size_t i = 0; i < dexes.size(); ++i) {
+        auto [ptr, len] =
+            shield::runtime::retain_dex_buffer(std::move(dexes[i].dex_bytes));
+        if (ptr == nullptr || len == 0) {
+            env->DeleteLocalRef(result);
+            throw_runtime(env, "shield: empty decrypted dex buffer");
+            return nullptr;
+        }
+        jobject direct_buf =
+            env->NewDirectByteBuffer(ptr, static_cast<jlong>(len));
+        if (direct_buf == nullptr) {
+            env->DeleteLocalRef(result);
+            return nullptr;
+        }
+        env->SetObjectArrayElement(result, static_cast<jsize>(i), direct_buf);
+        env->DeleteLocalRef(direct_buf);
         if (env->ExceptionCheck() == JNI_TRUE) {
             env->DeleteLocalRef(result);
             return nullptr;
@@ -320,5 +408,23 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
         env->ExceptionClear();
     }
     env->DeleteLocalRef(provider);
+
+    jclass native_bridge = env->FindClass("com/shield/rt/NativeBridge");
+    if (native_bridge == nullptr) {
+        env->ExceptionClear();
+        return JNI_VERSION_1_6;
+    }
+    static const JNINativeMethod kBridgeMethods[] = {
+        {"nativeMountDex",
+         "(Ljava/lang/String;Ljava/lang/ClassLoader;)[Ljava/nio/ByteBuffer;",
+         reinterpret_cast<void*>(&native_mount_dex)},
+    };
+    if (env->RegisterNatives(
+            native_bridge, kBridgeMethods,
+            static_cast<jint>(sizeof(kBridgeMethods) /
+                              sizeof(kBridgeMethods[0]))) != JNI_OK) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(native_bridge);
     return JNI_VERSION_1_6;
 }

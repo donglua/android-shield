@@ -17,8 +17,11 @@
 
 use std::fmt;
 
+use crate::config::DexEntryMode;
 use shield_apk::align::audit_alignment;
-use shield_apk::axml::{inject_content_provider, manifest_info, manifest_strings};
+use shield_apk::axml::{
+    inject_content_provider, manifest_info, manifest_strings, rewrite_application_entry,
+};
 use shield_apk::deflate::{crc32, deflate};
 use shield_apk::digest::{sha256, to_hex};
 use shield_apk::elf_audit::{audit_elf64, ElfViolation};

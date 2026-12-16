@@ -215,6 +215,11 @@ struct JNINativeInterface_ {
     void (*GetDoubleArrayRegion)(JNIEnv* env, jdoubleArray array, jsize start, jsize len, jdouble* buf);
     void (*SetDoubleArrayRegion)(JNIEnv* env, jdoubleArray array, jsize start, jsize len, const jdouble* buf);
     jint (*RegisterNatives)(JNIEnv* env, jclass clazz, const JNINativeMethod* methods, jint nMethods);
+    const char* (*GetStringUTFChars)(JNIEnv* env, jstring string, jboolean* isCopy);
+    void (*ReleaseStringUTFChars)(JNIEnv* env, jstring string, const char* utf);
+    jobject (*NewDirectByteBuffer)(JNIEnv* env, void* address, jlong capacity);
+    void* (*GetDirectBufferAddress)(JNIEnv* env, jobject buf);
+    jlong (*GetDirectBufferCapacity)(JNIEnv* env, jobject buf);
 };
 
 struct _JNIEnv {
@@ -576,6 +581,21 @@ struct _JNIEnv {
     }
     void SetDoubleArrayRegion(jdoubleArray array, jsize start, jsize len, const jdouble* buf) {
         functions->SetDoubleArrayRegion(this, array, start, len, buf);
+    }
+    const char* GetStringUTFChars(jstring string, jboolean* isCopy) {
+        return functions->GetStringUTFChars(this, string, isCopy);
+    }
+    void ReleaseStringUTFChars(jstring string, const char* utf) {
+        functions->ReleaseStringUTFChars(this, string, utf);
+    }
+    jobject NewDirectByteBuffer(void* address, jlong capacity) {
+        return functions->NewDirectByteBuffer(this, address, capacity);
+    }
+    void* GetDirectBufferAddress(jobject buf) {
+        return functions->GetDirectBufferAddress(this, buf);
+    }
+    jlong GetDirectBufferCapacity(jobject buf) {
+        return functions->GetDirectBufferCapacity(this, buf);
     }
     jint RegisterNatives(jclass clazz, const JNINativeMethod* methods, jint nMethods) {
         return functions->RegisterNatives(this, clazz, methods, nMethods);

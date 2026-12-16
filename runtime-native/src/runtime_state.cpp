@@ -53,6 +53,11 @@ std::vector<container::EncryptedDex>& loaded_dexes_slot() {
     return dexes;
 }
 
+std::vector<std::vector<std::uint8_t>>& retained_dex_buffers() {
+    static std::vector<std::vector<std::uint8_t>> buffers;
+    return buffers;
+}
+
 std::atomic<bool>& payload_loaded_slot() {
     static std::atomic<bool> loaded{false};
     return loaded;
@@ -151,6 +156,17 @@ std::vector<container::EncryptedDex> take_loaded_dexes() noexcept {
     std::vector<container::EncryptedDex> dexes;
     dexes.swap(loaded_dexes_slot());
     return dexes;
+}
+
+std::pair<void*, std::size_t> retain_dex_buffer(
+    std::vector<std::uint8_t>&& bytes) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex());
+    if (bytes.empty()) {
+        return {nullptr, 0};
+    }
+    retained_dex_buffers().push_back(std::move(bytes));
+    std::vector<std::uint8_t>& stored = retained_dex_buffers().back();
+    return {stored.data(), stored.size()};
 }
 
 namespace {

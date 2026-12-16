@@ -2550,3 +2550,154 @@ fn declared_synchronized_does_not_set_runtime_lock_flag() {
     assert_eq!(0x0002_0000u32 & ACC_SYNCHRONIZED, 0);
     assert_ne!(0x0020u32 & ACC_SYNCHRONIZED, 0);
 }
+
+fn fixture_standalone_bridge_dex() -> Vec<u8> {
+    let descriptors = [
+        "Lcom/shield/rt/StubAppComponentFactory;",
+        "Lcom/shield/rt/StubApplication;",
+    ];
+    let header_size = 0x70usize;
+    let string_ids_off = header_size;
+    let type_ids_off = string_ids_off + descriptors.len() * 4;
+    let class_defs_off = type_ids_off + descriptors.len() * 4;
+    let data_off = class_defs_off + descriptors.len() * 32;
+    let mut data = Vec::new();
+    let mut str_offsets = Vec::new();
+    for desc in &descriptors {
+        str_offsets.push((data_off + data.len()) as u32);
+        uleb(&mut data, desc.len() as u32);
+        data.extend_from_slice(desc.as_bytes());
+        data.push(0);
+    }
+    let file_size = data_off + data.len();
+    let mut out = vec![0u8; header_size];
+    out[..8].copy_from_slice(b"dex\n035\0");
+    let put_u32 = |out: &mut Vec<u8>, offset: usize, value: u32| {
+        out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put_u32(&mut out, 32, file_size as u32);
+    put_u32(&mut out, 36, header_size as u32);
+    put_u32(&mut out, 40, 0x1234_5678);
+    put_u32(&mut out, 56, descriptors.len() as u32);
+    put_u32(&mut out, 60, string_ids_off as u32);
+    put_u32(&mut out, 64, descriptors.len() as u32);
+    put_u32(&mut out, 68, type_ids_off as u32);
+    put_u32(&mut out, 96, descriptors.len() as u32);
+    put_u32(&mut out, 100, class_defs_off as u32);
+    put_u32(&mut out, 104, data.len() as u32);
+    put_u32(&mut out, 108, data_off as u32);
+    for off in &str_offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    for idx in 0..descriptors.len() as u32 {
+        out.extend_from_slice(&idx.to_le_bytes());
+    }
+    for idx in 0..descriptors.len() as u32 {
+        out.extend_from_slice(&idx.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    out.extend_from_slice(&data);
+    assert_eq!(out.len(), file_size);
+    let signature = shield_dex::header::sha1(&out[32..]);
+    out[12..32].copy_from_slice(&signature);
+    let checksum = shield_dex::header::adler32(&out[12..]);
+    out[8..12].copy_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+#[test]
+fn standalone_shell_extracts_all_dexes_and_rewrites_manifest() {
+    let config = Config::parse(
+        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: standalone-shell\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+    )
+    .unwrap();
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let shell_bridge = fixture_standalone_bridge_dex();
+    let options = ProtectOptions {
+        config: &config,
+        r8_mapping: None,
+        signing_key: &key,
+        bridge_dex: Some(shell_bridge.clone()),
+        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+        seed: Some(77),
+    };
+    let apk = write_zip(&[
+        WriteEntry::new(
+            "AndroidManifest.xml",
+            CompressionMethod::Deflated,
+            fixture_manifest_with_application(),
+        ),
+        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+        WriteEntry::new(
+            "classes2.dex",
+            CompressionMethod::Deflated,
+            fixture_dex_with_descriptor("Lcom/example/Feature;"),
+        ),
+    ])
+    .unwrap();
+    let (signed, report) = protect(&apk, &options).unwrap();
+    assert!(report.dex_encrypt.enabled);
+    assert!(report.dex_encrypt.provider_authority.is_none());
+    assert_eq!(
+        report
+            .dex_encrypt
+            .extracted
+            .iter()
+            .map(|e| e.dex_entry.as_str())
+            .collect::<Vec<_>>(),
+        vec!["classes.dex", "classes2.dex"]
+    );
+    assert_eq!(report.bridge_dex_entry.as_deref(), Some("classes.dex"));
+
+    let out_ws = ApkWorkspace::load(&signed).unwrap();
+    assert_eq!(out_ws.dex_entry_names(), vec!["classes.dex".to_string()]);
+    assert_eq!(out_ws.entry("classes.dex").unwrap().data, shell_bridge);
+    assert_eq!(
+        out_ws.entry("assets/shield.dat").unwrap().method,
+        CompressionMethod::Stored
+    );
+
+    let out_manifest = manifest_info(&out_ws.entry("AndroidManifest.xml").unwrap().data);
+    assert_eq!(
+        out_manifest.application_name.as_deref(),
+        Some("com.shield.rt.StubApplication")
+    );
+    assert_eq!(
+        out_manifest.app_component_factory.as_deref(),
+        Some("com.shield.rt.StubAppComponentFactory")
+    );
+}
+
+#[test]
+fn standalone_shell_rejects_bridge_without_stub_classes() {
+    let config = Config::parse(
+        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: standalone-shell\n",
+    )
+    .unwrap();
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let options = ProtectOptions {
+        config: &config,
+        r8_mapping: None,
+        signing_key: &key,
+        bridge_dex: Some(fixture_bridge_dex()),
+        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+        seed: Some(78),
+    };
+    let apk = write_zip(&[
+        WriteEntry::new(
+            "AndroidManifest.xml",
+            CompressionMethod::Deflated,
+            fixture_manifest_with_application(),
+        ),
+        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
+    ])
+    .unwrap();
+    let err = protect(&apk, &options).unwrap_err();
+    assert!(err.to_string().contains("StubAppComponentFactory"));
+}

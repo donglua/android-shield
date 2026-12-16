@@ -557,6 +557,11 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     if options.contains_key("dex-encrypt") {
         config.dex_encrypt_enabled = true;
     }
+    if let Some(entry_mode) = opt(options, "dex-entry-mode") {
+        config.dex_entry_mode = crate::config::DexEntryMode::parse(entry_mode).map_err(|_| {
+            format!("--dex-entry-mode must be provider or standalone-shell, got {entry_mode:?}")
+        })?;
+    }
     if let Some(level) = opt(options, "optimize") {
         config.optimize =
             shield_optimize::OptimizeLevel::parse(level).map_err(|e| e.to_string())?;
@@ -633,21 +638,23 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     // Fail fast on dexEncrypt prerequisites that would otherwise
     // surface only inside the pipeline, after confirmation.
     if config.dex_encrypt_enabled {
-        let has_secondary_dex = ApkWorkspace::load(&input)
-            .map(|workspace| {
-                workspace
-                    .dex_entry_names()
-                    .iter()
-                    .any(|name| name != "classes.dex")
-            })
-            .unwrap_or(false);
-        if has_secondary_dex && bridge_dex.is_none() {
+        let needs_runtime_assets = config.dex_entry_mode
+            == crate::config::DexEntryMode::StandaloneShell
+            || ApkWorkspace::load(&input)
+                .map(|workspace| {
+                    workspace
+                        .dex_entry_names()
+                        .iter()
+                        .any(|name| name != "classes.dex")
+                })
+                .unwrap_or(false);
+        if needs_runtime_assets && bridge_dex.is_none() {
             return Err(
                 "dexEncrypt requires --bridge-dex (the bridge DEX carries the                  provider that decrypts the extracted DEX)"
                     .to_string(),
             );
         }
-        if has_secondary_dex && native_libraries.is_empty() {
+        if needs_runtime_assets && native_libraries.is_empty() {
             return Err(
                 "dexEncrypt requires --native-lib-dir (libshield.so decrypts                  the extracted DEX at startup)"
                     .to_string(),

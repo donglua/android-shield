@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <jni.h>
@@ -43,6 +44,11 @@ bool payload_loaded() noexcept;
 // previous take). The provider hands them to the class loader
 // exactly once, so the native copies are not retained.
 std::vector<container::EncryptedDex> take_loaded_dexes() noexcept;
+
+// Retain decrypted DEX bytes for the lifetime of the process so
+// NewDirectByteBuffer backing memory stays valid for InMemoryDexClassLoader.
+std::pair<void*, std::size_t> retain_dex_buffer(
+    std::vector<std::uint8_t>&& bytes) noexcept;
 
 // Interned const-string for a pool entry: returns a new local
 // reference to the canonical (interned) String for `mutf8`, so

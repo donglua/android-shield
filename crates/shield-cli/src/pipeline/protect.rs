@@ -153,7 +153,52 @@ impl<'a> ProtectContext<'a> {
         let mut dex_encrypt_exempted: Vec<ExemptedDex> = Vec::new();
         let mut dex_encrypt_frontier: Vec<String> = Vec::new();
         if config.dex_encrypt_enabled {
-            if secondary_dex_names.is_empty() {
+            if config.dex_entry_mode == DexEntryMode::StandaloneShell {
+                if !dex_names.iter().any(|name| dex_index(name) == Some(1)) {
+                    return Err(message(
+                        "dexEncrypt (standalone-shell) requires a primary classes.dex".to_string(),
+                    ));
+                }
+                if manifest
+                    .package
+                    .as_deref()
+                    .is_none_or(|package| package.trim().is_empty())
+                {
+                    return Err(message(
+                        "dexEncrypt (standalone-shell) requires a readable manifest package"
+                            .to_string(),
+                    ));
+                }
+                let bridge_dex = options.bridge_dex.as_deref().ok_or_else(|| {
+                    message(
+                        "dexEncrypt (standalone-shell) requires --bridge-dex (carrying                      StubAppComponentFactory and StubApplication)"
+                            .to_string(),
+                    )
+                })?;
+                let bridge = DexFile::parse(bridge_dex)
+                    .map_err(|e| message(format!("--bridge-dex is not a parseable DEX: {e}")))?;
+                let has_factory = bridge.class_defs.iter().any(|class_def| {
+                    bridge.type_descriptor(class_def.class_idx)
+                        == Some(isa::bridge::STUB_FACTORY_CLASS_DESCRIPTOR)
+                });
+                let has_stub_app = bridge.class_defs.iter().any(|class_def| {
+                    bridge.type_descriptor(class_def.class_idx)
+                        == Some(isa::bridge::STUB_APPLICATION_CLASS_DESCRIPTOR)
+                });
+                if !has_factory || !has_stub_app {
+                    return Err(message(format!(
+                        "--bridge-dex does not declare both {} and {}; rebuild it with                      scripts/build-bridge-dex.sh",
+                        isa::bridge::STUB_FACTORY_CLASS_NAME,
+                        isa::bridge::STUB_APPLICATION_CLASS_NAME,
+                    )));
+                }
+                if options.native_libraries.is_empty() {
+                    return Err(message(
+                        "dexEncrypt (standalone-shell) requires --native-lib-dir                      (libshield.so decrypts the extracted DEX at startup)"
+                            .to_string(),
+                    ));
+                }
+            } else if secondary_dex_names.is_empty() {
                 return Err(message(
                     "dexEncrypt is enabled but the APK has no secondary DEX \
                  (classes2.dex or higher); nothing can be encrypted without \
@@ -1064,17 +1109,21 @@ impl<'a> ProtectContext<'a> {
         // sections back into the class loader at startup. The
         // primary DEX always stays in place.
         let extracted_names: Vec<String> = if config.dex_encrypt_enabled {
-            secondary_dex_names
-                .iter()
-                .filter(|name| {
-                    !report
-                        .dex_encrypt
-                        .exempted
-                        .iter()
-                        .any(|e| &e.dex_entry == *name)
-                })
-                .cloned()
-                .collect()
+            if config.dex_entry_mode == DexEntryMode::StandaloneShell {
+                dex_names.to_vec()
+            } else {
+                secondary_dex_names
+                    .iter()
+                    .filter(|name| {
+                        !report
+                            .dex_encrypt
+                            .exempted
+                            .iter()
+                            .any(|e| &e.dex_entry == *name)
+                    })
+                    .cloned()
+                    .collect()
+            }
         } else {
             Vec::new()
         };
@@ -1184,21 +1233,33 @@ impl<'a> ProtectContext<'a> {
             for name in &extracted_names {
                 workspace.remove_entry(name)?;
             }
-            let package = manifest.package.as_deref().unwrap_or_default();
-            let authority = format!("{package}.shield.provider");
             let manifest_bytes = workspace
                 .entry("AndroidManifest.xml")
                 .ok_or_else(|| message("missing AndroidManifest.xml in workspace"))?
                 .data
                 .clone();
-            let rewritten = inject_content_provider(
-                &manifest_bytes,
-                isa::bridge::PROVIDER_CLASS_NAME,
-                &authority,
-            )
-            .map_err(|e| message(format!("dexEncrypt provider injection failed: {e}")))?;
-            workspace.replace_entry("AndroidManifest.xml", rewritten)?;
-            report.dex_encrypt.provider_authority = Some(authority);
+            if config.dex_entry_mode == DexEntryMode::StandaloneShell {
+                let rewritten = rewrite_application_entry(
+                    &manifest_bytes,
+                    isa::bridge::STUB_FACTORY_CLASS_NAME,
+                    isa::bridge::STUB_APPLICATION_CLASS_NAME,
+                    isa::bridge::META_ORIGINAL_FACTORY,
+                    isa::bridge::META_ORIGINAL_APPLICATION,
+                )
+                .map_err(|e| message(format!("standalone shell manifest rewrite failed: {e}")))?;
+                workspace.replace_entry("AndroidManifest.xml", rewritten)?;
+            } else {
+                let package = manifest.package.as_deref().unwrap_or_default();
+                let authority = format!("{package}.shield.provider");
+                let rewritten = inject_content_provider(
+                    &manifest_bytes,
+                    isa::bridge::PROVIDER_CLASS_NAME,
+                    &authority,
+                )
+                .map_err(|e| message(format!("dexEncrypt provider injection failed: {e}")))?;
+                workspace.replace_entry("AndroidManifest.xml", rewritten)?;
+                report.dex_encrypt.provider_authority = Some(authority);
+            }
             // Renumber retained DEX entries contiguously: exempting
             // classes3.dex while extracting classes2.dex must not
             // leave a numbering gap (native multidex loading stops

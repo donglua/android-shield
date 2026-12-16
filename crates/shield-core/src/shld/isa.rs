@@ -32,6 +32,12 @@ pub mod bridge {
     pub const PAYLOAD_PATH: &str = "assets/shield.dat";
     pub const PROVIDER_CLASS_NAME: &str = "com.shield.rt.ShieldProvider";
     pub const PROVIDER_CLASS_DESCRIPTOR: &str = "Lcom/shield/rt/ShieldProvider;";
+    pub const STUB_APPLICATION_CLASS_NAME: &str = "com.shield.rt.StubApplication";
+    pub const STUB_APPLICATION_CLASS_DESCRIPTOR: &str = "Lcom/shield/rt/StubApplication;";
+    pub const STUB_FACTORY_CLASS_NAME: &str = "com.shield.rt.StubAppComponentFactory";
+    pub const STUB_FACTORY_CLASS_DESCRIPTOR: &str = "Lcom/shield/rt/StubAppComponentFactory;";
+    pub const META_ORIGINAL_APPLICATION: &str = "com.shield.original_application";
+    pub const META_ORIGINAL_FACTORY: &str = "com.shield.original_app_component_factory";
 }
 
 pub mod value_kind {

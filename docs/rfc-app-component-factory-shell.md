@@ -1,6 +1,6 @@
 # RFC: AppComponentFactory 独立壳 DEX 加密架构
 
-- 状态：Draft（规划中，未实现）
+- 状态：Phase 1 已实现（双入口独立壳，`dexEncrypt.entryMode: standalone-shell`）；真机启动矩阵待验证，后续阶段仍为规划
 - 适用范围：`dex_encrypt` 模块（API 28 及以上独立壳加载，`minSdk` 低于 28 的双轨降级策略）
 - 关联文档：`docs/rules.md`
 

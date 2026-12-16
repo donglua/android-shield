@@ -313,6 +313,12 @@ fn golden_entries(doc: &SpecDoc) -> Result<Vec<GoldenEntry>, String> {
         "payload_path",
         "provider_class_name",
         "provider_class_descriptor",
+        "stub_application_class_name",
+        "stub_application_class_descriptor",
+        "stub_factory_class_name",
+        "stub_factory_class_descriptor",
+        "meta_original_application",
+        "meta_original_factory",
     ] {
         let constant = name.to_uppercase();
         GoldenEntry::string(
@@ -440,6 +446,12 @@ fn render_rust(doc: &SpecDoc) -> Result<String, String> {
         "payload_path",
         "provider_class_name",
         "provider_class_descriptor",
+        "stub_application_class_name",
+        "stub_application_class_descriptor",
+        "stub_factory_class_name",
+        "stub_factory_class_descriptor",
+        "meta_original_application",
+        "meta_original_factory",
     ] {
         writeln!(
             out,
@@ -590,6 +602,12 @@ fn render_cpp(doc: &SpecDoc) -> Result<String, String> {
         "payload_path",
         "provider_class_name",
         "provider_class_descriptor",
+        "stub_application_class_name",
+        "stub_application_class_descriptor",
+        "stub_factory_class_name",
+        "stub_factory_class_descriptor",
+        "meta_original_application",
+        "meta_original_factory",
     ] {
         writeln!(
             out,

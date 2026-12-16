@@ -34,6 +34,11 @@ struct MockStringObject : _jstring {
     explicit MockStringObject(std::string t) : text(std::move(t)) {}
 };
 
+struct MockDirectBuffer : _jobject {
+    void* address = nullptr;
+    jlong capacity = 0;
+};
+
 struct MockThrowable : _jthrowable {
     std::string class_name;
     std::string message;
@@ -516,6 +521,26 @@ public:
         jni_table.GetArrayLength = detail::get_array_length;
         jni_table.GetObjectArrayElement = detail::get_object_array_element;
         jni_table.RegisterNatives = detail::register_natives;
+        jni_table.GetStringUTFChars = [](JNIEnv*, jstring str, jboolean* isCopy) -> const char* {
+            if (isCopy != nullptr) *isCopy = JNI_FALSE;
+            if (str == nullptr) return nullptr;
+            return static_cast<const MockStringObject*>(str)->text.c_str();
+        };
+        jni_table.ReleaseStringUTFChars = [](JNIEnv*, jstring, const char*) {};
+        jni_table.NewDirectByteBuffer = [](JNIEnv* env, void* address, jlong capacity) -> jobject {
+            auto* buf = new MockDirectBuffer();
+            buf->address = address;
+            buf->capacity = capacity;
+            return env->NewLocalRef(buf);
+        };
+        jni_table.GetDirectBufferAddress = [](JNIEnv*, jobject buf) -> void* {
+            if (buf == nullptr) return nullptr;
+            return static_cast<const MockDirectBuffer*>(buf)->address;
+        };
+        jni_table.GetDirectBufferCapacity = [](JNIEnv*, jobject buf) -> jlong {
+            if (buf == nullptr) return -1;
+            return static_cast<const MockDirectBuffer*>(buf)->capacity;
+        };
         jni_table.Throw = [](JNIEnv*, jthrowable t) -> jint {
             auto* st = mock_state_slot();
             st->has_exception = true;

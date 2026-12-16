@@ -33,6 +33,7 @@ endif()
 add_library(shield_runtime STATIC
     src/crypto/chacha20_poly1305.cpp
     src/crypto/sha256.cpp
+    src/container/apk_mmap.cpp
     src/container/shld_container.cpp
     src/inflate.cpp
     src/root_key.cpp
@@ -76,6 +77,12 @@ else()
             SHLD_PROTOCOL_GOLDEN_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../protocol/golden/isa_v1.txt"
         )
         add_test(NAME shield_protocol_golden_test COMMAND shield_protocol_golden_test)
+
+        add_executable(shield_apk_mmap_test
+            tests/apk_mmap_test.cpp
+        )
+        target_link_libraries(shield_apk_mmap_test PRIVATE shield_runtime)
+        add_test(NAME shield_apk_mmap_test COMMAND shield_apk_mmap_test)
 
         add_executable(shield_crypto_container_test
             tests/crypto_container_test.cpp

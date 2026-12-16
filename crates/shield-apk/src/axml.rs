@@ -412,6 +412,8 @@ const ATTR_NAME_ID: u32 = 0x0101_0003;
 const ATTR_EXPORTED_ID: u32 = 0x0101_0010;
 const ATTR_AUTHORITIES_ID: u32 = 0x0101_0018;
 const ATTR_INIT_ORDER_ID: u32 = 0x0101_001a;
+const ATTR_VALUE_ID: u32 = 0x0101_0024;
+const ATTR_APP_COMPONENT_FACTORY_ID: u32 = 0x0101_057a;
 
 fn bad_manifest(reason: impl Into<String>) -> crate::error::ApkError {
     crate::error::ApkError::BadManifest {
@@ -729,6 +731,416 @@ pub fn inject_content_provider(
         out.extend_from_slice(&bytes[chunk.offset..chunk.offset + chunk.size]);
         if chunk.offset == application_chunk.offset {
             out.extend_from_slice(&provider_chunks);
+        }
+    }
+    if namespace_missing {
+        out.extend_from_slice(&namespace_chunk(
+            CHUNK_END_NAMESPACE,
+            prefix_idx,
+            namespace_idx,
+        ));
+    }
+    let total = u32::try_from(out.len())
+        .map_err(|_| bad_manifest("rewritten manifest exceeds u32 size"))?;
+    out[4..8].copy_from_slice(&total.to_le_bytes());
+    Ok(out)
+}
+
+/// Resolve a manifest class name (`android:name` or
+/// `android:appComponentFactory`) against `package` into a fully
+/// qualified Java class name.
+fn resolve_manifest_class_name(package: Option<&str>, name: &str) -> String {
+    if let Some(rest) = name.strip_prefix('.') {
+        match package {
+            Some(pkg) if !pkg.is_empty() => format!("{pkg}.{rest}"),
+            _ => rest.to_string(),
+        }
+    } else if name.contains('.') {
+        name.to_string()
+    } else {
+        match package {
+            Some(pkg) if !pkg.is_empty() => format!("{pkg}.{name}"),
+            _ => name.to_string(),
+        }
+    }
+}
+
+/// Rewrite `<application>` entry points for the dual-entry standalone
+/// shell (`StubAppComponentFactory` for API 28+ and `StubApplication`
+/// for API 24-27), preserving any original
+/// `android:appComponentFactory` and `android:name` in `<meta-data>`
+/// children of `<application>`.
+pub fn rewrite_application_entry(
+    bytes: &[u8],
+    stub_app_component_factory: &str,
+    stub_application: &str,
+    original_factory_meta_key: &str,
+    original_app_meta_key: &str,
+) -> Result<Vec<u8>, crate::error::ApkError> {
+    if stub_app_component_factory.is_empty()
+        || stub_application.is_empty()
+        || original_factory_meta_key.is_empty()
+        || original_app_meta_key.is_empty()
+    {
+        return Err(bad_manifest(
+            "stub entry classes and meta-data keys must not be empty",
+        ));
+    }
+    if u16_at(bytes, 0) != Some(CHUNK_XML) {
+        return Err(bad_manifest("not a binary AndroidManifest.xml"));
+    }
+    let root_header = u16_at(bytes, 2).map(usize::from).unwrap_or(0);
+    let total_size = u32_at(bytes, 4).map(|v| v as usize).unwrap_or(0);
+    if root_header < 8 || total_size > bytes.len() || root_header > total_size {
+        return Err(bad_manifest("malformed binary XML root chunk"));
+    }
+
+    #[derive(Clone, Copy)]
+    struct Chunk {
+        chunk_type: u16,
+        header_size: usize,
+        offset: usize,
+        size: usize,
+    }
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut offset = root_header;
+    while offset + 8 <= total_size {
+        let (Some(chunk_type), Some(header_size), Some(size)) = (
+            u16_at(bytes, offset),
+            u16_at(bytes, offset + 2).map(usize::from),
+            u32_at(bytes, offset + 4).map(|v| v as usize),
+        ) else {
+            break;
+        };
+        if size < 8 || offset.checked_add(size).is_none_or(|e| e > total_size) {
+            return Err(bad_manifest("malformed chunk in binary manifest"));
+        }
+        chunks.push(Chunk {
+            chunk_type,
+            header_size,
+            offset,
+            size,
+        });
+        offset += size;
+    }
+    if offset != total_size {
+        return Err(bad_manifest(
+            "binary manifest has trailing or truncated chunks",
+        ));
+    }
+    let pool_chunk = chunks
+        .iter()
+        .find(|c| c.chunk_type == CHUNK_STRING_POOL)
+        .copied()
+        .ok_or_else(|| bad_manifest("binary manifest has no string pool"))?;
+    let pool = StringPool::parse(bytes, pool_chunk.offset, pool_chunk.size)
+        .ok_or_else(|| bad_manifest("cannot parse manifest string pool"))?;
+
+    let mut existing_res_ids: Vec<u32> = Vec::new();
+    if let Some(res_chunk) = chunks.iter().find(|c| c.chunk_type == CHUNK_RESOURCE_MAP) {
+        if res_chunk.size >= 8 && (res_chunk.size - 8) % 4 == 0 {
+            for i in 0..(res_chunk.size - 8) / 4 {
+                existing_res_ids.push(u32_at(bytes, res_chunk.offset + 8 + i * 4).unwrap_or(0));
+            }
+        }
+    }
+
+    let mut package_name: Option<String> = None;
+    let mut application_chunk: Option<Chunk> = None;
+    for chunk in &chunks {
+        if chunk.chunk_type != CHUNK_START_ELEMENT {
+            continue;
+        }
+        let Some(element) = u32_at(bytes, chunk.offset + 20).and_then(|i| pool.get(i)) else {
+            continue;
+        };
+        if element == "manifest" && package_name.is_none() {
+            for (attr_name, value) in
+                element_string_attrs(bytes, chunk.offset, chunk.header_size, chunk.size, &pool)
+            {
+                if attr_name == "package" {
+                    package_name = Some(value);
+                    break;
+                }
+            }
+        }
+        if element == "application" && application_chunk.is_none() {
+            application_chunk = Some(*chunk);
+        }
+    }
+    let application_chunk =
+        application_chunk.ok_or_else(|| bad_manifest("manifest has no <application> element"))?;
+
+    let mut orig_app_name: Option<String> = None;
+    let mut orig_factory_name: Option<String> = None;
+    for (attr_name, value) in element_string_attrs(
+        bytes,
+        application_chunk.offset,
+        application_chunk.header_size,
+        application_chunk.size,
+        &pool,
+    ) {
+        match attr_name.as_str() {
+            "name" if !value.is_empty() && value != stub_application => {
+                orig_app_name = Some(resolve_manifest_class_name(package_name.as_deref(), &value));
+            }
+            "appComponentFactory" if !value.is_empty() && value != stub_app_component_factory => {
+                orig_factory_name =
+                    Some(resolve_manifest_class_name(package_name.as_deref(), &value));
+            }
+            _ => {}
+        }
+    }
+
+    let namespace_missing = !pool.strings.iter().any(|s| s == ANDROID_NAMESPACE);
+    let mut strings: Vec<String> = pool.strings.clone();
+    let mut index_of = |value: &str| -> u32 {
+        if let Some(pos) = strings.iter().position(|s| s == value) {
+            return pos as u32;
+        }
+        strings.push(value.to_string());
+        (strings.len() - 1) as u32
+    };
+    let name_idx = index_of("name");
+    let value_idx = index_of("value");
+    let factory_attr_idx = index_of("appComponentFactory");
+    let meta_data_idx = index_of("meta-data");
+    let stub_app_idx = index_of(stub_application);
+    let stub_factory_idx = index_of(stub_app_component_factory);
+    let orig_app_meta_key_idx = orig_app_name
+        .as_ref()
+        .map(|_| index_of(original_app_meta_key));
+    let orig_app_val_idx = orig_app_name.as_deref().map(&mut index_of);
+    let orig_factory_meta_key_idx = orig_factory_name
+        .as_ref()
+        .map(|_| index_of(original_factory_meta_key));
+    let orig_factory_val_idx = orig_factory_name.as_deref().map(&mut index_of);
+    let namespace_idx = index_of(ANDROID_NAMESPACE);
+    let prefix_idx = if namespace_missing {
+        index_of("android")
+    } else {
+        NO_INDEX
+    };
+
+    let new_pool = rebuild_string_pool(bytes, pool_chunk.offset, pool_chunk.size, &pool, &strings)?;
+    let new_resource_map = rebuild_resource_map(
+        bytes,
+        chunks
+            .iter()
+            .find(|c| c.chunk_type == CHUNK_RESOURCE_MAP)
+            .map(|c| (c.offset, c.size)),
+        strings.len(),
+        &[
+            (name_idx, ATTR_NAME_ID),
+            (value_idx, ATTR_VALUE_ID),
+            (factory_attr_idx, ATTR_APP_COMPONENT_FACTORY_ID),
+        ],
+    )?;
+
+    // Build effective resource-id lookup for attribute sorting.
+    let res_id_of = |str_idx: u32| -> u32 {
+        if str_idx == name_idx {
+            return ATTR_NAME_ID;
+        }
+        if str_idx == value_idx {
+            return ATTR_VALUE_ID;
+        }
+        if str_idx == factory_attr_idx {
+            return ATTR_APP_COMPONENT_FACTORY_ID;
+        }
+        existing_res_ids.get(str_idx as usize).copied().unwrap_or(0)
+    };
+
+    // Rewrite <application> start-element chunk with updated/inserted
+    // android:name and android:appComponentFactory sorted by resource ID.
+    let rewritten_app_chunk = {
+        let app_off = application_chunk.offset;
+        let app_hdr = application_chunk.header_size;
+        let app_sz = application_chunk.size;
+        if app_hdr < 16 || app_sz < 36 {
+            return Err(bad_manifest("malformed <application> start element"));
+        }
+        let attr_start = u16_at(bytes, app_off + 24).map(usize::from).unwrap_or(20);
+        let attr_size = u16_at(bytes, app_off + 26).map(usize::from).unwrap_or(20);
+        let attr_count = u16_at(bytes, app_off + 28).map(usize::from).unwrap_or(0);
+        if attr_size < 20 {
+            return Err(bad_manifest("unsupported <application> attribute size"));
+        }
+        let attrs_at = app_off + 16 + attr_start;
+        #[derive(Clone)]
+        struct RawAttr {
+            ns: u32,
+            name: u32,
+            raw: u32,
+            data_type: u8,
+            data: u32,
+        }
+        let mut attrs: Vec<RawAttr> = Vec::with_capacity(attr_count + 2);
+        let mut has_name = false;
+        let mut has_factory = false;
+        for i in 0..attr_count {
+            let at = attrs_at + i * attr_size;
+            if at + 20 > app_off + app_sz {
+                return Err(bad_manifest("truncated <application> attributes"));
+            }
+            let ns = u32_at(bytes, at).unwrap_or(NO_INDEX);
+            let name = u32_at(bytes, at + 4).unwrap_or(NO_INDEX);
+            let raw = u32_at(bytes, at + 8).unwrap_or(NO_INDEX);
+            let data_type = bytes[at + 15];
+            let data = u32_at(bytes, at + 16).unwrap_or(0);
+            if name == name_idx && (ns == namespace_idx || res_id_of(name) == ATTR_NAME_ID) {
+                has_name = true;
+                attrs.push(RawAttr {
+                    ns: namespace_idx,
+                    name: name_idx,
+                    raw: stub_app_idx,
+                    data_type: TYPE_STRING,
+                    data: stub_app_idx,
+                });
+            } else if name == factory_attr_idx
+                && (ns == namespace_idx || res_id_of(name) == ATTR_APP_COMPONENT_FACTORY_ID)
+            {
+                has_factory = true;
+                attrs.push(RawAttr {
+                    ns: namespace_idx,
+                    name: factory_attr_idx,
+                    raw: stub_factory_idx,
+                    data_type: TYPE_STRING,
+                    data: stub_factory_idx,
+                });
+            } else {
+                attrs.push(RawAttr {
+                    ns,
+                    name,
+                    raw,
+                    data_type,
+                    data,
+                });
+            }
+        }
+        if !has_name {
+            attrs.push(RawAttr {
+                ns: namespace_idx,
+                name: name_idx,
+                raw: stub_app_idx,
+                data_type: TYPE_STRING,
+                data: stub_app_idx,
+            });
+        }
+        if !has_factory {
+            attrs.push(RawAttr {
+                ns: namespace_idx,
+                name: factory_attr_idx,
+                raw: stub_factory_idx,
+                data_type: TYPE_STRING,
+                data: stub_factory_idx,
+            });
+        }
+        attrs.sort_by_key(|a| {
+            let id = res_id_of(a.name);
+            if id == 0 {
+                u32::MAX
+            } else {
+                id
+            }
+        });
+
+        let new_size = 36 + attrs.len() * 20;
+        let mut out = Vec::with_capacity(new_size);
+        out.extend_from_slice(&bytes[app_off..app_off + 24]);
+        // Normalize attributeStart=20, attributeSize=20, attributeCount=attrs.len()
+        push_u16(&mut out, 20);
+        push_u16(&mut out, 20);
+        push_u16(&mut out, attrs.len() as u16);
+        // Reset idIndex/classIndex/styleIndex to 0 since attribute positions may shift.
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        out[4..8].copy_from_slice(&(new_size as u32).to_le_bytes());
+        for a in attrs {
+            push_u32(&mut out, a.ns);
+            push_u32(&mut out, a.name);
+            push_u32(&mut out, a.raw);
+            push_u16(&mut out, 8);
+            out.push(0);
+            out.push(a.data_type);
+            push_u32(&mut out, a.data);
+        }
+        out
+    };
+
+    let mut meta_chunks = Vec::new();
+    if let (Some(k_idx), Some(v_idx)) = (orig_factory_meta_key_idx, orig_factory_val_idx) {
+        meta_chunks.extend_from_slice(&start_element_chunk(
+            meta_data_idx,
+            &[
+                InjectAttr {
+                    name: name_idx,
+                    raw: k_idx,
+                    data_type: TYPE_STRING,
+                    data: k_idx,
+                },
+                InjectAttr {
+                    name: value_idx,
+                    raw: v_idx,
+                    data_type: TYPE_STRING,
+                    data: v_idx,
+                },
+            ],
+            namespace_idx,
+        ));
+        meta_chunks.extend_from_slice(&end_element_chunk(meta_data_idx));
+    }
+    if let (Some(k_idx), Some(v_idx)) = (orig_app_meta_key_idx, orig_app_val_idx) {
+        meta_chunks.extend_from_slice(&start_element_chunk(
+            meta_data_idx,
+            &[
+                InjectAttr {
+                    name: name_idx,
+                    raw: k_idx,
+                    data_type: TYPE_STRING,
+                    data: k_idx,
+                },
+                InjectAttr {
+                    name: value_idx,
+                    raw: v_idx,
+                    data_type: TYPE_STRING,
+                    data: v_idx,
+                },
+            ],
+            namespace_idx,
+        ));
+        meta_chunks.extend_from_slice(&end_element_chunk(meta_data_idx));
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(total_size + 512);
+    out.extend_from_slice(&bytes[..root_header]);
+    let mut namespace_opened = false;
+    for chunk in &chunks {
+        if chunk.offset == pool_chunk.offset {
+            out.extend_from_slice(&new_pool);
+            if !chunks.iter().any(|c| c.chunk_type == CHUNK_RESOURCE_MAP) {
+                out.extend_from_slice(&new_resource_map);
+            }
+            continue;
+        }
+        if chunk.chunk_type == CHUNK_RESOURCE_MAP {
+            out.extend_from_slice(&new_resource_map);
+            continue;
+        }
+        if namespace_missing && !namespace_opened && chunk.chunk_type == CHUNK_START_ELEMENT {
+            out.extend_from_slice(&namespace_chunk(
+                CHUNK_START_NAMESPACE,
+                prefix_idx,
+                namespace_idx,
+            ));
+            namespace_opened = true;
+        }
+        if chunk.offset == application_chunk.offset {
+            out.extend_from_slice(&rewritten_app_chunk);
+            out.extend_from_slice(&meta_chunks);
+        } else {
+            out.extend_from_slice(&bytes[chunk.offset..chunk.offset + chunk.size]);
         }
     }
     if namespace_missing {
@@ -1453,5 +1865,72 @@ mod tests {
         }
         assert_eq!(manifest_strings(&[0u8; 64]), None);
         assert_eq!(manifest_strings(&[]), None);
+    }
+
+    #[test]
+    fn rewrite_application_entry_sets_stubs_and_preserves_metadata() {
+        // First rewrite adds StubApplication & StubAppComponentFactory;
+        // a second rewrite with different stub names exercises updating
+        // existing attributes and preserving the previous names in meta-data.
+        let base = fixture_manifest_with_application(true, true, true, None);
+        let first = rewrite_application_entry(
+            &base,
+            "androidx.core.app.CoreComponentFactory",
+            ".MyApp",
+            "com.shield.original_app_component_factory",
+            "com.shield.original_application",
+        )
+        .unwrap();
+        let rewritten = rewrite_application_entry(
+            &first,
+            "com.shield.rt.StubAppComponentFactory",
+            "com.shield.rt.StubApplication",
+            "com.shield.original_app_component_factory",
+            "com.shield.original_application",
+        )
+        .unwrap();
+        let info = manifest_info(&rewritten);
+        assert_eq!(
+            info.application_name.as_deref(),
+            Some("com.shield.rt.StubApplication")
+        );
+        assert_eq!(
+            info.app_component_factory.as_deref(),
+            Some("com.shield.rt.StubAppComponentFactory")
+        );
+        let strings = manifest_strings(&rewritten).unwrap();
+        assert!(strings.iter().any(|s| s == "com.example.app.MyApp"));
+        assert!(strings
+            .iter()
+            .any(|s| s == "androidx.core.app.CoreComponentFactory"));
+        assert!(strings
+            .iter()
+            .any(|s| s == "com.shield.original_application"));
+        assert!(strings
+            .iter()
+            .any(|s| s == "com.shield.original_app_component_factory"));
+    }
+
+    #[test]
+    fn rewrite_application_entry_inserts_missing_attributes() {
+        let base = fixture_manifest_with_application(true, true, true, None);
+        let rewritten = rewrite_application_entry(
+            &base,
+            "com.shield.rt.StubAppComponentFactory",
+            "com.shield.rt.StubApplication",
+            "com.shield.original_app_component_factory",
+            "com.shield.original_application",
+        )
+        .unwrap();
+        let info = manifest_info(&rewritten);
+        assert_eq!(
+            info.application_name.as_deref(),
+            Some("com.shield.rt.StubApplication")
+        );
+        assert_eq!(
+            info.app_component_factory.as_deref(),
+            Some("com.shield.rt.StubAppComponentFactory")
+        );
+        assert!(rewrite_application_entry(&[], "a", "b", "c", "d").is_err());
     }
 }
