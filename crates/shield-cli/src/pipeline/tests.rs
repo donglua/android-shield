@@ -1842,6 +1842,46 @@ fn dex_encrypt_without_virtualization_still_extracts() {
 }
 
 #[test]
+fn unseeded_protect_runs_emit_distinct_isa_permutations() {
+    let cfg = Config::default();
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let make_opts = || ProtectOptions {
+        config: &cfg,
+        r8_mapping: None,
+        signing_key: &key,
+        bridge_dex: None,
+        native_libraries: Vec::new(),
+        seed: None,
+    };
+    let opts1 = make_opts();
+    let opts2 = make_opts();
+    let (apk1, _) = protect(&fixture_apk_with_package("com.example"), &opts1).unwrap();
+    let (apk2, _) = protect(&fixture_apk_with_package("com.example"), &opts2).unwrap();
+
+    let extract_isa = |apk_bytes: &[u8]| -> Vec<u8> {
+        let ws = ApkWorkspace::load(apk_bytes).unwrap();
+        let payload = &ws.entry("assets/shield.dat").unwrap().data;
+        let salt: [u8; 4] = payload[24..28].try_into().unwrap();
+        let decoded = shield_core::shld::container::decode_and_decrypt_container(
+            payload,
+            &derive_payload_key(&salt),
+        )
+        .unwrap();
+        let isa_sec = decoded
+            .sections
+            .iter()
+            .find(|s| s.section_type == isa::section::VMP_ISA)
+            .unwrap();
+        assert_eq!(isa_sec.plaintext.len(), 256);
+        isa_sec.plaintext.clone()
+    };
+
+    let isa1 = extract_isa(&apk1);
+    let isa2 = extract_isa(&apk2);
+    assert_ne!(isa1, isa2);
+}
+
+#[test]
 fn dex_encrypt_requires_bridge_provider_and_native() {
     let config = dex_encrypt_config();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();

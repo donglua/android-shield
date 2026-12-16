@@ -63,6 +63,22 @@ impl OpcodePermutation {
         Self::from_decode_table(decode_table).expect("Fisher-Yates produces a valid bijection")
     }
 
+    /// Generates a bijective opcode permutation from 510 bytes (255 `u16`
+    /// words) of CSPRNG entropy via Fisher-Yates shuffle.
+    #[must_use]
+    pub fn from_random_bytes(entropy: &[u8; 510]) -> Self {
+        let mut decode_table = [0u8; 256];
+        for (idx, slot) in decode_table.iter_mut().enumerate() {
+            *slot = idx as u8;
+        }
+        for (step, i) in (1..256).rev().enumerate() {
+            let word = u16::from_le_bytes([entropy[step * 2], entropy[step * 2 + 1]]) as usize;
+            let j = word % (i + 1);
+            decode_table.swap(i, j);
+        }
+        Self::from_decode_table(decode_table).expect("Fisher-Yates produces a valid bijection")
+    }
+
     /// Constructs a permutation from a `decode_table` (`decode_table[wire_op] = canonical_op`)
     /// after verifying that every byte `0..=255` appears exactly once.
     pub fn from_decode_table(decode_table: [u8; 256]) -> Result<Self, PermutationError> {
@@ -130,5 +146,28 @@ mod tests {
             OpcodePermutation::from_decode_table(bad),
             Err(PermutationError::DuplicateByte(0))
         );
+    }
+
+    #[test]
+    fn random_bytes_permutation_is_bijective_and_distinct() {
+        let mut e1 = [0u8; 510];
+        let mut e2 = [0u8; 510];
+        for (idx, b) in e1.iter_mut().enumerate() {
+            *b = (idx.wrapping_mul(37) ^ 0x5a) as u8;
+        }
+        for (idx, b) in e2.iter_mut().enumerate() {
+            *b = (idx.wrapping_mul(73) ^ 0xa5) as u8;
+        }
+        let p1 = OpcodePermutation::from_random_bytes(&e1);
+        let p2 = OpcodePermutation::from_random_bytes(&e2);
+        assert_ne!(p1.decode_table(), p2.decode_table());
+        assert_ne!(
+            p1.decode_table(),
+            OpcodePermutation::identity().decode_table()
+        );
+        for op in 0u8..=255 {
+            assert_eq!(p1.decode(p1.encode(op)), op);
+            assert_eq!(p2.decode(p2.encode(op)), op);
+        }
     }
 }

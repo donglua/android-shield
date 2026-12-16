@@ -1191,12 +1191,18 @@ impl<'a> ProtectContext<'a> {
         // virtualized, one DEX_ENCRYPTED section per extracted DEX.
         let mut per_apk_master_key: Option<[u8; 32]> = None;
         if !report.protected.is_empty() || !extracted_dex_bytes.is_empty() {
-            let seed = match options.seed {
-                Some(seed) => seed,
-                None => random_u64()?,
+            let (perm, mut stream) = match options.seed {
+                Some(seed) => {
+                    let mut s = seed;
+                    let p = OpcodePermutation::from_seed(splitmix(&mut s));
+                    (p, s)
+                }
+                None => {
+                    let entropy = random_bytes::<510>()?;
+                    let p = OpcodePermutation::from_random_bytes(&entropy);
+                    (p, random_u64()?)
+                }
             };
-            let mut stream = seed;
-            let perm = OpcodePermutation::from_seed(splitmix(&mut stream));
             let mut base_nonce = [0u8; 12];
             base_nonce[..8].copy_from_slice(&splitmix(&mut stream).to_le_bytes());
             base_nonce[8..].copy_from_slice(&splitmix(&mut stream).to_le_bytes()[..4]);

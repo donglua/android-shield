@@ -3942,6 +3942,84 @@ int test_vmp_dispatch_recursion_depth_guard() {
     return 0;
 }
 
+int test_randomized_isa_verified_checked_and_invalid_opcode() {
+    using namespace shld::opcode;
+    std::vector<std::uint8_t> code;
+    // return (a + b) * 3 where a=7, b=5 -> 36
+    code.push_back(CONST_32);
+    code.push_back(0);
+    push_i32_le(code, 7);
+    code.push_back(CONST_32);
+    code.push_back(1);
+    push_i32_le(code, 5);
+    code.push_back(ADD_I32);
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(1);
+    code.push_back(CONST_32);
+    code.push_back(2);
+    push_i32_le(code, 3);
+    code.push_back(MUL_I32);
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(2);
+    code.push_back(RETURN_32);
+    code.push_back(0);
+    const std::size_t op_pos[] = {0, 6, 12, 16, 22, 26};
+
+    auto prog = make_single_method_program(3, 0, code, false);
+    // Deterministic Fisher-Yates shuffle for decode_table.
+    std::uint8_t encode_table[256];
+    for (std::size_t i = 0; i < 256; ++i) {
+        prog.isa.decode_table[i] = static_cast<std::uint8_t>(i);
+    }
+    std::uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    for (std::size_t i = 255; i > 0; --i) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const std::size_t j = (rng * 0x2545F4914F6CDD1DULL) % (i + 1);
+        const std::uint8_t tmp = prog.isa.decode_table[i];
+        prog.isa.decode_table[i] = prog.isa.decode_table[j];
+        prog.isa.decode_table[j] = tmp;
+    }
+    for (std::size_t wire = 0; wire < 256; ++wire) {
+        encode_table[prog.isa.decode_table[wire]] = static_cast<std::uint8_t>(wire);
+    }
+    for (const std::size_t pos : op_pos) {
+        prog.methods.code_blob[pos] = encode_table[prog.methods.code_blob[pos]];
+    }
+
+    CHECK(shield::container::verify_vmp_method(
+              prog.isa, prog.pools, prog.methods, prog.methods.methods[0]) ==
+          shield::Status::kOk);
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    // 1) Verified computed-goto path
+    prog.methods.methods[0].verified = true;
+    CHECK(interp.execute(prog, 0, nullptr, 0, res) == shield::Status::kOk);
+    CHECK(res.i32_value == 36);
+
+    // 2) Checked fallback path
+    prog.methods.methods[0].verified = false;
+    CHECK(interp.execute(prog, 0, nullptr, 0, res) == shield::Status::kOk);
+    CHECK(res.i32_value == 36);
+
+    // 3) Unmapped/illegal canonical opcode (0xFE) mapped through wire table
+    std::vector<std::uint8_t> bad_code = {encode_table[0xFE], 0};
+    auto bad_prog = make_single_method_program(1, 0, bad_code, false);
+    bad_prog.isa = prog.isa;
+    bad_prog.methods.methods[0].verified = true;
+    CHECK(interp.execute(bad_prog, 0, nullptr, 0, res) ==
+          shield::Status::kInvalidOpcode);
+    bad_prog.methods.methods[0].verified = false;
+    CHECK(interp.execute(bad_prog, 0, nullptr, 0, res) ==
+          shield::Status::kInvalidOpcode);
+
+    return 0;
+}
+
 int main() {
     if (test_frame_arena_stability_and_ref_slots() != 0) {
         return 1;
@@ -4043,6 +4121,9 @@ int main() {
         return 1;
     }
     if (test_deep_nested_monitors_do_not_exhaust_ref_slots() != 0) {
+        return 1;
+    }
+    if (test_randomized_isa_verified_checked_and_invalid_opcode() != 0) {
         return 1;
     }
     std::cout << "vmp_interpreter_test passed\n";
