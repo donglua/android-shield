@@ -40,9 +40,15 @@ public final class StubAppComponentFactory extends AppComponentFactory {
         String skipCsv = getMetaValue(aInfo, ProcessFilter.META_SKIP_PROCESSES);
         if (ProcessFilter.shouldSkipProcess(aInfo, skipCsv)) {
             processSkipped = true;
+            if (ShieldLog.ENABLED) {
+                ShieldLog.d("StubAppComponentFactory: skipping auxiliary process");
+            }
             return cl;
         }
         String apkPath = aInfo != null ? aInfo.sourceDir : null;
+        if (ShieldLog.ENABLED) {
+            ShieldLog.d("StubAppComponentFactory: mounting in-memory dex");
+        }
         ClassLoader appLoader = NativeBridge.mountInMemory(apkPath, cl, aInfo);
         AppComponentFactory orig = getOrLoadDelegate(appLoader, aInfo);
         if (orig != null) {

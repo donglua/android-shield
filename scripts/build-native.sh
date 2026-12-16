@@ -22,6 +22,7 @@
 #   SHIELD_CLANG_BIN   Optional OLLVM-compatible Clang, forwarded
 #                      to CMake as SHIELD_CLANG_BIN
 #   SHIELD_OLLVM_FLAGS Optional extra flags, forwarded to CMake
+#   SHIELD_DEBUG_LOGS  Set to 1 to keep debug logcat output; default 0 (stripped)
 #
 # Usage: scripts/build-native.sh [--check]
 #   --check  Validate the toolchain and print the commands that
@@ -31,6 +32,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 api="${SHIELD_ANDROID_API:-24}"
 out_dir="${SHIELD_OUT_DIR:-$repo_root/dist/native}"
+debug_logs="${SHIELD_DEBUG_LOGS:-0}"
 check_only=0
 if [[ "${1:-}" == "--check" ]]; then
     check_only=1
@@ -122,6 +124,11 @@ build_abi() {
         -DCMAKE_BUILD_TYPE=Release
         "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=$page_size"
     )
+    if [[ "$debug_logs" == "1" ]]; then
+        cmake_args+=("-DSHIELD_DEBUG_LOGS=ON")
+    else
+        cmake_args+=("-DSHIELD_DEBUG_LOGS=OFF")
+    fi
     if [[ -n "${SHIELD_CLANG_BIN:-}" ]]; then
         cmake_args+=("-DSHIELD_CLANG_BIN=$SHIELD_CLANG_BIN")
     fi

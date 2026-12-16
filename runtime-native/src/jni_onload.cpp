@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <shield/apk_mmap.hpp>
+#include <shield/log.hpp>
 #include <shield/resolution_cache.hpp>
 #include <shield/runtime_state.hpp>
 #include <shield/vmp_interpreter.hpp>
@@ -360,8 +361,10 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     JNIEnv* env = nullptr;
     if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK ||
         env == nullptr) {
+        SHIELD_LOGE("JNI_OnLoad: GetEnv failed");
         return JNI_ERR;
     }
+    SHIELD_LOGD("JNI_OnLoad initialized");
     // Bridge class name comes from the shared protocol definition
     // (com.shield.rt.VmpRuntime); FindClass wants the slash form.
     jclass bridge = env->FindClass("com/shield/rt/VmpRuntime");

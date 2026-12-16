@@ -43,6 +43,9 @@ public final class StubApplication extends Application {
         ClassLoader activeLoader = base.getClassLoader();
         if (!NativeBridge.isMounted()) {
             String apkPath = info != null ? info.sourceDir : null;
+            if (ShieldLog.ENABLED) {
+                ShieldLog.d("StubApplication: mounting fallback loader");
+            }
             activeLoader = NativeBridge.mountAndMerge(base, apkPath, activeLoader);
         }
         String origAppName = readOriginalApplicationName(base);

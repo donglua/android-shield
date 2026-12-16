@@ -9,9 +9,13 @@ endif()
 project(shield_runtime VERSION 0.1.0 LANGUAGES CXX)
 
 set(SHIELD_OLLVM_FLAGS "" CACHE STRING "Additional flags for an OLLVM-compatible Clang")
+option(SHIELD_DEBUG_LOGS "Enable debug logcat output in runtime-native" OFF)
 
 add_library(shield_build_flags INTERFACE)
 target_compile_features(shield_build_flags INTERFACE cxx_std_17)
+target_compile_definitions(shield_build_flags INTERFACE
+    SHIELD_DEBUG_LOGS=$<BOOL:${SHIELD_DEBUG_LOGS}>
+)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(shield_build_flags INTERFACE
@@ -60,6 +64,9 @@ set_target_properties(shield_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(ANDROID)
     add_library(shield SHARED src/jni_onload.cpp)
     target_link_libraries(shield PRIVATE shield_runtime)
+    if(SHIELD_DEBUG_LOGS)
+        target_link_libraries(shield PRIVATE log)
+    endif()
     target_link_options(shield PRIVATE
         -Wl,--gc-sections
         "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map"

@@ -1,5 +1,6 @@
 #include <shield/crypto/chacha20_poly1305.hpp>
 #include <shield/root_key.hpp>
+#include <shield/log.hpp>
 #include <shield/runtime_state.hpp>
 #include <shield/vmp_interpreter.hpp>
 #include "mock_jni/mock_jni_env.hpp"
@@ -516,6 +517,11 @@ int main() {
         jni.env.DeleteLocalRef(a3);
         shield::runtime::set_interned_string_cache_capacity(4096);
     }
+
+    SHIELD_LOGD("mock_jni_test log check: %d", 1);
+    SHIELD_LOGI("mock_jni_test info check");
+    SHIELD_LOGW("mock_jni_test warn check");
+    SHIELD_LOGE("mock_jni_test error check");
 
     std::cout << "mock_jni_test passed\n";
     return 0;

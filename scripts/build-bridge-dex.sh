@@ -23,6 +23,7 @@
 #                      over auto-selection)
 #   D8_BIN             Explicit d8 executable override
 #   SHIELD_OUT_DIR     Output directory, default dist/bridge
+#   SHIELD_DEBUG_LOGS  Set to 1 to enable ShieldLog output; default 0 (stripped)
 #
 # Usage: scripts/build-bridge-dex.sh [--check]
 #   --check  Validate the toolchain and print the commands that
@@ -33,6 +34,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 api="${SHIELD_ANDROID_API:-24}"
 out_dir="${SHIELD_OUT_DIR:-$repo_root/dist/bridge}"
 src_dir="$repo_root/runtime-bridge/src/main/java"
+debug_logs="${SHIELD_DEBUG_LOGS:-0}"
 check_only=0
 if [[ "${1:-}" == "--check" ]]; then
     check_only=1
@@ -152,16 +154,35 @@ if [[ "$check_only" == 1 ]]; then
     exit 0
 fi
 
-rm -rf "$classes_dir" "$dex_dir"
+gen_dir="$repo_root/build/bridge/gen"
+rm -rf "$classes_dir" "$dex_dir" "$gen_dir"
 mkdir -p "$classes_dir" "$dex_dir" "$out_dir"
+compile_sources=("${sources[@]}")
+if [[ "$debug_logs" == "1" ]]; then
+    mkdir -p "$gen_dir/com/shield/rt"
+    sed 's/static final boolean ENABLED = false;/static final boolean ENABLED = true;/' \
+        "$src_dir/com/shield/rt/ShieldLog.java" > "$gen_dir/com/shield/rt/ShieldLog.java"
+    filtered=()
+    for s in "${compile_sources[@]}"; do
+        if [[ "$s" != "$src_dir/com/shield/rt/ShieldLog.java" ]]; then
+            filtered+=("$s")
+        fi
+    done
+    filtered+=("$gen_dir/com/shield/rt/ShieldLog.java")
+    compile_sources=("${filtered[@]}")
+fi
 javac "${javac_opts[@]}" -bootclasspath "$android_jar" \
-    -d "$classes_dir" "${sources[@]}"
+    -d "$classes_dir" "${compile_sources[@]}"
 class_files=()
 while IFS= read -r line; do
     [[ -n "$line" ]] && class_files+=("$line")
 done <<EOF
 $(find "$classes_dir" -name '*.class' | sort)
 EOF
-"$d8_bin" --min-api "$api" --output "$dex_dir" "${class_files[@]}"
+d8_opts=(--min-api "$api")
+if [[ "$debug_logs" != "1" ]]; then
+    d8_opts+=(--release)
+fi
+"$d8_bin" "${d8_opts[@]}" --output "$dex_dir" "${class_files[@]}"
 cp "$dex_dir/classes.dex" "$out_dir/vmp-bridge.dex"
 echo "built $out_dir/vmp-bridge.dex"

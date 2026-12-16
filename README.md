@@ -65,6 +65,7 @@ android-shield/
 ```
 
 两个脚本均支持 `--check` 干跑校验（只校验工具链并打印将执行的命令）。产物分别输出到 `dist/native/<abi>/libshield.so` 与 `dist/bridge/vmp-bridge.dex`，经 `shield-cli protect --bridge-dex / --native-lib-dir` 注入。
+运行时日志默认在编译期剥离（Release 不带日志字符串、不链接 liblog）；调试时对两个脚本均设置 SHIELD_DEBUG_LOGS=1 可开启 logcat 输出。
 
 ## 加固前后的产物变化
 
