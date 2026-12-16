@@ -1041,6 +1041,23 @@ pub const HOTPATH_EXAMPLE_LIMIT: usize = 20;
 /// pull an unbounded part of the program into the exclusion.
 pub const HOTPATH_REFERENCE_MAX_DEPTH: usize = 8;
 
+/// Maximum implementers / subclasses a single dispatch type may
+/// have for the solver closure to follow the reverse inheritance
+/// edge into them. Solver dispatch types have a handful of
+/// implementers; a type with more is a generic callback or
+/// common base class, and following it would pull unrelated
+/// application code into the whole-class exclusion.
+pub const HOTPATH_REVERSE_MAX_FANOUT: usize = 32;
+
+/// Hard budget on solver-closure whole-class exclusions. The
+/// real solver internals are on the order of a hundred classes;
+/// a closure growing past this has escaped into unrelated code
+/// (for example through a generic dispatch type under
+/// single-package repackaging, where package locality cannot
+/// discriminate), so expansion stops instead of silently
+/// swallowing the program coverage.
+pub const HOTPATH_SOLVER_MAX_CLASSES: usize = 2048;
+
 /// Framework `View` types a custom view may extend directly.
 /// The chain from a defined class to `android.view.View` usually
 /// dead-ends at an undefined framework widget (`TextView`,
@@ -1862,19 +1879,10 @@ impl HotPathExcludeIndex {
         use std::collections::{HashMap, HashSet, VecDeque};
         // Defined class name -> (dex index, class_def index).
         let mut defined: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-        // Seed classes that are interfaces or abstract: their
-        // implementers / subclasses are solver internals reached
-        // by virtual dispatch, unlike a concrete widget class
-        // whose subclass is application view code.
-        let mut seed_dispatch_types: HashSet<String> = HashSet::new();
         for (dex_index, dex) in dexes.iter().enumerate() {
             for (class_def_index, class_def) in dex.class_defs.iter().enumerate() {
                 if let Some(desc) = dex.type_descriptor(class_def.class_idx) {
                     let name = normalize_class_name(desc);
-                    // ACC_INTERFACE | ACC_ABSTRACT
-                    if class_def.access_flags & 0x0600 != 0 {
-                        seed_dispatch_types.insert(name.clone());
-                    }
                     defined
                         .entry(name)
                         .or_default()
@@ -1907,28 +1915,52 @@ impl HotPathExcludeIndex {
                     .and_then(|m| m.original_class(name))
                     .is_some_and(|orig| orig.starts_with(CONSTRAINT_LAYOUT_PACKAGE_PREFIX))
         };
+        // Package of a dotted class name ("" for the root
+        // package); inner classes share their outer package.
+        fn package_of(name: &str) -> &str {
+            let outer = name.split('$').next().unwrap_or(name);
+            outer.rsplit_once('.').map_or("", |(pkg, _)| pkg)
+        }
         let mut visited: HashSet<String> = HashSet::new();
-        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        // (class, reference depth, entered via a reverse
+        // inheritance edge). Reverse-entered classes only
+        // forward-expand inside their own package, so a generic
+        // implementer cannot become a bridge into the whole
+        // application graph.
+        let mut queue: VecDeque<(String, usize, bool)> = VecDeque::new();
         for name in defined.keys() {
             if is_seed(name) && visited.insert(name.clone()) {
-                queue.push_back((name.clone(), 0));
+                queue.push_back((name.clone(), 0, false));
             }
         }
-        while let Some((name, depth)) = queue.pop_front() {
-            // Inheritance edges do not consume reference depth:
-            // an implementer is the same solver component as its
-            // dispatch type. Only solver classes and seed
-            // dispatch types expand to children, so an
-            // application subclass of a concrete widget class
-            // stays selectable outside its entry points.
-            if self.solver_classes.contains(&name) || seed_dispatch_types.contains(&name) {
+        while let Some((name, depth, via_reverse)) = queue.pop_front() {
+            // Reverse inheritance edges, tightly bounded: only
+            // from a class already in the solver closure, only
+            // to same-package children (renamed library
+            // internals cluster in one package; application
+            // subclasses live elsewhere), only when the fan-out
+            // is small enough to be a solver dispatch type
+            // rather than a generic callback / common base, and
+            // the edge consumes reference depth like any other.
+            // Without these guards one generic interface
+            // referenced from the closure diffuses the
+            // whole-class exclusion across the program.
+            if self.solver_classes.contains(&name) && depth < HOTPATH_REFERENCE_MAX_DEPTH {
                 if let Some(child_list) = children.get(&name) {
-                    for child in child_list {
-                        if reference_closure_stops_at(child) || !visited.insert(child.clone()) {
-                            continue;
+                    if child_list.len() <= HOTPATH_REVERSE_MAX_FANOUT {
+                        for child in child_list {
+                            if reference_closure_stops_at(child)
+                                || package_of(child) != package_of(&name)
+                                || !visited.insert(child.clone())
+                            {
+                                continue;
+                            }
+                            if self.solver_classes.len() >= HOTPATH_SOLVER_MAX_CLASSES {
+                                continue;
+                            }
+                            self.solver_classes.insert(child.clone());
+                            queue.push_back((child.clone(), depth + 1, true));
                         }
-                        self.solver_classes.insert(child.clone());
-                        queue.push_back((child.clone(), depth));
                     }
                 }
             }
@@ -1942,12 +1974,16 @@ impl HotPathExcludeIndex {
                 for referenced in referenced_class_names(dexes[dex_index], class_def_index) {
                     if !defined.contains_key(&referenced)
                         || reference_closure_stops_at(&referenced)
+                        || (via_reverse && package_of(&referenced) != package_of(&name))
                         || !visited.insert(referenced.clone())
                     {
                         continue;
                     }
+                    if self.solver_classes.len() >= HOTPATH_SOLVER_MAX_CLASSES {
+                        continue;
+                    }
                     self.solver_classes.insert(referenced.clone());
-                    queue.push_back((referenced, depth + 1));
+                    queue.push_back((referenced, depth + 1, via_reverse));
                 }
             }
         }
@@ -4767,6 +4803,89 @@ com.example.Unrenamed -> com.example.Unrenamed:
         let outcome = select_methods_with_indexes(&dex, &rules, None, None, None, Some(&index));
         assert_eq!(outcome.selected.len(), 1);
         assert_eq!(outcome.selected[0].class_name, "com.example.Business");
+    }
+
+    #[test]
+    fn hotpath_solver_closure_does_not_swallow_generic_implementers() {
+        // The solver closure must not diffuse through generic
+        // dispatch types: a renamed callback interface with many
+        // implementers, or a common abstract base whose subclasses
+        // live in application packages, is not solver internals
+        // just because a solver class references the type. Only
+        // the solver's own implementer (same renamed package,
+        // small fan-out) stays excluded whole-class.
+        let mut seed = syn_class(
+            "Landroidx/constraintlayout/widget/ConstraintLayout;",
+            Some("Landroid/view/ViewGroup;"),
+            vec![syn_method("resolveSystem", "()", "V")],
+        );
+        seed.fields = vec!["Ls1/i;", "Lg/cb;", "Lg/base;"];
+        let mut classes = vec![
+            seed,
+            syn_class(
+                "Ls1/i;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("solve", "()", "V")],
+            ),
+            {
+                let mut class = syn_class(
+                    "Ls1/a;",
+                    Some("Ljava/lang/Object;"),
+                    vec![syn_method("solve", "()", "V")],
+                );
+                class.interfaces = vec!["Ls1/i;"];
+                class
+            },
+            syn_class(
+                "Lg/cb;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("call", "()", "V")],
+            ),
+            syn_class(
+                "Lg/base;",
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("work", "()", "V")],
+            ),
+            // Application subclass of the concrete solver class,
+            // in an application package: not solver internals.
+            syn_class(
+                "Lcom/example/CustomWidget;",
+                Some("Ls1/a;"),
+                vec![syn_method("business", "()", "V")],
+            ),
+            syn_class(
+                "Lcom/example/Business;",
+                Some("Lg/base;"),
+                vec![syn_method("run", "()", "V")],
+            ),
+        ];
+        // Many implementers of the generic callback interface,
+        // even in the interface's own renamed package.
+        for n in 0..40usize {
+            let descriptor: &'static str = Box::leak(format!("Lg/impl{n};").into_boxed_str());
+            let mut class = syn_class(
+                descriptor,
+                Some("Ljava/lang/Object;"),
+                vec![syn_method("call", "()", "V")],
+            );
+            class.interfaces = vec!["Lg/cb;"];
+            classes.push(class);
+        }
+        let dex = synthetic_dex(classes);
+        let index = HotPathExcludeIndex::build(&[&dex], None);
+        assert!(index.is_solver_class("s1.a", None), "solver implementer");
+        assert!(
+            !index.is_solver_class("g.impl0", None),
+            "generic callback implementer must stay selectable"
+        );
+        assert!(
+            !index.is_solver_class("com.example.Business", None),
+            "subclass of a common base must stay selectable"
+        );
+        assert!(
+            !index.is_solver_class("com.example.CustomWidget", None),
+            "application subclass in another package must stay selectable"
+        );
     }
 
     #[test]
