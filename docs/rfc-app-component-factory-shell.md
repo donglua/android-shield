@@ -63,7 +63,7 @@
 ## 3. 极简壳 `classes.dex` 约束
 
 - 零第三方依赖：不引入 AndroidX、Kotlin Stdlib 等，仅依赖 `android.jar`。
-- Java 8 字节码、DEX 035，单文件控制在 40 KB 以内、方法数低于 200。
+- Java 8 字节码、DEX 035，单文件控制在 50 KB 以内、方法数低于 200。
 - 包名默认 `com.shield.shell`，构建期可映射为混淆包名。
 
 核心类职责：
@@ -109,8 +109,15 @@
 ## 5. 载荷封装格式
 
 - 路径默认 `assets/shield_dex.bin`，可配置。
-- 强制 `STORED` 且 4 字节（推荐 4096）对齐，Native 可只读 `mmap`
-  `aInfo.sourceDir`，零落盘，支持多进程与 `isolatedProcess`。
+- 强制 `STORED` 且 4 字节（推荐 4096）对齐，零落盘，支持多进程与
+  `isolatedProcess`。
+- Native 定位载荷：只读 `mmap` APK（`aInfo.sourceDir`）后解析 ZIP
+  中央目录（EOCD → Central Directory），按路径
+  `assets/shield_dex.bin` 找到条目，校验其为 `STORED`（压缩方式 0、
+  压缩与未压缩大小一致），再读 Local File Header（含 `zipalign`
+  插入的 extra 对齐填充）算出数据区在 APK 内的精确偏移，直接对
+  `mmap` 切片解密，不经 Zip 解压、不落临时文件。中央目录或偏移
+  越界、条目非 `STORED` 时 Fail-Closed 中止启动。
 - 原包全部 `classes*.dex` 移入载荷，根目录仅留壳 `classes.dex`。
 
 布局（Little-Endian）：固定头 32 字节 + 索引表（每项 48 字节）+ 密文区。
@@ -177,6 +184,14 @@ CLI 覆盖：`--dex-encrypt`、`--dex-entry-mode=app_component_factory`、
 | `auto_degrade` | 0（`--strict` 非零） | 1 份原入口单包 | 关闭 DEX 加密，仅 VMP，强告警审计 |
 
 输入 `minSdk` 已达 28 时直接单包全加密，`policy_triggered: false`。
+
+`split_apk` 的 versionCode 生成须做溢出上限校验：Android
+versionCode 上限为 2100000000，`orig * multiplier + 2`（默认
+`orig * 10 + 2`）必须不超过该上限，即默认倍率下
+`orig <= 209999999`；超限时构建期直接报错拒绝产出（不静默回绕、
+不截断），并在错误与 `report.json` 中记录原 versionCode、倍率与
+上限，提示改用更小倍率或先降低原包 versionCode。校验用 64 位
+中间值计算，避免 32 位乘法先溢出再比较。
 
 `report.json` 审计字段示例（占位数据）：
 
