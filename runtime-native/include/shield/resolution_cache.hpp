@@ -135,6 +135,15 @@ ResolutionHandle resolve_super_method_cached(JNIEnv* env,
 // loader teardown and tests.
 void clear_resolution_cache(JNIEnv* env) noexcept;
 
+// Monotonic counter bumped on every clear_resolution_cache() call so
+// thread-local L1 caches invalidate without locking.
+std::uint64_t resolution_cache_epoch() noexcept;
+
+// Register a single optional callback invoked on the calling thread
+// during clear_resolution_cache() to release thread-local L1 handles
+// before retiring global references.
+void register_thread_local_flush_hook(void (*hook)() noexcept) noexcept;
+
 // Defer deletion of a JNI global reference until a thread with a
 // live JNIEnv drains the process-wide retire queue (used when
 // thread-local caches tear down without a JNIEnv).

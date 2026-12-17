@@ -1249,20 +1249,57 @@ private:
                                    std::uint32_t kind) noexcept {
         return (static_cast<std::uint64_t>(idx) << 4) | kind;
     }
+    struct LocalSlot {
+        std::uint64_t key = ~std::uint64_t{0};
+        runtime::ResolutionHandle handle;
+    };
+    static constexpr std::size_t kTlsCacheSize = 256;
+    struct ThreadLocalCache {
+        std::uint64_t program_id = 0;
+        std::uint64_t loader_gen = 0;
+        std::uint64_t epoch = 0;
+        LocalSlot slots[kTlsCacheSize];
+        void clear() noexcept {
+            for (LocalSlot& s : slots) {
+                s.key = ~std::uint64_t{0};
+                s.handle.reset();
+            }
+            program_id = 0;
+        }
+    };
+    static ThreadLocalCache& tls_resolution_cache() noexcept {
+        static thread_local ThreadLocalCache cache;
+        return cache;
+    }
+    static void flush_tls_resolution_cache() noexcept {
+        tls_resolution_cache().clear();
+    }
     template <typename Resolver>
     const runtime::ResolutionHandle& local_resolve(
         std::uint64_t key, Resolver&& resolver) noexcept {
+        // Persist the L1 direct-mapped cache across calls on the same
+        // thread so hot methods do not heap-allocate LocalSlot[16] or
+        // lock the global resolution_cache shard on every invocation.
+        ThreadLocalCache& cache = tls_resolution_cache();
+        const std::uint64_t epoch = runtime::resolution_cache_epoch();
+        const std::uint64_t loader_gen = runtime::app_class_loader_generation();
+        if (cache.program_id != program_.program_id ||
+            cache.loader_gen != loader_gen || cache.epoch != epoch ||
+            program_.program_id == 0) {
+            cache.clear();
+            cache.program_id = program_.program_id;
+            cache.loader_gen = loader_gen;
+            cache.epoch = epoch;
+            runtime::register_thread_local_flush_hook(
+                &flush_tls_resolution_cache);
+        }
         // splitmix64 finalizer: pool indices are small integers
         // whose multiplicative-hash top bits cluster badly.
         std::uint64_t slot_hash = key + 0x9e3779b97f4a7c15ull;
         slot_hash = (slot_hash ^ (slot_hash >> 30)) * 0xbf58476d1ce4e5b9ull;
         slot_hash = (slot_hash ^ (slot_hash >> 27)) * 0x94d049bb133111ebull;
-        if (local_cache_ == nullptr) {
-            // Lazily allocated: methods that never resolve a
-            // member pay no slot initialization at entry.
-            local_cache_.reset(new LocalSlot[16]);
-        }
-        LocalSlot& slot = local_cache_[(slot_hash ^ (slot_hash >> 31)) & 15];
+        LocalSlot& slot =
+            cache.slots[(slot_hash ^ (slot_hash >> 31)) & (kTlsCacheSize - 1)];
         if (slot.key == key) {
             return slot.handle;
         }
@@ -1463,11 +1500,7 @@ private:
     // return through ExecuteResult::unhandled_exception for the
     // parent frame to route, never through env->Throw().
     bool nested_ = false;
-    struct LocalSlot {
-        std::uint64_t key = ~std::uint64_t{0};
-        runtime::ResolutionHandle handle;
-    };
-    std::unique_ptr<LocalSlot[]> local_cache_;
+
 };
 
 Flow Runner::step(std::uint8_t op) noexcept {

@@ -942,7 +942,24 @@ ResolutionHandle resolve_super_method_cached(JNIEnv* env,
                                    true));
 }
 
+namespace {
+std::atomic<std::uint64_t> g_cache_epoch{1};
+std::atomic<void (*)() noexcept> g_tls_flush_hook{nullptr};
+}  // namespace
+
+std::uint64_t resolution_cache_epoch() noexcept {
+    return g_cache_epoch.load(std::memory_order_acquire);
+}
+
+void register_thread_local_flush_hook(void (*hook)() noexcept) noexcept {
+    g_tls_flush_hook.store(hook, std::memory_order_release);
+}
+
 void clear_resolution_cache(JNIEnv* env) noexcept {
+    g_cache_epoch.fetch_add(1, std::memory_order_acq_rel);
+    if (auto hook = g_tls_flush_hook.load(std::memory_order_acquire)) {
+        hook();
+    }
     std::vector<ResolutionEntry*> victims;
     for (Shard& shard : store().shards) {
         std::lock_guard<std::mutex> lock(shard.mutex);
