@@ -399,6 +399,7 @@ struct Frame {
     std::size_t ref_cap = 0;
     std::size_t free_slots = 0;
     std::uint16_t free_head = kNoSlot;
+    std::uint16_t bump_next = 0;
     // Pending invoke / filled-new-array result for MOVE_RESULT_*.
     std::uint64_t pending_raw = 0;
     std::uint8_t pending_kind = shld::value_kind::VOID;
@@ -425,14 +426,9 @@ struct Frame {
         ref_cap = registers_size + 8;
         free_slots = ref_cap;
         refs = arena.alloc_refs(ref_cap);
-        // Thread the free list through array_len of free slots.
+        // Bump-allocate RefSlots lazily; freed slots recycle via free_head.
         free_head = kNoSlot;
-        for (std::size_t i = ref_cap; i-- > 0;) {
-            refs[i].array_len = free_head == kNoSlot
-                                    ? -1
-                                    : static_cast<std::int32_t>(free_head);
-            free_head = static_cast<std::uint16_t>(i);
-        }
+        bump_next = 0;
     }
 
     // Release every pin and return the arena slices. Idempotent.
@@ -483,17 +479,20 @@ struct Frame {
                                std::int32_t array_len = -1,
                                std::uint8_t array_elem_kind = 0xFFu) noexcept {
         if (ref == nullptr) return kNoSlot;
-        if (free_head == kNoSlot) {
+        std::uint16_t slot;
+        if (free_head != kNoSlot) {
+            slot = free_head;
+            const std::int32_t next = refs[slot].array_len;
+            free_head = next < 0 ? kNoSlot : static_cast<std::uint16_t>(next);
+        } else if (bump_next < ref_cap) {
+            slot = bump_next++;
+        } else {
             // Unreachable by the slot bound above; fail closed
             // rather than leak or alias another slot.
             if (env != nullptr && !borrowed) env->DeleteLocalRef(ref);
             return kNoSlot;
         }
-        const std::uint16_t slot = free_head;
         runtime::RefSlot& entry = refs[slot];
-        free_head = entry.array_len < 0
-                        ? kNoSlot
-                        : static_cast<std::uint16_t>(entry.array_len);
         --free_slots;
         entry.local_ref = ref;
         entry.pin_count = 1;
@@ -631,6 +630,7 @@ public:
                 return result_.status;
             }
         }
+        refresh_cache_tokens();
         return meta_.verified ? run_verified() : run_checked();
     }
 
@@ -754,23 +754,23 @@ public:
                         case CONST_CLASS:
                         case NEW_INSTANCE:
                         case NEW_OBJECT:
-                        case CHECK_CAST:
-                        case INSTANCE_OF:
+                        case CHECK_CAST: label = &&L_check_cast; break;
+                        case INSTANCE_OF: label = &&L_instance_of; break;
+                        case IGET: label = &&L_iget; break;
+                        case IPUT: label = &&L_iput; break;
+                        case SGET: label = &&L_sget; break;
+                        case SPUT: label = &&L_sput; break;
+                        case INVOKE_VIRTUAL: label = &&L_invoke_virtual; break;
+                        case INVOKE_DIRECT: label = &&L_invoke_direct; break;
+                        case INVOKE_STATIC: label = &&L_invoke_static; break;
+                        case INVOKE_INTERFACE: label = &&L_invoke_interface; break;
+                        case INVOKE_SUPER: label = &&L_invoke_super; break;
                         case NEW_ARRAY:
                         case ARRAY_LEN:
                         case AGET:
                         case APUT:
                         case FILL_ARRAY:
                         case FILLED_NEW_ARRAY:
-                        case IGET:
-                        case IPUT:
-                        case SGET:
-                        case SPUT:
-                        case INVOKE_VIRTUAL:
-                        case INVOKE_DIRECT:
-                        case INVOKE_STATIC:
-                        case INVOKE_INTERFACE:
-                        case INVOKE_SUPER:
                         case MONITOR_ENTER:
                         case MONITOR_EXIT:
                             label = &&L_slow;
@@ -1063,6 +1063,39 @@ public:
         VMP_BINOP_LABEL(59) VMP_BINOP_LABEL(60) VMP_BINOP_LABEL(61)
         VMP_BINOP_LABEL(62) VMP_BINOP_LABEL(63)
 #undef VMP_BINOP_LABEL
+    L_iget:
+        current_op_ = shld::opcode::IGET;
+        VMP_ROUTE(do_field(shld::opcode::IGET));
+    L_iput:
+        current_op_ = shld::opcode::IPUT;
+        VMP_ROUTE(do_field(shld::opcode::IPUT));
+    L_sget:
+        current_op_ = shld::opcode::SGET;
+        VMP_ROUTE(do_field(shld::opcode::SGET));
+    L_sput:
+        current_op_ = shld::opcode::SPUT;
+        VMP_ROUTE(do_field(shld::opcode::SPUT));
+    L_invoke_virtual:
+        current_op_ = shld::opcode::INVOKE_VIRTUAL;
+        VMP_ROUTE(do_invoke(shld::opcode::INVOKE_VIRTUAL));
+    L_invoke_direct:
+        current_op_ = shld::opcode::INVOKE_DIRECT;
+        VMP_ROUTE(do_invoke(shld::opcode::INVOKE_DIRECT));
+    L_invoke_static:
+        current_op_ = shld::opcode::INVOKE_STATIC;
+        VMP_ROUTE(do_invoke(shld::opcode::INVOKE_STATIC));
+    L_invoke_interface:
+        current_op_ = shld::opcode::INVOKE_INTERFACE;
+        VMP_ROUTE(do_invoke(shld::opcode::INVOKE_INTERFACE));
+    L_invoke_super:
+        current_op_ = shld::opcode::INVOKE_SUPER;
+        VMP_ROUTE(do_invoke(shld::opcode::INVOKE_SUPER));
+    L_check_cast:
+        current_op_ = shld::opcode::CHECK_CAST;
+        VMP_ROUTE(do_object(shld::opcode::CHECK_CAST));
+    L_instance_of:
+        current_op_ = shld::opcode::INSTANCE_OF;
+        VMP_ROUTE(do_object(shld::opcode::INSTANCE_OF));
     L_slow: {
         current_op_ = program_.isa.decode(code_[pc_]);
         const Flow flow = step(current_op_);
@@ -1281,8 +1314,8 @@ private:
         // calls on the same thread so hot methods do not heap-allocate or
         // lock the global resolution_cache shard on every invocation.
         ThreadLocalCache& cache = tls_resolution_cache();
-        const std::uint64_t epoch = runtime::resolution_cache_epoch();
-        const std::uint64_t loader_gen = runtime::app_class_loader_generation();
+        const std::uint64_t epoch = cached_epoch_;
+        const std::uint64_t loader_gen = cached_loader_gen_;
         if (cache.program_id != program_.program_id ||
             cache.loader_gen != loader_gen || cache.epoch != epoch ||
             program_.program_id == 0) {
@@ -1495,6 +1528,13 @@ private:
     std::size_t pc_ = 0;
     std::size_t start_pc_ = 0;
     std::uint8_t current_op_ = 0;
+    void refresh_cache_tokens() noexcept {
+        cached_epoch_ = runtime::resolution_cache_epoch();
+        cached_loader_gen_ = runtime::app_class_loader_generation();
+    }
+
+    std::uint64_t cached_epoch_ = 0;
+    std::uint64_t cached_loader_gen_ = 0;
     std::uint32_t depth_ = 0;
     // True for VMP -> VMP child frames: uncaught exceptions
     // return through ExecuteResult::unhandled_exception for the
@@ -1975,6 +2015,7 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
             jobject obj = env_->NewObjectA(
                 ctor.cls(), ctor.mid(),
                 method->param_count == 0 ? nullptr : args.data);
+            refresh_cache_tokens();
             if (jni_failed(flow)) return flow;
             store_ref(dst, obj);
             pc_ += 11 + argc;
@@ -2475,7 +2516,9 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
             return fail_flow(Status::kInvalidOpcode);
     }
 #undef FIELD_CASE
-    if (jni_failed(flow)) return flow;
+    // Primitive Get/Set(Static)Field cannot throw once obj is non-null and
+    // fid is validated; keep ExceptionCheck() only for object-typed fields.
+    if (kind == shld::value_kind::OBJ && jni_failed(flow)) return flow;
     if (is_get) {
         if (kind == shld::value_kind::OBJ) {
             store_ref(value_reg, ref);
@@ -3060,8 +3103,10 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
                 program_.dispatch
                     .slices[method->dispatch_idx_plus_1 - 1],
                 argv, argc, kinds, receiver, direct_flow)) {
+            refresh_cache_tokens();
             return direct_flow;
         }
+        refresh_cache_tokens();
     }
 
     ArgBuffer args;
@@ -3092,6 +3137,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
         jobject obj = env_->NewObjectA(
             ctor.cls(), ctor.mid(),
             method->param_count == 0 ? nullptr : args.data);
+        refresh_cache_tokens();
         if (jni_failed(flow)) return flow;
         frame_.uninit_strings.remove_value(receiver_alias);
         // All alias registers share one slot owning the new
@@ -3203,6 +3249,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
             return fail_flow(Status::kInvalidOpcode);
     }
 #undef CALL_CASE
+    refresh_cache_tokens();
     if (jni_failed(flow)) {
         if (ref != nullptr) env_->DeleteLocalRef(ref);
         return flow;
