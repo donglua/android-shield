@@ -31,12 +31,14 @@ std::uint8_t rotr8(std::uint8_t value, unsigned shift) noexcept {
     return static_cast<std::uint8_t>((value >> s) | (value << (8u - s)));
 }
 
+#ifdef SHIELD_PRIVATE_PEPPER_HEX
 int hex_nibble(char c) noexcept {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
+#endif
 
 std::array<std::uint8_t, 32> compile_time_pepper_digest() noexcept {
     std::array<std::uint8_t, 32> out{};
