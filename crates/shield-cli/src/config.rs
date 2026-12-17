@@ -77,7 +77,6 @@ pub const EXAMPLE_CONFIG: &str = r#"# android-shield 配置示例
 # 规则语法：类名通配[#方法名通配[(参数描述符)返回值描述符]]，见 docs/architecture.md §5
 
 version: 1
-mode: fast
 abiFilter: auto # auto | arm64-only
 # 优化（虚拟化前，默认 off）：成品 APK 缺少 -keep 规则，删除
 # 方法为显式开启。strict 仅删除在 DEX、manifest 与原生 .so 中
@@ -208,9 +207,6 @@ pub struct EffectiveRules {
 /// Parsed protection configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// `fast` is the only implemented mode; `hardened` is rejected
-    /// at parse time until its backend lands.
-    pub mode: String,
     pub abi_filter: AbiFilter,
     pub vmp_enabled: bool,
     pub scope: Option<Scope>,
@@ -285,7 +281,6 @@ pub const DEFAULT_DEX_ENCRYPT_MIN_RATIO: f64 = 0.5;
 impl Default for Config {
     fn default() -> Self {
         Config {
-            mode: "fast".to_string(),
             abi_filter: AbiFilter::Auto,
             vmp_enabled: true,
             scope: Some(Scope::Core),
@@ -305,7 +300,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Apply `--mode` / `--scope` / `--include` / `--exclude`
+    /// Apply `--scope` / `--include` / `--exclude`
     /// overrides.
     ///
     /// - `--include` replaces `rules.include`, and without an
@@ -315,20 +310,10 @@ impl Config {
     /// - `--exclude` always appends to `rules.exclude`.
     pub fn apply_cli_overrides(
         &mut self,
-        mode: Option<&str>,
         scope: Option<Scope>,
         include: &[String],
         exclude: &[String],
     ) -> Result<(), ConfigError> {
-        if let Some(mode) = mode {
-            if mode != "fast" {
-                return Err(err(
-                    0,
-                    format!("mode {mode:?} is not implemented; only \"fast\" is available"),
-                ));
-            }
-            self.mode = mode.to_string();
-        }
         if scope.is_none() && include.is_empty() && exclude.is_empty() {
             return Ok(());
         }
@@ -613,16 +598,6 @@ impl Config {
                         ));
                     }
                 }
-                "mode" => {
-                    let mode = as_scalar(node, *line, "mode")?;
-                    if mode != "fast" {
-                        return Err(err(
-                            *line,
-                            format!("mode {mode:?} is not implemented; only \"fast\" is available"),
-                        ));
-                    }
-                    config.mode = mode.to_string();
-                }
                 "optimize" => {
                     let value = as_scalar(node, *line, "optimize")?;
                     config.optimize = OptimizeLevel::parse(value).map_err(|e| err(*line, e))?;
@@ -760,7 +735,6 @@ mod tests {
 
     const SAMPLE: &str = r#"
 version: 1
-mode: fast
 abiFilter: auto # auto | arm64-only
 optimize: conservative # strict | conservative | off
 
@@ -780,7 +754,6 @@ vmp:
     #[test]
     fn parses_documented_sample() {
         let config = Config::parse(SAMPLE).unwrap();
-        assert_eq!(config.mode, "fast");
         assert_eq!(config.abi_filter, AbiFilter::Auto);
         assert!(config.vmp_enabled);
         assert!(config.skip_unsupported);
@@ -797,7 +770,6 @@ vmp:
         let repo_file = include_str!("../../../shield-config.example.yaml");
         assert_eq!(EXAMPLE_CONFIG, repo_file);
         let config = Config::parse(EXAMPLE_CONFIG).unwrap();
-        assert_eq!(config.mode, "fast");
         assert_eq!(config.abi_filter, AbiFilter::Auto);
         assert!(config.vmp_enabled);
         assert!(config.skip_unsupported);
@@ -875,7 +847,7 @@ vmp:
 
         // 2. CLI --include without --scope (even over config with core) -> switches to `all`
         let mut cfg = Config::parse("version: 1\nvmp:\n  scope: core\n").unwrap();
-        cfg.apply_cli_overrides(None, None, &["com.example.sec.*".to_string()], &[])
+        cfg.apply_cli_overrides(None, &["com.example.sec.*".to_string()], &[])
             .unwrap();
         assert_eq!(cfg.scope, Some(Scope::All));
         assert_eq!(cfg.rules_source, RulesSource::Cli);
@@ -887,13 +859,8 @@ vmp:
 
         // 3. CLI --scope core --include A -> <pkg>.* ∪ A, auto-exclude on
         let mut cfg = Config::default();
-        cfg.apply_cli_overrides(
-            None,
-            Some(Scope::Core),
-            &["com.example.extra.*".to_string()],
-            &[],
-        )
-        .unwrap();
+        cfg.apply_cli_overrides(Some(Scope::Core), &["com.example.extra.*".to_string()], &[])
+            .unwrap();
         let eff = cfg.resolve_effective_rules(Some("com.example.app"));
         assert!(eff.use_core_auto_exclude);
         assert_eq!(eff.baseline_include_len, 1);
@@ -903,8 +870,7 @@ vmp:
 
         // 4. --scope app -> <pkg>.*, auto-exclude off
         let mut cfg = Config::default();
-        cfg.apply_cli_overrides(None, Some(Scope::App), &[], &[])
-            .unwrap();
+        cfg.apply_cli_overrides(Some(Scope::App), &[], &[]).unwrap();
         let eff = cfg.resolve_effective_rules(Some("com.example.app"));
         assert_eq!(eff.scope, Some(Scope::App));
         assert!(!eff.use_core_auto_exclude);
@@ -912,8 +878,7 @@ vmp:
 
         // 5. --scope all with empty rules -> `*`
         let mut cfg = Config::default();
-        cfg.apply_cli_overrides(None, Some(Scope::All), &[], &[])
-            .unwrap();
+        cfg.apply_cli_overrides(Some(Scope::All), &[], &[]).unwrap();
         let eff = cfg.resolve_effective_rules(Some("com.example.app"));
         assert_eq!(eff.scope, Some(Scope::All));
         assert!(!eff.use_core_auto_exclude);
@@ -939,7 +904,7 @@ vmp:
     fn cli_exclude_always_appends_over_config() {
         let mut config = Config::parse(SAMPLE).unwrap();
         config
-            .apply_cli_overrides(Some("fast"), None, &[], &["com.example.Hot#*".to_string()])
+            .apply_cli_overrides(None, &[], &["com.example.Hot#*".to_string()])
             .unwrap();
         assert_eq!(config.rules_source, RulesSource::Cli);
         assert_eq!(config.rules.exclude.len(), 2);
@@ -950,10 +915,7 @@ vmp:
         assert_eq!(config.rules.exclude[1].class_pattern, "com.example.Hot");
 
         assert!(config
-            .apply_cli_overrides(Some("hardened"), None, &[], &[])
-            .is_err());
-        assert!(config
-            .apply_cli_overrides(None, None, &["#bad".to_string()], &[])
+            .apply_cli_overrides(None, &["#bad".to_string()], &[])
             .is_err());
         assert_eq!(Scope::Core.as_str(), "core");
         assert_eq!(Scope::App.as_str(), "app");
@@ -962,9 +924,9 @@ vmp:
     }
 
     #[test]
-    fn rejects_unknown_keys_and_unimplemented_mode() {
+    fn rejects_unknown_keys() {
         assert!(Config::parse("bogus: 1\n").is_err());
-        assert!(Config::parse("mode: hardened\n").is_err());
+        assert!(Config::parse("mode: fast\n").is_err());
         assert!(Config::parse("abiFilter: x86\n").is_err());
         assert!(Config::parse("vmp:\n  scope: bogus\n").is_err());
         assert!(Config::parse("vmp:\n  rules:\n    incldue:\n      - a.B#c\n").is_err());
@@ -1057,7 +1019,7 @@ vmp:
         // Quoted scalars, a `#` inside a quoted rule, and a trailing
         // comment after a rule containing `#method`.
         let config = Config::parse(
-            "version: \"1\"\nmode: 'fast'\nvmp:\n  scope: \"core\"\n  rules:\n    include:\n      - 'com.example.A#run(*)'\n      - com.example.B#run(*) # trailing comment\n",
+            "version: \"1\"\nabiFilter: 'auto'\nvmp:\n  scope: \"core\"\n  rules:\n    include:\n      - 'com.example.A#run(*)'\n      - com.example.B#run(*) # trailing comment\n",
         )
         .unwrap();
         assert_eq!(config.scope, Some(Scope::Core));

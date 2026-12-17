@@ -50,7 +50,7 @@ while [ $# -gt 0 ]; do
         -h|--help) usage; exit 0 ;;
         --cli|--out|--config|--scope|--include|--exclude|--keystore|--ks-pass|\
         --ks-key-alias|--key-pass|--cert|--key|--bridge-dex|--native-lib-dir|\
-        --r8-mapping|--mode)
+        --r8-mapping)
             if [ $# -lt 2 ]; then
                 echo "error: option $1 requires a value" >&2
                 usage >&2

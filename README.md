@@ -129,7 +129,7 @@ cargo run --release -p shield-cli -- protect \
 ```
 
 可通过 `--scope <core|app|all>`、`--include <glob>`、`--exclude <glob>`
-（可重复）与 `--mode` 调整范围：
+（可重复）调整范围：
 - `--scope app`：本包全量（含 UI），仅保留运行时、AndroidX 与 Compose 强制排除；
 - `--scope all`：无 `include`/`annotations` 时选整 APK（`*`），有规则时
   只按所写规则生效；

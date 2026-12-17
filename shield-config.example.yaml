@@ -19,7 +19,6 @@
 # 规则语法：类名通配[#方法名通配[(参数描述符)返回值描述符]]，见 docs/architecture.md §5
 
 version: 1
-mode: fast
 abiFilter: auto # auto | arm64-only
 # 优化（虚拟化前，默认 off）：成品 APK 缺少 -keep 规则，删除
 # 方法为显式开启。strict 仅删除在 DEX、manifest 与原生 .so 中

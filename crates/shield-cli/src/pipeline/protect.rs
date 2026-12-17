@@ -1298,11 +1298,13 @@ impl<'a> ProtectContext<'a> {
                 .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
             workspace.inject_payload(container);
             report.payload_injected = true;
-            report.warnings.push(
-                "fast mode: payload key derives from the generic runtime root key \
-             and container salt; it does not resist offline extraction"
-                    .to_string(),
-            );
+            if per_apk_master_key.is_none() {
+                report.warnings.push(
+                    "payload key fell back to the generic runtime root key and container salt; \
+                 rebuild libshield.so with a patchable key slot for per-APK keys"
+                        .to_string(),
+                );
+            }
         }
 
         if !extracted_names.is_empty() {

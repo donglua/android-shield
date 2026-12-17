@@ -280,7 +280,6 @@ Nonce 与密钥派生约定：
 | 字段 | 取值与默认值 | 语义 |
 | :--- | :--- | :--- |
 | `version` | 只支持 `1` | 配置格式版本，其他值报错 |
-| `mode` | 只支持 `fast`，默认 `fast` | 保护模式；其他值（如 `hardened`）报错，不降级执行 |
 | `abiFilter` | `auto`（默认）/ `arm64-only` | 只影响 `libshield.so` 注入哪些 ABI，不删除原有原生库：APK 已含原生库时向其已有每个 ABI 注入，本字段不生效；无原生库时 `auto` 注入 `arm64-v8a` + `armeabi-v7a`，`arm64-only` 只注入 `arm64-v8a`（产物不能在纯 32 位设备运行） |
 | `optimize` | `off`（默认）/ `strict` / `conservative` | 虚拟化前优化（`shield-optimize`）。成品 APK 缺少 ProGuard `-keep` 规则，默认关闭、显式开启；`strict` 按最保守推断：跨 DEX 类层次分析后，仅删除在 DEX、manifest 与原生 `.so` 中均无任何引用痕迹的 `private` 方法——无 invoke/handle/call-site/注解引用，方法名与类名（点分/描述符/JNI 斜杠/相对形式）不出现在字符串常量与 manifest 字符串池中，未被 `const-class` 引用，类及其祖先无 `native` 方法、未调用 APK 内 `native` 方法、无反射/动态加载调用点、类与方法均无注解、非构造器/序列化回调/synthetic/enum，且方法名、类名、JNI 签名与 `Java_...` 符号均不出现在任一既有 `.so` 的 C 字符串中；manifest 不可扫描时全部保留并警告。`conservative` 只做 DEX 内守卫（原含 `.so` 时警告核对报告）。删除清单与保留原因计数见 `report.json` 的 `optimize` 段，覆盖率分母为优化后方法数。运行时动态拼接/解密或外部配置中的名字无静态痕迹，任何档位都无法证明不存在，此残余风险靠 `off` 规避。任一 DEX 优化后无法安全重写时该 DEX 保持原样并警告 |
 | `dexEncrypt.enabled` | `false`（默认）/ `true`；CLI `--dex-encrypt` 等价开启 | DEX 整包压缩加密抽取（§3.6）：默认使用 `standalone-shell` 双入口独立壳，将含主 DEX 在内的全部 `classes*.dex` 抽进 `assets/shield.dat`、桥接 DEX 成为唯一 `classes.dex`；开启时必须提供 `--bridge-dex` 与 `--native-lib-dir` |
@@ -346,7 +345,6 @@ shield-cli verify --input app-protected.apk
 
 ```yaml
 version: 1
-mode: fast
 abiFilter: auto
 optimize: off
 dexEncrypt:

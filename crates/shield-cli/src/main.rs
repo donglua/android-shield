@@ -57,7 +57,6 @@ protect options:
   --include <glob>         Include rule, repeatable (replaces config
                            include; without --scope, switches to all)
   --exclude <glob>         Exclude rule, repeatable (always appends)
-  --mode <mode>            Protection mode (overrides config)
   --optimize <level>       Pre-virtualization optimization:
                            off (default) | strict | conservative
   --dex-encrypt            Encrypt DEX files into assets/shield.dat
@@ -187,7 +186,6 @@ const KNOWN_OPTIONS: &[&str] = &[
     "scope",
     "include",
     "exclude",
-    "mode",
     "optimize",
     "r8-mapping",
     "keystore",
@@ -556,7 +554,7 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     let cli_include = options.get("include").cloned().unwrap_or_default();
     let cli_exclude = options.get("exclude").cloned().unwrap_or_default();
     config
-        .apply_cli_overrides(opt(options, "mode"), cli_scope, &cli_include, &cli_exclude)
+        .apply_cli_overrides(cli_scope, &cli_include, &cli_exclude)
         .map_err(|e| e.to_string())?;
     if options.contains_key("dex-encrypt") {
         config.dex_encrypt_enabled = true;
@@ -823,8 +821,7 @@ fn protect_summary_lines(summary: &Summary<'_>) -> Vec<String> {
                 .unwrap_or("defaults (manifest package rules)")
         ),
         format!(
-            "scope:    {scope}, mode {}, optimize {}, dex-encrypt {}",
-            config.mode,
+            "scope:    {scope}, optimize {}, dex-encrypt {}",
             config.optimize.as_str(),
             if config.dex_encrypt_enabled {
                 "on"

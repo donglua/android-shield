@@ -401,10 +401,9 @@ fn fixture_apk() -> Vec<u8> {
 
 #[test]
 fn protect_end_to_end() {
-    let config = Config::parse(
-        "version: 1\nmode: fast\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
-    )
-    .unwrap();
+    let config =
+        Config::parse("version: 1\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n")
+            .unwrap();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
@@ -690,10 +689,9 @@ fn protect_skips_overflow_dex_and_continues() {
         ),
     ])
     .unwrap();
-    let config = Config::parse(
-        "version: 1\nmode: fast\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
-    )
-    .unwrap();
+    let config =
+        Config::parse("version: 1\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n")
+            .unwrap();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
@@ -911,10 +909,9 @@ fn protect_recovers_string_overflow_dex_by_reclaiming_strings() {
         ),
     ])
     .unwrap();
-    let config = Config::parse(
-        "version: 1\nmode: fast\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
-    )
-    .unwrap();
+    let config =
+        Config::parse("version: 1\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n")
+            .unwrap();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
@@ -1077,7 +1074,7 @@ fn scope_auto_excludes_generated_and_reports_zero_hit_and_package_drift() {
     // scope=all with no rules selects com.example.Calc even with com.other.pkg manifest
     let mut all_cfg = Config::default();
     all_cfg
-        .apply_cli_overrides(None, Some(Scope::All), &[], &[])
+        .apply_cli_overrides(Some(Scope::All), &[], &[])
         .unwrap();
     let (_signed, all_report) = protect(
         &fixture_apk_with_package("com.other.pkg"),
@@ -1303,7 +1300,7 @@ fn scope_core_auto_excludes_activity_subclass_and_generated_glue_while_app_keeps
 
     let mut app_cfg = Config::default();
     app_cfg
-        .apply_cli_overrides(None, Some(Scope::App), &[], &[])
+        .apply_cli_overrides(Some(Scope::App), &[], &[])
         .unwrap();
     let (_signed, app_rep) = protect(
         &apk,
@@ -1434,7 +1431,7 @@ fn decode_base64_fixture(text: &str) -> Vec<u8> {
 
 #[test]
 fn protect_rejects_split_and_missing_manifest() {
-    let config = Config::parse("version: 1\nmode: fast\n").unwrap();
+    let config = Config::parse("version: 1\n").unwrap();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
