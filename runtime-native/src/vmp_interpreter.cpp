@@ -619,6 +619,7 @@ public:
         pc_ = 0;
         start_pc_ = 0;
         current_op_ = program_.isa.decode(code_[0]);
+        refresh_cache_tokens();
         if (depth_ > kMaxVmpCallDepth) {
             // Catchable by an outer try/catch, like a Java
             // StackOverflowError from deep recursion. When this
@@ -630,7 +631,6 @@ public:
                 return result_.status;
             }
         }
-        refresh_cache_tokens();
         return meta_.verified ? run_verified() : run_checked();
     }
 
@@ -1337,9 +1337,20 @@ private:
             return slot.handle;
         }
         runtime::ResolutionHandle resolved = resolver();
+        refresh_cache_tokens();
         if (!resolved) {
             static const runtime::ResolutionHandle empty;
             return empty;
+        }
+        if (cache.program_id != program_.program_id ||
+            cache.loader_gen != cached_loader_gen_ ||
+            cache.epoch != cached_epoch_ || program_.program_id == 0) {
+            cache.clear();
+            cache.program_id = program_.program_id;
+            cache.loader_gen = cached_loader_gen_;
+            cache.epoch = cached_epoch_;
+            runtime::register_thread_local_flush_hook(
+                &flush_tls_resolution_cache);
         }
         slot.key = key;
         slot.handle = std::move(resolved);
