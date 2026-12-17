@@ -11,6 +11,7 @@ project(shield_runtime VERSION 0.1.0 LANGUAGES CXX)
 set(SHIELD_OLLVM_FLAGS "" CACHE STRING "Additional flags for an OLLVM-compatible Clang")
 option(SHIELD_DEBUG_LOGS "Enable debug logcat output in runtime-native" OFF)
 option(SHIELD_ANTI_DEBUG "Enable RASP anti-debug and anti-hook checks" ON)
+option(SHIELD_PROFILE_HOT "Enable opt-in VMP hot method Top-20 profiling" OFF)
 set(SHIELD_PRIVATE_PEPPER_HEX "" CACHE STRING "Optional 64-hex-char private pepper digest")
 
 add_library(shield_build_flags INTERFACE)
@@ -18,6 +19,7 @@ target_compile_features(shield_build_flags INTERFACE cxx_std_17)
 target_compile_definitions(shield_build_flags INTERFACE
     SHIELD_DEBUG_LOGS=$<BOOL:${SHIELD_DEBUG_LOGS}>
     SHIELD_ANTI_DEBUG=$<BOOL:${SHIELD_ANTI_DEBUG}>
+    SHIELD_PROFILE_HOT=$<BOOL:${SHIELD_PROFILE_HOT}>
 )
 if(SHIELD_PRIVATE_PEPPER_HEX)
     target_compile_definitions(shield_build_flags INTERFACE
@@ -50,6 +52,7 @@ add_library(shield_runtime STATIC
     src/inflate.cpp
     src/lz4.cpp
     src/anti_debug.cpp
+    src/hot_profiler.cpp
     src/root_key.cpp
     src/frame_arena.cpp
     src/resolution_cache.cpp
@@ -73,7 +76,7 @@ set_target_properties(shield_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(ANDROID)
     add_library(shield SHARED src/jni_onload.cpp)
     target_link_libraries(shield PRIVATE shield_runtime)
-    if(SHIELD_DEBUG_LOGS)
+    if(SHIELD_DEBUG_LOGS OR SHIELD_PROFILE_HOT)
         target_link_libraries(shield PRIVATE log)
     endif()
     target_link_options(shield PRIVATE

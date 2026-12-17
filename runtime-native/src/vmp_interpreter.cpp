@@ -1,6 +1,7 @@
 #include <shield/frame_arena.hpp>
 #include <shield/resolution_cache.hpp>
 #include <shield/runtime_state.hpp>
+#include <shield/hot_profiler.hpp>
 #include <shield/vmp_interpreter.hpp>
 
 #include <array>
@@ -599,6 +600,9 @@ public:
     }
 
     Status run() noexcept {
+        SHIELD_HOT_PROF_SCOPE(
+            static_cast<std::uint32_t>(&meta_ - program_.methods.methods.data()),
+            result_.steps_executed);
         result_.status = Status::kOk;
         result_.ret_kind = shld::value_kind::VOID;
         result_.i32_value = 0;

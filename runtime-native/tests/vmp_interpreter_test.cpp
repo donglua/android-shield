@@ -1,6 +1,7 @@
 #include <shield/frame_arena.hpp>
 #include <shield/runtime_state.hpp>
 #include <shield/vmp_verifier.hpp>
+#include <shield/hot_profiler.hpp>
 #include <shield/vmp_interpreter.hpp>
 
 #include <cstring>
@@ -4020,6 +4021,30 @@ int test_randomized_isa_verified_checked_and_invalid_opcode() {
     return 0;
 }
 
+#if SHIELD_PROFILE_HOT
+int test_hot_profiler_top20_sorting() {
+    shield::prof::reset_hot_profiler();
+    for (std::uint32_t id = 1; id <= 25; ++id) {
+        shield::prof::record_method_sample(id, static_cast<std::uint64_t>(id) * 1000ULL, id * 10ULL);
+    }
+    // Add a second sample to id=5 so it jumps to the top.
+    shield::prof::record_method_sample(5, 900000ULL, 500ULL);
+    const auto top = shield::prof::snapshot_top_methods(20);
+    CHECK(top.size() == 20);
+    CHECK(top[0].id == 5);
+    CHECK(top[0].calls == 2);
+    CHECK(top[0].total_ns == 905000ULL);
+    CHECK(top[0].max_ns == 900000ULL);
+    CHECK(top[0].total_steps == 550ULL);
+    CHECK(top[1].id == 25);
+    for (std::size_t i = 1; i < top.size(); ++i) {
+        CHECK(top[i - 1].total_ns >= top[i].total_ns);
+    }
+    shield::prof::reset_hot_profiler();
+    return 0;
+}
+#endif
+
 int main() {
     if (test_frame_arena_stability_and_ref_slots() != 0) {
         return 1;
@@ -4126,6 +4151,11 @@ int main() {
     if (test_randomized_isa_verified_checked_and_invalid_opcode() != 0) {
         return 1;
     }
+#if SHIELD_PROFILE_HOT
+    if (test_hot_profiler_top20_sorting() != 0) {
+        return 1;
+    }
+#endif
     std::cout << "vmp_interpreter_test passed\n";
     return 0;
 }
