@@ -26,3 +26,6 @@ jobs:
 
       - name: Run protocol check, Rust workspace tests, C++17 CTest & Golden verify
         run: bash scripts/verify-cross-lang.sh
+
+      - name: Run sample-matrix script self-test
+        run: bash scripts/tests/sample-matrix-test.sh
