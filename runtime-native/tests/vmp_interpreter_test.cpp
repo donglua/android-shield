@@ -4104,6 +4104,147 @@ int test_tls_cache_collision_value_handle_safety() {
     return 0;
 }
 
+int test_verified_object_opcodes_dispatch_correctly() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    shield::testing::MockJniHarness jni;
+
+    static int init_calls = 0;
+    static int new_obj_calls = 0;
+    init_calls = 0;
+    new_obj_calls = 0;
+    jni.jni_table.CallNonvirtualVoidMethodA =
+        [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) {
+        if (obj != nullptr) {
+            ++init_calls;
+        }
+    };
+    jni.jni_table.NewObjectA =
+        [](JNIEnv* env, jclass clazz, jmethodID, const jvalue*) -> jobject {
+        ++new_obj_calls;
+        return env->AllocObject(clazz);
+    };
+
+    for (std::uint8_t shift : {std::uint8_t{0}, std::uint8_t{53}}) {
+        init_calls = 0;
+        new_obj_calls = 0;
+        std::vector<std::uint8_t> code;
+        std::vector<std::size_t> opcode_positions;
+        auto push_op = [&](std::uint8_t op) {
+            opcode_positions.push_back(code.size());
+            code.push_back(op);
+        };
+
+        // v0 = "hello" (CONST_STR)
+        push_op(shld::opcode::CONST_STR);
+        code.push_back(0);
+        push_u32_le(code, 0);  // string 0
+
+        // v1 = x/Widget.class (CONST_CLASS)
+        push_op(shld::opcode::CONST_CLASS);
+        code.push_back(1);
+        push_u32_le(code, 0);  // type 0
+
+        // v2 = new x/Widget (NEW_INSTANCE) + <init>()V (INVOKE_DIRECT)
+        push_op(shld::opcode::NEW_INSTANCE);
+        code.push_back(2);
+        push_u32_le(code, 0);  // type 0
+        push_op(shld::opcode::INVOKE_DIRECT);
+        push_u32_le(code, 0);  // method 0 (<init>)
+        code.push_back(1);
+        code.push_back(2);
+
+        // v3 = new-object x/Widget.<init>()V (NEW_OBJECT)
+        push_op(shld::opcode::NEW_OBJECT);
+        code.push_back(3);     // dst v3
+        push_u32_le(code, 0);  // type 0
+        push_u32_le(code, 0);  // method 0 (<init>)
+        code.push_back(1);     // argc = 1
+        code.push_back(3);     // argv[0] = v3
+
+        // CHECK_CAST v3, x/Widget
+        push_op(shld::opcode::CHECK_CAST);
+        code.push_back(3);
+        push_u32_le(code, 0);
+
+        // v4 = INSTANCE_OF v3, x/Widget
+        push_op(shld::opcode::INSTANCE_OF);
+        code.push_back(4);
+        code.push_back(3);
+        push_u32_le(code, 0);
+
+        // Verify v0 != null and v1 != null and v2 != null and v4 == 1
+        const std::size_t fail_pc_placeholder_0 = code.size();
+        push_op(shld::opcode::IF_OBJZ);
+        code.push_back(0);
+        code.push_back(shld::branch_condition::EQ);
+        push_i32_le(code, 0);
+
+        const std::size_t fail_pc_placeholder_1 = code.size();
+        push_op(shld::opcode::IF_OBJZ);
+        code.push_back(1);
+        code.push_back(shld::branch_condition::EQ);
+        push_i32_le(code, 0);
+
+        const std::size_t fail_pc_placeholder_2 = code.size();
+        push_op(shld::opcode::IF_OBJZ);
+        code.push_back(2);
+        code.push_back(shld::branch_condition::EQ);
+        push_i32_le(code, 0);
+
+        push_op(shld::opcode::RETURN_32);
+        code.push_back(4);
+
+        const std::size_t fail_pc = code.size();
+        push_op(shld::opcode::CONST_32);
+        code.push_back(4);
+        push_i32_le(code, -1);
+        push_op(shld::opcode::RETURN_32);
+        code.push_back(4);
+
+        for (std::size_t br_pc :
+             {fail_pc_placeholder_0, fail_pc_placeholder_1,
+              fail_pc_placeholder_2}) {
+            const std::int32_t rel =
+                static_cast<std::int32_t>(fail_pc) -
+                static_cast<std::int32_t>(br_pc);
+            for (int i = 0; i < 4; ++i) {
+                code[br_pc + 3 + i] =
+                    static_cast<std::uint8_t>((rel >> (8 * i)) & 0xff);
+            }
+        }
+
+        auto prog = make_single_method_program(5, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.string("hello");  // string 0
+        const std::uint32_t widget_ty = pool.type("Lx/Widget;", "x/Widget");
+        pool.method(widget_ty, "<init>", "()V", 0, shld::value_kind::VOID, {});
+        pool.finish();
+
+        if (shift != 0) {
+            for (std::size_t i = 0; i < 256; ++i) {
+                prog.isa.decode_table[(i + shift) & 0xffu] =
+                    static_cast<std::uint8_t>(i);
+            }
+            for (const std::size_t pos : opcode_positions) {
+                prog.methods.code_blob[pos] = static_cast<std::uint8_t>(
+                    (prog.methods.code_blob[pos] + shift) & 0xffu);
+            }
+        }
+
+        CHECK(shield::container::verify_vmp_method(
+                  prog.isa, prog.pools, prog.methods,
+                  prog.methods.methods[0]) == shield::Status::kOk);
+        CHECK(prog.methods.methods[0].verified);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 1);
+        CHECK(init_calls == 1);
+        CHECK(new_obj_calls == 1);
+    }
+    return 0;
+}
+
 int main() {
     if (test_frame_arena_stability_and_ref_slots() != 0) {
         return 1;
@@ -4211,6 +4352,9 @@ int main() {
         return 1;
     }
     if (test_tls_cache_collision_value_handle_safety() != 0) {
+        return 1;
+    }
+    if (test_verified_object_opcodes_dispatch_correctly() != 0) {
         return 1;
     }
 #if SHIELD_PROFILE_HOT

@@ -754,6 +754,8 @@ public:
                         case CONST_CLASS:
                         case NEW_INSTANCE:
                         case NEW_OBJECT:
+                            label = &&L_slow;
+                            break;
                         case CHECK_CAST: label = &&L_check_cast; break;
                         case INSTANCE_OF: label = &&L_instance_of; break;
                         case IGET: label = &&L_iget; break;
