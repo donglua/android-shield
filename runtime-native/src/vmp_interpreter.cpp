@@ -3122,6 +3122,115 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
         refresh_cache_tokens();
     }
 
+    // Fast path for hot non-static 0-arg and 1-arg (int/Object) JNI calls
+    // (e.g. collection/iterator loops). Bypasses ArgBuffer setup and the
+    // general multi-slot build_args() loop by passing nullptr or a single
+    // stack jvalue directly to Call*MethodA.
+    if (!is_static && op != INVOKE_SUPER && receiver != nullptr) {
+        const std::uint8_t param_count = method->param_count;
+        const std::uint8_t ret = method->ret_kind;
+        const bool is_zero_arg =
+            param_count == 0 && argc == 1 &&
+            (ret == shld::value_kind::VOID || ret == shld::value_kind::BOOL ||
+             ret == shld::value_kind::INT || ret == shld::value_kind::OBJ);
+        const bool is_one_int_arg =
+            param_count == 1 && argc == 2 &&
+            kinds[0] == shld::value_kind::INT &&
+            (ret == shld::value_kind::OBJ || ret == shld::value_kind::INT) &&
+            reg_ok(argv[1]);
+        const bool is_one_obj_arg =
+            param_count == 1 && argc == 2 &&
+            kinds[0] == shld::value_kind::OBJ &&
+            (ret == shld::value_kind::BOOL || ret == shld::value_kind::VOID) &&
+            reg_ok(argv[1]);
+        if (is_zero_arg || is_one_int_arg || is_one_obj_arg) {
+            const char* name = program_.pools.string_at(method->name_str_idx);
+            const bool is_direct = op == INVOKE_DIRECT;
+            const bool is_ctor =
+                is_direct && name != nullptr && name[0] == '<' &&
+                std::strcmp(name, "<init>") == 0;
+            if (!is_ctor) {
+                const char* desc =
+                    program_.pools.string_at(method->desc_str_idx);
+                const char* owner_name =
+                    type_findclass_name(method->owner_type_idx);
+                const runtime::ResolutionHandle& resolved = local_resolve(
+                    local_key(method_idx, kLocalMethodInstance), [&] {
+                        return runtime::resolve_method_cached(
+                            env_, false, owner_name, name, desc);
+                    });
+                if (!resolved) {
+                    if (jni_failed(flow)) return flow;
+                    return fail_flow(Status::kInvalidOpcode);
+                }
+                jvalue arg0{};
+                const jvalue* argv_j = nullptr;
+                if (is_one_int_arg) {
+                    arg0.i = frame_.regs[argv[1]].as_i32();
+                    argv_j = &arg0;
+                } else if (is_one_obj_arg) {
+                    arg0.l = frame_.regs[argv[1]].ref_handle;
+                    argv_j = &arg0;
+                }
+                const jclass cls = resolved.cls();
+                const jmethodID mid = resolved.mid();
+                std::uint64_t raw = 0;
+                jobject ref = nullptr;
+                switch (ret) {
+                    case shld::value_kind::VOID:
+                        if (is_direct) {
+                            env_->CallNonvirtualVoidMethodA(receiver, cls, mid,
+                                                            argv_j);
+                        } else {
+                            env_->CallVoidMethodA(receiver, mid, argv_j);
+                        }
+                        break;
+                    case shld::value_kind::BOOL: {
+                        const jboolean v =
+                            is_direct
+                                ? env_->CallNonvirtualBooleanMethodA(
+                                      receiver, cls, mid, argv_j)
+                                : env_->CallBooleanMethodA(receiver, mid,
+                                                           argv_j);
+                        raw = v & 1u;
+                        break;
+                    }
+                    case shld::value_kind::INT: {
+                        const jint v =
+                            is_direct
+                                ? env_->CallNonvirtualIntMethodA(
+                                      receiver, cls, mid, argv_j)
+                                : env_->CallIntMethodA(receiver, mid, argv_j);
+                        raw = static_cast<std::uint64_t>(
+                            static_cast<std::int64_t>(v));
+                        break;
+                    }
+                    case shld::value_kind::OBJ:
+                        ref = is_direct
+                                  ? env_->CallNonvirtualObjectMethodA(
+                                        receiver, cls, mid, argv_j)
+                                  : env_->CallObjectMethodA(receiver, mid,
+                                                            argv_j);
+                        break;
+                    default:
+                        return fail_flow(Status::kInvalidOpcode);
+                }
+                refresh_cache_tokens();
+                if (jni_failed(flow)) {
+                    if (ref != nullptr) env_->DeleteLocalRef(ref);
+                    return flow;
+                }
+                if (ret == shld::value_kind::OBJ) {
+                    set_pending_ref(ref);
+                } else {
+                    set_pending_scalar(raw, ret);
+                }
+                pc_ += 6 + argc;
+                return Flow::kContinue;
+            }
+        }
+    }
+
     ArgBuffer args;
     args.prepare(method->param_count);
     if (!build_args(argv, argc, is_static ? 0 : 1, kinds, method->param_count,

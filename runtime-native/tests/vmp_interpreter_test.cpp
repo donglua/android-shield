@@ -4987,6 +4987,354 @@ int test_do_field_primitive_and_object_semantics() {
     return 0;
 }
 
+
+int test_invoke_fast_path_collection_shapes_verified() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    shield::testing::MockJniHarness jni;
+
+    static int s_size_calls = 0;
+    static int s_has_next_calls = 0;
+    static int s_next_calls = 0;
+    static int s_clear_calls = 0;
+    static int s_get_calls = 0;
+    static int s_add_calls = 0;
+    static int s_last_get_index = -1;
+    static bool s_size_argv_null = false;
+    static bool s_has_next_argv_null = false;
+    static bool s_next_argv_null = false;
+    static bool s_clear_argv_null = false;
+    static bool s_get_argv_nonnull = false;
+    static bool s_add_argv_nonnull = false;
+    static jobject s_last_added_obj = nullptr;
+    static jobject s_returned_elem = nullptr;
+
+    jni.jni_table.CallIntMethodA =
+        [](JNIEnv*, jobject, jmethodID, const jvalue* args) -> jint {
+        ++s_size_calls;
+        s_size_argv_null = (args == nullptr);
+        return 17;
+    };
+    jni.jni_table.CallBooleanMethodA =
+        [](JNIEnv*, jobject, jmethodID, const jvalue* args) -> jboolean {
+        if (args == nullptr) {
+            ++s_has_next_calls;
+            s_has_next_argv_null = true;
+            return static_cast<jboolean>(3);  // verify & 1u normalization
+        }
+        ++s_add_calls;
+        s_add_argv_nonnull = (args->l != nullptr);
+        s_last_added_obj = args->l;
+        return JNI_TRUE;
+    };
+    jni.jni_table.CallObjectMethodA =
+        [](JNIEnv* env, jobject, jmethodID, const jvalue* args) -> jobject {
+        if (args == nullptr) {
+            ++s_next_calls;
+            s_next_argv_null = true;
+            jclass cls = env->FindClass("java/lang/Object");
+            jobject obj = env->AllocObject(cls);
+            env->DeleteLocalRef(cls);
+            return obj;
+        }
+        ++s_get_calls;
+        s_get_argv_nonnull = true;
+        s_last_get_index = args->i;
+        jclass cls = env->FindClass("java/lang/Object");
+        jobject obj = env->AllocObject(cls);
+        env->DeleteLocalRef(cls);
+        s_returned_elem = obj;
+        return obj;
+    };
+    jni.jni_table.CallVoidMethodA =
+        [](JNIEnv*, jobject, jmethodID, const jvalue* args) {
+        ++s_clear_calls;
+        s_clear_argv_null = (args == nullptr);
+    };
+
+    for (std::uint8_t shift : {std::uint8_t{0}, std::uint8_t{53}}) {
+        s_size_calls = s_has_next_calls = s_next_calls = 0;
+        s_clear_calls = s_get_calls = s_add_calls = 0;
+        s_last_get_index = -1;
+        s_size_argv_null = s_has_next_argv_null = false;
+        s_next_argv_null = s_clear_argv_null = false;
+        s_get_argv_nonnull = s_add_argv_nonnull = false;
+        s_last_added_obj = s_returned_elem = nullptr;
+
+        std::vector<std::uint8_t> code;
+        std::vector<std::size_t> opcode_positions;
+        auto push_op = [&](std::uint8_t op) {
+            opcode_positions.push_back(code.size());
+            code.push_back(op);
+        };
+
+        // v0 = new java/util/ArrayList
+        push_op(shld::opcode::NEW_INSTANCE);
+        code.push_back(0);
+        push_u32_le(code, 0);
+
+        // v1 = v0.size()I (0-arg, INVOKE_VIRTUAL) -> 17
+        push_op(shld::opcode::INVOKE_VIRTUAL);
+        push_u32_le(code, 0);
+        code.push_back(1);
+        code.push_back(0);
+        push_op(shld::opcode::MOVE_RESULT_32);
+        code.push_back(1);
+
+        // v2 = v0.hasNext()Z (0-arg, INVOKE_INTERFACE) -> 1 (normalized from 3)
+        push_op(shld::opcode::INVOKE_INTERFACE);
+        push_u32_le(code, 1);
+        code.push_back(1);
+        code.push_back(0);
+        push_op(shld::opcode::MOVE_RESULT_32);
+        code.push_back(2);
+
+        // v3 = v0.next()Ljava/lang/Object; (0-arg, INVOKE_INTERFACE)
+        push_op(shld::opcode::INVOKE_INTERFACE);
+        push_u32_le(code, 2);
+        code.push_back(1);
+        code.push_back(0);
+        push_op(shld::opcode::MOVE_RESULT_OBJ);
+        code.push_back(3);
+
+        // v4 = 5; v5 = v0.get(v4)Ljava/lang/Object; (1-int-arg, INVOKE_VIRTUAL)
+        push_op(shld::opcode::CONST_32);
+        code.push_back(4);
+        push_i32_le(code, 5);
+        push_op(shld::opcode::INVOKE_VIRTUAL);
+        push_u32_le(code, 3);
+        code.push_back(2);
+        code.push_back(0);
+        code.push_back(4);
+        push_op(shld::opcode::MOVE_RESULT_OBJ);
+        code.push_back(5);
+
+        // v6 = v0.add(v5)Z (1-obj-arg, INVOKE_INTERFACE) -> 1
+        push_op(shld::opcode::INVOKE_INTERFACE);
+        push_u32_le(code, 4);
+        code.push_back(2);
+        code.push_back(0);
+        code.push_back(5);
+        push_op(shld::opcode::MOVE_RESULT_32);
+        code.push_back(6);
+
+        // v0.clear()V (0-arg, INVOKE_INTERFACE)
+        push_op(shld::opcode::INVOKE_INTERFACE);
+        push_u32_le(code, 5);
+        code.push_back(1);
+        code.push_back(0);
+
+        // v1 = v1 + v2 + v6 = 17 + 1 + 1 = 19
+        push_op(shld::opcode::ADD_I32);
+        code.push_back(1);
+        code.push_back(1);
+        code.push_back(2);
+        push_op(shld::opcode::ADD_I32);
+        code.push_back(1);
+        code.push_back(1);
+        code.push_back(6);
+        push_op(shld::opcode::RETURN_32);
+        code.push_back(1);
+
+        auto prog = make_single_method_program(7, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t list_ty =
+            pool.type("Ljava/util/ArrayList;", "java/util/ArrayList");
+        const std::uint32_t iter_ty =
+            pool.type("Ljava/util/Iterator;", "java/util/Iterator");
+        pool.method(list_ty, "size", "()I", 0, shld::value_kind::INT, {});
+        pool.method(iter_ty, "hasNext", "()Z", 0, shld::value_kind::BOOL, {});
+        pool.method(iter_ty, "next", "()Ljava/lang/Object;", 0,
+                    shld::value_kind::OBJ, {});
+        pool.method(list_ty, "get", "(I)Ljava/lang/Object;", 0,
+                    shld::value_kind::OBJ, {shld::value_kind::INT});
+        pool.method(list_ty, "add", "(Ljava/lang/Object;)Z", 0,
+                    shld::value_kind::BOOL, {shld::value_kind::OBJ});
+        pool.method(list_ty, "clear", "()V", 0, shld::value_kind::VOID, {});
+        pool.finish();
+
+        if (shift != 0) {
+            for (std::size_t i = 0; i < 256; ++i) {
+                prog.isa.decode_table[(i + shift) & 0xffu] =
+                    static_cast<std::uint8_t>(i);
+            }
+            for (const std::size_t pos : opcode_positions) {
+                prog.methods.code_blob[pos] = static_cast<std::uint8_t>(
+                    (prog.methods.code_blob[pos] + shift) & 0xffu);
+            }
+        }
+
+        CHECK(shield::container::verify_vmp_method(
+                  prog.isa, prog.pools, prog.methods,
+                  prog.methods.methods[0]) == shield::Status::kOk);
+        CHECK(prog.methods.methods[0].verified);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 19);
+        CHECK(s_size_calls == 1 && s_size_argv_null);
+        CHECK(s_has_next_calls == 1 && s_has_next_argv_null);
+        CHECK(s_next_calls == 1 && s_next_argv_null);
+        CHECK(s_clear_calls == 1 && s_clear_argv_null);
+        CHECK(s_get_calls == 1 && s_get_argv_nonnull && s_last_get_index == 5);
+        CHECK(s_add_calls == 1 && s_add_argv_nonnull &&
+              s_last_added_obj == s_returned_elem);
+    }
+    return 0;
+}
+
+int test_invoke_fast_path_npe_and_exception_propagation() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    shield::testing::MockJniHarness jni;
+    JNIEnv* env = &jni.env;
+
+    jni.jni_table.CallIntMethodA =
+        [](JNIEnv* e, jobject, jmethodID, const jvalue*) -> jint {
+        e->ThrowNew(e->FindClass("java/lang/IllegalStateException"), "int-boom");
+        return -1;
+    };
+    jni.jni_table.CallObjectMethodA =
+        [](JNIEnv* e, jobject, jmethodID, const jvalue*) -> jobject {
+        jclass cls = e->FindClass("java/lang/Object");
+        jobject obj = e->AllocObject(cls);
+        e->DeleteLocalRef(cls);
+        e->ThrowNew(e->FindClass("java/lang/IllegalStateException"), "obj-boom");
+        return obj;  // verify fast path deletes local ref on exception
+    };
+
+    // Null-receiver NPE on fast-path 0-arg call
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::CONST_NULL);
+        code.push_back(0);
+        code.push_back(shld::opcode::INVOKE_VIRTUAL);
+        push_u32_le(code, 0);
+        code.push_back(1);
+        code.push_back(0);
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(1);
+
+        auto prog = make_single_method_program(2, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t ty = pool.type("Ljava/util/List;", "java/util/List");
+        pool.method(ty, "size", "()I", 0, shld::value_kind::INT, {});
+        pool.finish();
+
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, env) ==
+              shield::Status::kJniException);
+        CHECK(jni.state.last_thrown != nullptr);
+        env->ExceptionClear();
+    }
+
+    // Pending exception on fast-path int return
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(0);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::INVOKE_VIRTUAL);
+        push_u32_le(code, 0);
+        code.push_back(1);
+        code.push_back(0);
+        code.push_back(shld::opcode::MOVE_RESULT_32);
+        code.push_back(1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(1);
+
+        auto prog = make_single_method_program(2, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t ty = pool.type("Ljava/util/List;", "java/util/List");
+        pool.method(ty, "size", "()I", 0, shld::value_kind::INT, {});
+        pool.finish();
+
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, env) ==
+              shield::Status::kJniException);
+        CHECK(jni.state.last_thrown != nullptr);
+        env->ExceptionClear();
+    }
+
+    // Pending exception on fast-path Object return (must propagate & delete local ref)
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(0);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::INVOKE_INTERFACE);
+        push_u32_le(code, 0);
+        code.push_back(1);
+        code.push_back(0);
+        code.push_back(shld::opcode::MOVE_RESULT_OBJ);
+        code.push_back(1);
+        push_const32(code, 2, 0);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(2);
+
+        auto prog = make_single_method_program(3, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t ty =
+            pool.type("Ljava/util/Iterator;", "java/util/Iterator");
+        pool.method(ty, "next", "()Ljava/lang/Object;", 0,
+                    shld::value_kind::OBJ, {});
+        pool.finish();
+
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, env) ==
+              shield::Status::kJniException);
+        CHECK(jni.state.last_thrown != nullptr);
+        env->ExceptionClear();
+    }
+
+    return 0;
+}
+
+int test_invoke_fast_path_respects_vmp_direct_dispatch() {
+    shield::testing::MockJniHarness jni;
+    static int jni_calls = 0;
+    jni_calls = 0;
+    jni.jni_table.CallIntMethodA =
+        [](JNIEnv*, jobject, jmethodID, const jvalue*) -> jint {
+        ++jni_calls;
+        return -999;
+    };
+
+    DispatchFixture fx;
+    const std::uint32_t cls = fx.add_type("Lx/VirtList;");
+    fx.add_slice(1, true, {});  // monomorphic final -> VMP method 1
+    fx.add_pool_method(cls, "size", "()I", 0, 1);
+
+    // Method 0: new x/VirtList; INVOKE_VIRTUAL size()I; RETURN_32
+    std::vector<std::uint8_t> code;
+    code.push_back(shld::opcode::NEW_INSTANCE);
+    code.push_back(0);
+    push_u32_le(code, cls);
+    code.push_back(shld::opcode::INVOKE_VIRTUAL);
+    push_u32_le(code, 0);
+    code.push_back(1);
+    code.push_back(0);
+    code.push_back(shld::opcode::MOVE_RESULT_32);
+    code.push_back(1);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(1);
+    fx.add_method(2, 0, 0x0001, cls, code, {});
+
+    // Method 1: virtualized size()I returns 73
+    std::vector<std::uint8_t> target_code;
+    push_const32(target_code, 0, 73);
+    target_code.push_back(shld::opcode::RETURN_32);
+    target_code.push_back(0);
+    fx.add_method(1, 1, 0x0000, cls, target_code, {});
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(fx.prog, 0, nullptr, 0, res, &jni.env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 73);
+    CHECK(jni_calls == 0);
+    return 0;
+}
+
 int main() {
     if (test_frame_arena_stability_and_ref_slots() != 0) {
         return 1;
@@ -5112,6 +5460,15 @@ int main() {
         return 1;
     }
     if (test_do_field_primitive_and_object_semantics() != 0) {
+        return 1;
+    }
+    if (test_invoke_fast_path_collection_shapes_verified() != 0) {
+        return 1;
+    }
+    if (test_invoke_fast_path_npe_and_exception_propagation() != 0) {
+        return 1;
+    }
+    if (test_invoke_fast_path_respects_vmp_direct_dispatch() != 0) {
         return 1;
     }
 #if SHIELD_PROFILE_HOT
