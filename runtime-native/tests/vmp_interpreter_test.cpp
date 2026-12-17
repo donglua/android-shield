@@ -4245,6 +4245,748 @@ int test_verified_object_opcodes_dispatch_correctly() {
     return 0;
 }
 
+
+int test_verified_promoted_and_adjacent_slow_opcodes() {
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    shield::testing::MockJniHarness jni;
+
+    static int s_inst_field = 0;
+    static int s_static_field = 0;
+    static int s_init_calls = 0;
+    static int s_new_obj_calls = 0;
+    static int s_virt_calls = 0;
+    static int s_static_calls = 0;
+    static int s_super_calls = 0;
+    static int s_mon_enter = 0;
+    static int s_mon_exit = 0;
+
+    jni.jni_table.NewObjectA =
+        [](JNIEnv* env, jclass clazz, jmethodID, const jvalue*) -> jobject {
+        ++s_new_obj_calls;
+        return env->AllocObject(clazz);
+    };
+    jni.jni_table.CallNonvirtualVoidMethodA =
+        [](JNIEnv*, jobject obj, jclass, jmethodID, const jvalue*) {
+        if (obj != nullptr) ++s_init_calls;
+    };
+    jni.jni_table.SetIntField = [](JNIEnv*, jobject, jfieldID, jint v) {
+        s_inst_field = v;
+    };
+    jni.jni_table.GetIntField = [](JNIEnv*, jobject, jfieldID) -> jint {
+        return s_inst_field;
+    };
+    jni.jni_table.SetStaticIntField = [](JNIEnv*, jclass, jfieldID, jint v) {
+        s_static_field = v;
+    };
+    jni.jni_table.GetStaticIntField = [](JNIEnv*, jclass, jfieldID) -> jint {
+        return s_static_field;
+    };
+    jni.jni_table.CallIntMethodA =
+        [](JNIEnv*, jobject, jmethodID, const jvalue*) -> jint {
+        ++s_virt_calls;
+        // Called once via INVOKE_VIRTUAL and once via INVOKE_INTERFACE
+        return s_virt_calls == 1 ? 10 : 20;
+    };
+    jni.jni_table.CallStaticIntMethodA =
+        [](JNIEnv*, jclass, jmethodID, const jvalue*) -> jint {
+        ++s_static_calls;
+        return 30;
+    };
+    jni.jni_table.CallNonvirtualIntMethodA =
+        [](JNIEnv*, jobject, jclass, jmethodID, const jvalue*) -> jint {
+        ++s_super_calls;
+        return 40;
+    };
+    jni.jni_table.MonitorEnter = [](JNIEnv*, jobject) -> jint {
+        ++s_mon_enter;
+        return 0;
+    };
+    jni.jni_table.MonitorExit = [](JNIEnv*, jobject) -> jint {
+        ++s_mon_exit;
+        return 0;
+    };
+
+    for (std::uint8_t shift : {std::uint8_t{0}, std::uint8_t{53}}) {
+        s_inst_field = 0;
+        s_static_field = 0;
+        s_init_calls = 0;
+        s_new_obj_calls = 0;
+        s_virt_calls = 0;
+        s_static_calls = 0;
+        s_super_calls = 0;
+        s_mon_enter = 0;
+        s_mon_exit = 0;
+
+        std::vector<std::uint8_t> code;
+        std::vector<std::size_t> opcode_positions;
+        auto push_op = [&](std::uint8_t op) {
+            opcode_positions.push_back(code.size());
+            code.push_back(op);
+        };
+
+        // v0 = new x/Widget (NEW_INSTANCE) + <init>()V (INVOKE_DIRECT)
+        push_op(shld::opcode::NEW_INSTANCE);
+        code.push_back(0);
+        push_u32_le(code, 0);  // type 0: x/Widget
+        push_op(shld::opcode::INVOKE_DIRECT);
+        push_u32_le(code, 0);  // method 0: <init>()V
+        code.push_back(1);
+        code.push_back(0);
+
+        // v1 = new-object x/Widget.<init>()V (NEW_OBJECT, adjacent to CHECK_CAST)
+        push_op(shld::opcode::NEW_OBJECT);
+        code.push_back(1);
+        push_u32_le(code, 0);  // type 0
+        push_u32_le(code, 0);  // method 0
+        code.push_back(1);
+        code.push_back(1);
+
+        // IPUT v0.f = 7, IGET v2 = v0.f
+        push_op(shld::opcode::CONST_32);
+        code.push_back(2);
+        push_i32_le(code, 7);
+        push_op(shld::opcode::IPUT);
+        code.push_back(2);
+        code.push_back(0);
+        push_u32_le(code, 0);  // field 0: inst int
+        code.push_back(shld::value_kind::INT);
+        push_op(shld::opcode::IGET);
+        code.push_back(3);
+        code.push_back(0);
+        push_u32_le(code, 0);
+        code.push_back(shld::value_kind::INT);
+
+        // SPUT x/Widget.s = 13, SGET v4 = x/Widget.s
+        push_op(shld::opcode::CONST_32);
+        code.push_back(4);
+        push_i32_le(code, 13);
+        push_op(shld::opcode::SPUT);
+        code.push_back(4);
+        push_u32_le(code, 1);  // field 1: static int
+        code.push_back(shld::value_kind::INT);
+        push_op(shld::opcode::SGET);
+        code.push_back(5);
+        push_u32_le(code, 1);
+        code.push_back(shld::value_kind::INT);
+
+        // v6 = v3 + v5 = 20
+        push_op(shld::opcode::ADD_I32);
+        code.push_back(6);
+        code.push_back(3);
+        code.push_back(5);
+
+        // INVOKE_VIRTUAL -> +10
+        push_op(shld::opcode::INVOKE_VIRTUAL);
+        push_u32_le(code, 1);  // method 1: virt()I
+        code.push_back(1);
+        code.push_back(0);
+        push_op(shld::opcode::MOVE_RESULT_32);
+        code.push_back(7);
+        push_op(shld::opcode::ADD_I32);
+        code.push_back(6);
+        code.push_back(6);
+        code.push_back(7);
+
+        // INVOKE_INTERFACE -> +20
+        push_op(shld::opcode::INVOKE_INTERFACE);
+        push_u32_le(code, 2);  // method 2: iface()I
+        code.push_back(1);
+        code.push_back(1);
+        push_op(shld::opcode::MOVE_RESULT_32);
+        code.push_back(7);
+        push_op(shld::opcode::ADD_I32);
+        code.push_back(6);
+        code.push_back(6);
+        code.push_back(7);
+
+        // INVOKE_STATIC -> +30
+        push_op(shld::opcode::INVOKE_STATIC);
+        push_u32_le(code, 3);  // method 3: stat()I
+        code.push_back(0);
+        push_op(shld::opcode::MOVE_RESULT_32);
+        code.push_back(7);
+        push_op(shld::opcode::ADD_I32);
+        code.push_back(6);
+        code.push_back(6);
+        code.push_back(7);
+
+        // INVOKE_SUPER -> +40
+        push_op(shld::opcode::INVOKE_SUPER);
+        push_u32_le(code, 4);  // method 4: sup()I
+        code.push_back(1);
+        code.push_back(0);
+        push_op(shld::opcode::MOVE_RESULT_32);
+        code.push_back(7);
+        push_op(shld::opcode::ADD_I32);
+        code.push_back(6);
+        code.push_back(6);
+        code.push_back(7);
+
+        // Adjacent L_slow: NEW_ARRAY (right after INVOKE_SUPER), ARRAY_LEN
+        push_op(shld::opcode::CONST_32);
+        code.push_back(7);
+        push_i32_le(code, 5);
+        push_op(shld::opcode::NEW_ARRAY);
+        code.push_back(8);  // dst array
+        code.push_back(7);  // len = 5
+        push_u32_le(code, 2);  // type 2: [I
+        push_op(shld::opcode::ARRAY_LEN);
+        code.push_back(7);
+        code.push_back(8);
+        push_op(shld::opcode::ADD_I32);
+        code.push_back(6);
+        code.push_back(6);
+        code.push_back(7);
+
+        // Adjacent L_slow: MONITOR_ENTER / MONITOR_EXIT
+        push_op(shld::opcode::MONITOR_ENTER);
+        code.push_back(0);
+        push_op(shld::opcode::MONITOR_EXIT);
+        code.push_back(0);
+
+        push_op(shld::opcode::RETURN_32);
+        code.push_back(6);
+
+        auto prog = make_single_method_program(9, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t widget_ty = pool.type("Lx/Widget;", "x/Widget");
+        const std::uint32_t iface_ty = pool.type("Lx/Iface;", "x/Iface");
+        pool.type("[I", "[I");  // type 2
+        pool.field(widget_ty, "f", "I", 0x0000, shld::value_kind::INT);
+        pool.field(widget_ty, "s", "I", 0x0008, shld::value_kind::INT);
+        pool.method(widget_ty, "<init>", "()V", 0, shld::value_kind::VOID, {});
+        pool.method(widget_ty, "virt", "()I", 0, shld::value_kind::INT, {});
+        pool.method(iface_ty, "iface", "()I", 0, shld::value_kind::INT, {});
+        pool.method(widget_ty, "stat", "()I", 0x0008, shld::value_kind::INT, {});
+        pool.method(widget_ty, "sup", "()I", 0, shld::value_kind::INT, {});
+        pool.finish();
+
+        if (shift != 0) {
+            for (std::size_t i = 0; i < 256; ++i) {
+                prog.isa.decode_table[(i + shift) & 0xffu] =
+                    static_cast<std::uint8_t>(i);
+            }
+            for (const std::size_t pos : opcode_positions) {
+                prog.methods.code_blob[pos] = static_cast<std::uint8_t>(
+                    (prog.methods.code_blob[pos] + shift) & 0xffu);
+            }
+        }
+
+        CHECK(shield::container::verify_vmp_method(
+                  prog.isa, prog.pools, prog.methods,
+                  prog.methods.methods[0]) == shield::Status::kOk);
+        CHECK(prog.methods.methods[0].verified);
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        // 7 (iget) + 13 (sget) + 10 (virt) + 20 (iface) + 30 (stat) + 40 (super) + 5 (array_len) = 125
+        CHECK(res.i32_value == 125);
+        CHECK(s_inst_field == 7);
+        CHECK(s_static_field == 13);
+        CHECK(s_init_calls == 1);
+        CHECK(s_new_obj_calls == 1);
+        CHECK(s_virt_calls == 2);
+        CHECK(s_static_calls == 1);
+        CHECK(s_super_calls == 1);
+        CHECK(s_mon_enter == 1);
+        CHECK(s_mon_exit == 1);
+    }
+    return 0;
+}
+
+int test_frame_ref_slot_lazy_bump_and_recycling() {
+    shield::testing::MockJniHarness jni;
+    static int alloc_count = 0;
+    static int mon_enter = 0;
+    static int mon_exit = 0;
+    alloc_count = 0;
+    mon_enter = 0;
+    mon_exit = 0;
+
+    jni.jni_table.CallStaticObjectMethodA =
+        [](JNIEnv* env, jclass clazz, jmethodID, const jvalue*) -> jobject {
+        ++alloc_count;
+        return env->AllocObject(clazz);
+    };
+    jni.jni_table.MonitorEnter = [](JNIEnv*, jobject) -> jint {
+        ++mon_enter;
+        return 0;
+    };
+    jni.jni_table.MonitorExit = [](JNIEnv*, jobject) -> jint {
+        ++mon_exit;
+        return 0;
+    };
+
+    // Method 0: loop 64 iterations allocating non-borrowed local refs,
+    // aliasing with MOVE_OBJ (pin/unpin), overwriting registers (free_head
+    // recycling), and entering/exiting monitors; then call Method 1 which
+    // throws an object exception (exercising detach_slot() recycling) and
+    // catch it inside Method 0.
+    DispatchFixture fx;
+    const std::uint32_t box_ty = fx.add_type("Lx/Box;");
+    const std::uint32_t exc_ty = fx.add_type("Ljava/lang/RuntimeException;");
+    fx.add_slice(1, false, {});  // slice 0 -> method 1 (thrower)
+    fx.add_pool_method(box_ty, "make", "()Ljava/lang/Object;", 0x0008, 0);
+    fx.prog.pools.methods.back().ret_kind = shld::value_kind::OBJ;
+    fx.add_pool_method(box_ty, "thrower", "()I", 0x0001, 1);
+
+    std::vector<std::uint8_t> code;
+    // v0 = 0 (counter), v1 = 64 (limit)
+    push_const32(code, 0, 0);
+    push_const32(code, 1, 64);
+    const std::size_t loop_pc = code.size();
+    // v2 = Box.make()
+    code.push_back(shld::opcode::INVOKE_STATIC);
+    push_u32_le(code, 0);
+    code.push_back(0);
+    code.push_back(shld::opcode::MOVE_RESULT_OBJ);
+    code.push_back(2);
+    // v3 = v2 (bump pin_count on shared slot)
+    code.push_back(shld::opcode::MOVE_OBJ);
+    code.push_back(3);
+    code.push_back(2);
+    // Monitor enter/exit on aliased slot
+    code.push_back(shld::opcode::MONITOR_ENTER);
+    code.push_back(3);
+    code.push_back(shld::opcode::MONITOR_EXIT);
+    code.push_back(3);
+    // v2 = Box.make() (unpin old v2, acquire recycled/bumped slot)
+    code.push_back(shld::opcode::INVOKE_STATIC);
+    push_u32_le(code, 0);
+    code.push_back(0);
+    code.push_back(shld::opcode::MOVE_RESULT_OBJ);
+    code.push_back(2);
+    // v3 = null (unpin last alias -> returns first slot to free_head)
+    code.push_back(shld::opcode::CONST_NULL);
+    code.push_back(3);
+    // v0 = v0 + 1; if (v0 < v1) goto loop_pc
+    push_const32(code, 4, 1);
+    code.push_back(shld::opcode::ADD_I32);
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(4);
+    const std::size_t br_pc = code.size();
+    code.push_back(shld::opcode::IF_I32);
+    code.push_back(0);
+    code.push_back(1);
+    code.push_back(shld::branch_condition::LT);
+    push_i32_le(code, static_cast<std::int32_t>(loop_pc) -
+                          static_cast<std::int32_t>(br_pc));
+
+    // Try calling thrower() to exercise detach_slot() on cross-frame exception
+    const std::uint32_t try_start = static_cast<std::uint32_t>(code.size());
+    code.push_back(shld::opcode::INVOKE_STATIC);
+    push_u32_le(code, 1);
+    code.push_back(0);
+    const std::uint32_t try_end = static_cast<std::uint32_t>(code.size());
+    push_const32(code, 0, -1);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+
+    const std::uint32_t handler_pc = static_cast<std::uint32_t>(code.size());
+    code.push_back(shld::opcode::MOVE_EXC);
+    code.push_back(4);
+    code.push_back(shld::opcode::CONST_NULL);
+    code.push_back(4);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+
+    shield::container::TryEntry try_entry;
+    try_entry.start_pc = try_start;
+    try_entry.end_pc = try_end;
+    try_entry.handler_pc = handler_pc;
+    try_entry.catch_type_idx = exc_ty;
+    fx.add_method(5, 0, 0x0001, box_ty, code, {try_entry});
+
+    // Method 1: new RuntimeException; throw
+    std::vector<std::uint8_t> throw_code;
+    throw_code.push_back(shld::opcode::NEW_INSTANCE);
+    throw_code.push_back(0);
+    push_u32_le(throw_code, exc_ty);
+    throw_code.push_back(shld::opcode::THROW);
+    throw_code.push_back(0);
+    fx.add_method(1, 0, 0x0001, box_ty, throw_code, {});
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(fx.prog, 0, nullptr, 0, res, &jni.env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 64);
+    CHECK(alloc_count == 128);
+    CHECK(mon_enter == 64);
+    CHECK(mon_exit == 64);
+    CHECK(jni.state.last_thrown == nullptr);
+    return 0;
+}
+
+int test_local_resolve_invalidated_by_nested_clear() {
+    shield::testing::MockJniHarness jni;
+    JNIEnv* env = &jni.env;
+    shield::runtime::clear_resolution_cache(env);
+
+    static int find_calls = 0;
+    static JNIEnv* active_env = nullptr;
+    find_calls = 0;
+    active_env = env;
+
+    static auto orig_find_class = jni.jni_table.FindClass;
+    jni.jni_table.FindClass = [](JNIEnv* e, const char* name) -> jclass {
+        if (name != nullptr && std::strcmp(name, "x/NestedClear") == 0) {
+            ++find_calls;
+            // Simulate <clinit> or nested call clearing the resolution cache
+            // mid-miss before local_resolve() writes the resolved entry.
+            if (find_calls == 1 && active_env != nullptr) {
+                shield::runtime::clear_resolution_cache(active_env);
+            }
+        }
+        return orig_find_class(e, name);
+    };
+
+    std::vector<std::uint8_t> code;
+    code.push_back(shld::opcode::CONST_CLASS);
+    code.push_back(0);
+    push_u32_le(code, 0);
+    push_const32(code, 1, 77);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(1);
+
+    auto prog = make_single_method_program(2, 0, code, false);
+    prog.program_id = 0xCAFE1001ull;
+    PoolBuilder pool(prog);
+    pool.type("Lx/NestedClear;", "x/NestedClear");
+    pool.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(prog, 0, nullptr, 0, res, env) == shield::Status::kOk);
+    CHECK(res.i32_value == 77);
+    const int calls_after_first = find_calls;
+    CHECK(calls_after_first >= 1);
+
+    // Next call with no intervening clear should hit the refreshed (epoch, loader_gen).
+    CHECK(interp.execute(prog, 0, nullptr, 0, res, env) == shield::Status::kOk);
+    CHECK(res.i32_value == 77);
+    CHECK(find_calls == calls_after_first);
+
+    // A subsequent explicit clear must invalidate the cached entry and re-resolve.
+    shield::runtime::clear_resolution_cache(env);
+    CHECK(interp.execute(prog, 0, nullptr, 0, res, env) == shield::Status::kOk);
+    CHECK(res.i32_value == 77);
+    CHECK(find_calls > calls_after_first);
+
+    shield::runtime::clear_resolution_cache(env);
+    return 0;
+}
+
+int test_stack_overflow_does_not_poison_tls_cache() {
+    shield::testing::MockJniHarness jni;
+    JNIEnv* env = &jni.env;
+    shield::runtime::clear_resolution_cache(env);
+
+    static int find_calls = 0;
+    find_calls = 0;
+    static auto orig_find_class = jni.jni_table.FindClass;
+    jni.jni_table.FindClass = [](JNIEnv* e, const char* name) -> jclass {
+        if (name != nullptr && std::strcmp(name, "x/AfterSoe") == 0) {
+            ++find_calls;
+        }
+        return orig_find_class(e, name);
+    };
+    jni.jni_table.GetStaticIntField = [](JNIEnv*, jclass, jfieldID) -> jint {
+        return 42;
+    };
+
+    DispatchFixture fx;
+    fx.prog.program_id = 0xCAFE2002ull;
+    const std::uint32_t base = fx.add_type("Lx/Base;");
+    const std::uint32_t after_soe = fx.add_type("Lx/AfterSoe;");
+    const std::uint32_t soe = fx.add_type("Ljava/lang/StackOverflowError;");
+    fx.add_slice(0, false, {});
+    fx.add_pool_method(base, "recurse", "()I", 0x0001, 1);
+
+    shield::container::PoolFieldEntry sf;
+    sf.owner_type_idx = after_soe;
+    sf.name_str_idx = fx.add_string("val");
+    sf.desc_str_idx = fx.add_string("I");
+    sf.flags = 0x0008;
+    sf.value_kind = shld::value_kind::INT;
+    fx.prog.pools.fields.push_back(sf);
+
+    std::vector<std::uint8_t> code;
+    code.push_back(shld::opcode::INVOKE_STATIC);
+    push_u32_le(code, 0);
+    code.push_back(0);
+    code.push_back(shld::opcode::MOVE_RESULT_32);
+    code.push_back(0);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+
+    const std::uint32_t handler_pc = static_cast<std::uint32_t>(code.size());
+    code.push_back(shld::opcode::MOVE_EXC);
+    code.push_back(1);
+    code.push_back(shld::opcode::CONST_CLASS);
+    code.push_back(2);
+    push_u32_le(code, after_soe);
+    code.push_back(shld::opcode::SGET);
+    code.push_back(0);
+    push_u32_le(code, 0);
+    code.push_back(shld::value_kind::INT);
+    code.push_back(shld::opcode::RETURN_32);
+    code.push_back(0);
+
+    shield::container::TryEntry try_entry;
+    try_entry.start_pc = 0;
+    try_entry.end_pc = 6;
+    try_entry.handler_pc = handler_pc;
+    try_entry.catch_type_idx = soe;
+    fx.add_method(3, 0, 0x0001, base, code, {try_entry});
+    fx.finish();
+
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+    CHECK(interp.execute(fx.prog, 0, nullptr, 0, res, env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 42);
+    CHECK(jni.state.last_thrown == nullptr);
+    const int calls_after_first = find_calls;
+    CHECK(calls_after_first >= 1);
+
+    // Follow-up execution must reuse the valid TLS cache entry rather than
+    // being poisoned by (0, 0) tokens left over from StackOverflowError.
+    CHECK(interp.execute(fx.prog, 0, nullptr, 0, res, env) ==
+          shield::Status::kOk);
+    CHECK(res.i32_value == 42);
+    CHECK(find_calls == calls_after_first);
+
+    shield::runtime::clear_resolution_cache(env);
+    return 0;
+}
+
+int test_do_field_primitive_and_object_semantics() {
+    shield::testing::MockJniHarness jni;
+    JNIEnv* env = &jni.env;
+    shield::VmpInterpreter interp;
+    shield::ExecuteResult res;
+
+    static jint s_i = 0, s_si = 0;
+    static jlong s_l = 0, s_sl = 0;
+    static jfloat s_f = 0.0f, s_sf = 0.0f;
+    static jdouble s_d = 0.0, s_sd = 0.0;
+    static jboolean s_z = 0, s_sz = 0;
+    static jobject s_obj = nullptr, s_sobj = nullptr;
+    static int exc_checks = 0;
+    static bool throw_on_obj_get = false;
+
+    static auto orig_exc_check = jni.jni_table.ExceptionCheck;
+    jni.jni_table.ExceptionCheck = [](JNIEnv* e) -> jboolean {
+        ++exc_checks;
+        return orig_exc_check(e);
+    };
+    jni.jni_table.SetIntField = [](JNIEnv*, jobject, jfieldID, jint v) { s_i = v; };
+    jni.jni_table.GetIntField = [](JNIEnv*, jobject, jfieldID) -> jint { return s_i; };
+    jni.jni_table.SetStaticIntField = [](JNIEnv*, jclass, jfieldID, jint v) { s_si = v; };
+    jni.jni_table.GetStaticIntField = [](JNIEnv*, jclass, jfieldID) -> jint { return s_si; };
+    jni.jni_table.SetLongField = [](JNIEnv*, jobject, jfieldID, jlong v) { s_l = v; };
+    jni.jni_table.GetLongField = [](JNIEnv*, jobject, jfieldID) -> jlong { return s_l; };
+    jni.jni_table.SetStaticLongField = [](JNIEnv*, jclass, jfieldID, jlong v) { s_sl = v; };
+    jni.jni_table.GetStaticLongField = [](JNIEnv*, jclass, jfieldID) -> jlong { return s_sl; };
+    jni.jni_table.SetFloatField = [](JNIEnv*, jobject, jfieldID, jfloat v) { s_f = v; };
+    jni.jni_table.GetFloatField = [](JNIEnv*, jobject, jfieldID) -> jfloat { return s_f; };
+    jni.jni_table.SetStaticFloatField = [](JNIEnv*, jclass, jfieldID, jfloat v) { s_sf = v; };
+    jni.jni_table.GetStaticFloatField = [](JNIEnv*, jclass, jfieldID) -> jfloat { return s_sf; };
+    jni.jni_table.SetDoubleField = [](JNIEnv*, jobject, jfieldID, jdouble v) { s_d = v; };
+    jni.jni_table.GetDoubleField = [](JNIEnv*, jobject, jfieldID) -> jdouble { return s_d; };
+    jni.jni_table.SetStaticDoubleField = [](JNIEnv*, jclass, jfieldID, jdouble v) { s_sd = v; };
+    jni.jni_table.GetStaticDoubleField = [](JNIEnv*, jclass, jfieldID) -> jdouble { return s_sd; };
+    jni.jni_table.SetBooleanField = [](JNIEnv*, jobject, jfieldID, jboolean v) { s_z = v; };
+    jni.jni_table.GetBooleanField = [](JNIEnv*, jobject, jfieldID) -> jboolean { return s_z; };
+    jni.jni_table.SetStaticBooleanField = [](JNIEnv*, jclass, jfieldID, jboolean v) { s_sz = v; };
+    jni.jni_table.GetStaticBooleanField = [](JNIEnv*, jclass, jfieldID) -> jboolean { return s_sz; };
+    jni.jni_table.SetObjectField = [](JNIEnv*, jobject, jfieldID, jobject v) { s_obj = v; };
+    jni.jni_table.GetObjectField = [](JNIEnv* e, jobject, jfieldID) -> jobject {
+        if (throw_on_obj_get) {
+            e->ThrowNew(e->FindClass("java/lang/IllegalStateException"), "boom");
+            return nullptr;
+        }
+        return s_obj;
+    };
+    jni.jni_table.SetStaticObjectField = [](JNIEnv*, jclass, jfieldID, jobject v) { s_sobj = v; };
+    jni.jni_table.GetStaticObjectField = [](JNIEnv* e, jclass, jfieldID) -> jobject {
+        if (throw_on_obj_get) {
+            e->ThrowNew(e->FindClass("java/lang/IllegalStateException"), "sboom");
+            return nullptr;
+        }
+        return s_sobj;
+    };
+
+    // Part A: Primitive IPUT/IGET/SPUT/SGET (int/long/float/double/boolean)
+    {
+        std::vector<std::uint8_t> code;
+        // v0 = new x/Fields
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(0);
+        push_u32_le(code, 0);
+        // int: v1 = -123
+        push_const32(code, 1, -123);
+        code.push_back(shld::opcode::IPUT); code.push_back(1); code.push_back(0);
+        push_u32_le(code, 0); code.push_back(shld::value_kind::INT);
+        code.push_back(shld::opcode::IGET); code.push_back(2); code.push_back(0);
+        push_u32_le(code, 0); code.push_back(shld::value_kind::INT);
+        code.push_back(shld::opcode::SPUT); code.push_back(2);
+        push_u32_le(code, 1); code.push_back(shld::value_kind::INT);
+        code.push_back(shld::opcode::SGET); code.push_back(2);
+        push_u32_le(code, 1); code.push_back(shld::value_kind::INT);
+
+        // long: 0x0102030405060708
+        code.push_back(shld::opcode::CONST_64); code.push_back(3);
+        push_u32_le(code, 0x05060708u);
+        push_u32_le(code, 0x01020304u);
+        code.push_back(shld::opcode::IPUT); code.push_back(3); code.push_back(0);
+        push_u32_le(code, 2); code.push_back(shld::value_kind::LONG);
+        code.push_back(shld::opcode::IGET); code.push_back(4); code.push_back(0);
+        push_u32_le(code, 2); code.push_back(shld::value_kind::LONG);
+        code.push_back(shld::opcode::SPUT); code.push_back(4);
+        push_u32_le(code, 3); code.push_back(shld::value_kind::LONG);
+        code.push_back(shld::opcode::SGET); code.push_back(4);
+        push_u32_le(code, 3); code.push_back(shld::value_kind::LONG);
+
+        // float: 3.5f (0x40600000)
+        push_const32(code, 5, 0x40600000);
+        code.push_back(shld::opcode::IPUT); code.push_back(5); code.push_back(0);
+        push_u32_le(code, 4); code.push_back(shld::value_kind::FLOAT);
+        code.push_back(shld::opcode::IGET); code.push_back(5); code.push_back(0);
+        push_u32_le(code, 4); code.push_back(shld::value_kind::FLOAT);
+        code.push_back(shld::opcode::SPUT); code.push_back(5);
+        push_u32_le(code, 5); code.push_back(shld::value_kind::FLOAT);
+        code.push_back(shld::opcode::SGET); code.push_back(5);
+        push_u32_le(code, 5); code.push_back(shld::value_kind::FLOAT);
+
+        // double: 2.5 (0x4004000000000000)
+        code.push_back(shld::opcode::CONST_64); code.push_back(6);
+        push_u32_le(code, 0x00000000u);
+        push_u32_le(code, 0x40040000u);
+        code.push_back(shld::opcode::IPUT); code.push_back(6); code.push_back(0);
+        push_u32_le(code, 6); code.push_back(shld::value_kind::DOUBLE);
+        code.push_back(shld::opcode::IGET); code.push_back(6); code.push_back(0);
+        push_u32_le(code, 6); code.push_back(shld::value_kind::DOUBLE);
+        code.push_back(shld::opcode::SPUT); code.push_back(6);
+        push_u32_le(code, 7); code.push_back(shld::value_kind::DOUBLE);
+        code.push_back(shld::opcode::SGET); code.push_back(6);
+        push_u32_le(code, 7); code.push_back(shld::value_kind::DOUBLE);
+
+        // boolean: 0x123 -> normalized to 1
+        push_const32(code, 7, 0x123);
+        code.push_back(shld::opcode::IPUT); code.push_back(7); code.push_back(0);
+        push_u32_le(code, 8); code.push_back(shld::value_kind::BOOL);
+        code.push_back(shld::opcode::IGET); code.push_back(7); code.push_back(0);
+        push_u32_le(code, 8); code.push_back(shld::value_kind::BOOL);
+        code.push_back(shld::opcode::SPUT); code.push_back(7);
+        push_u32_le(code, 9); code.push_back(shld::value_kind::BOOL);
+        code.push_back(shld::opcode::SGET); code.push_back(7);
+        push_u32_le(code, 9); code.push_back(shld::value_kind::BOOL);
+
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(2);
+
+        auto prog = make_single_method_program(8, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t ty = pool.type("Lx/Fields;", "x/Fields");
+        pool.field(ty, "i", "I", 0, shld::value_kind::INT);
+        pool.field(ty, "si", "I", 0x0008, shld::value_kind::INT);
+        pool.field(ty, "l", "J", 0, shld::value_kind::LONG);
+        pool.field(ty, "sl", "J", 0x0008, shld::value_kind::LONG);
+        pool.field(ty, "f", "F", 0, shld::value_kind::FLOAT);
+        pool.field(ty, "sf", "F", 0x0008, shld::value_kind::FLOAT);
+        pool.field(ty, "d", "D", 0, shld::value_kind::DOUBLE);
+        pool.field(ty, "sd", "D", 0x0008, shld::value_kind::DOUBLE);
+        pool.field(ty, "z", "Z", 0, shld::value_kind::BOOL);
+        pool.field(ty, "sz", "Z", 0x0008, shld::value_kind::BOOL);
+        pool.finish();
+
+        // Warm resolution cache so only field ops run during measurement
+        exc_checks = 0;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == -123);
+        CHECK(s_i == -123 && s_si == -123);
+        CHECK(s_l == 0x0102030405060708LL && s_sl == 0x0102030405060708LL);
+        CHECK(s_f == 3.5f && s_sf == 3.5f);
+        CHECK(s_d == 2.5 && s_sd == 2.5);
+        CHECK(s_z == 1 && s_sz == 1);
+    }
+
+    // Part B: Object field IPUT/IGET/SPUT/SGET + null-receiver NPE + pending exception
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::NEW_INSTANCE);
+        code.push_back(0);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::CONST_STR);
+        code.push_back(1);
+        push_u32_le(code, 0);
+        code.push_back(shld::opcode::IPUT); code.push_back(1); code.push_back(0);
+        push_u32_le(code, 0); code.push_back(shld::value_kind::OBJ);
+        code.push_back(shld::opcode::IGET); code.push_back(2); code.push_back(0);
+        push_u32_le(code, 0); code.push_back(shld::value_kind::OBJ);
+        code.push_back(shld::opcode::SPUT); code.push_back(2);
+        push_u32_le(code, 1); code.push_back(shld::value_kind::OBJ);
+        code.push_back(shld::opcode::SGET); code.push_back(3);
+        push_u32_le(code, 1); code.push_back(shld::value_kind::OBJ);
+        push_const32(code, 4, 1);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(4);
+
+        auto prog = make_single_method_program(5, 0, code, false);
+        PoolBuilder pool(prog);
+        pool.string("val");
+        const std::uint32_t ty = pool.type("Lx/ObjFields;", "x/ObjFields");
+        pool.field(ty, "o", "Ljava/lang/Object;", 0, shld::value_kind::OBJ);
+        pool.field(ty, "so", "Ljava/lang/Object;", 0x0008, shld::value_kind::OBJ);
+        pool.finish();
+
+        throw_on_obj_get = false;
+        exc_checks = 0;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 1);
+        CHECK(s_obj != nullptr && s_sobj != nullptr);
+        CHECK(exc_checks >= 4);
+
+        // Pending exception on object IGET must propagate
+        throw_on_obj_get = true;
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, env) ==
+              shield::Status::kJniException);
+        CHECK(jni.state.last_thrown != nullptr);
+        env->ExceptionClear();
+        throw_on_obj_get = false;
+    }
+
+    // Part C: Null-receiver NPE on object IGET
+    {
+        std::vector<std::uint8_t> code;
+        code.push_back(shld::opcode::CONST_NULL);
+        code.push_back(0);
+        code.push_back(shld::opcode::IGET); code.push_back(1); code.push_back(0);
+        push_u32_le(code, 0); code.push_back(shld::value_kind::OBJ);
+        code.push_back(shld::opcode::RETURN_32);
+        code.push_back(1);
+
+        auto prog = make_single_method_program(2, 0, code, false);
+        PoolBuilder pool(prog);
+        const std::uint32_t ty = pool.type("Lx/ObjFields;", "x/ObjFields");
+        pool.field(ty, "o", "Ljava/lang/Object;", 0, shld::value_kind::OBJ);
+        pool.finish();
+
+        CHECK(interp.execute(prog, 0, nullptr, 0, res, env) ==
+              shield::Status::kJniException);
+        CHECK(jni.state.last_thrown != nullptr);
+        env->ExceptionClear();
+    }
+
+    return 0;
+}
+
 int main() {
     if (test_frame_arena_stability_and_ref_slots() != 0) {
         return 1;
@@ -4355,6 +5097,21 @@ int main() {
         return 1;
     }
     if (test_verified_object_opcodes_dispatch_correctly() != 0) {
+        return 1;
+    }
+    if (test_verified_promoted_and_adjacent_slow_opcodes() != 0) {
+        return 1;
+    }
+    if (test_frame_ref_slot_lazy_bump_and_recycling() != 0) {
+        return 1;
+    }
+    if (test_local_resolve_invalidated_by_nested_clear() != 0) {
+        return 1;
+    }
+    if (test_stack_overflow_does_not_poison_tls_cache() != 0) {
+        return 1;
+    }
+    if (test_do_field_primitive_and_object_semantics() != 0) {
         return 1;
     }
 #if SHIELD_PROFILE_HOT
