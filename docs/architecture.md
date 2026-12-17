@@ -153,7 +153,7 @@ Nonce 与密钥派生约定：
   VMP 程序（无虚拟化方法时容器只有抽取段，程序为空表）；
   Java 侧把解密 DEX 合并进应用 `ClassLoader` 的 `dexElements`
   （原有元素顺序不变，抽取元素追加在后）。API 26+ 用
-  `InMemoryDexClassLoader`（直接缓冲区，明文不落盘）；API
+  `InMemoryDexClassLoader`（直接缓冲区，明文不落盘：API 26 仅支持单参 `(ByteBuffer, ClassLoader)` 按缓冲区逐个装载后按序合并 `dexElements`，API 27–28 用 `(ByteBuffer[], ClassLoader)`，API 29+ 用 `(ByteBuffer[], String, ClassLoader)`）；API
   24/25 回退为写入私有 code cache（只读）后 `DexClassLoader`
   装载，明文 DEX 在该版本段会落盘。`dexElements` 合并依赖
   `BaseDexClassLoader.pathList` 反射（灰名单隐藏 API），未来

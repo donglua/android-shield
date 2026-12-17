@@ -12,7 +12,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Array;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -64,7 +63,7 @@ final class NativeBridge {
         }
         try {
             String librarySearchPath = buildLibrarySearchPath(aInfo, apkPath, parent);
-            ClassLoader loader = createInMemoryDexClassLoader(buffers, parent, librarySearchPath);
+            ClassLoader loader = createInMemoryDexClassLoaders(buffers, parent, librarySearchPath)[0];
             nativeSetAppClassLoader(loader);
             mounted = true;
             mountedLoader = loader;
@@ -101,10 +100,13 @@ final class NativeBridge {
         }
         try {
             if (Build.VERSION.SDK_INT >= 26) {
-                // API 26-28: keep the two-arg constructor; dexElements are
-                // merged into appLoader, which already carries native paths.
-                ClassLoader extractedLoader = createInMemoryDexClassLoader(buffers, appLoader, null);
-                mergeDexElements(appLoader, extractedLoader);
+                // API 26 uses (ByteBuffer, ClassLoader) per buffer; API 27-28
+                // uses (ByteBuffer[], ClassLoader). Extracted dexElements are
+                // merged in ascending DEX order into appLoader, which already
+                // carries native library search paths.
+                ClassLoader[] extractedLoaders =
+                        createInMemoryDexClassLoaders(buffers, appLoader, null);
+                mergeDexElements(appLoader, extractedLoaders);
                 nativeSetAppClassLoader(appLoader);
                 mounted = true;
                 mountedLoader = appLoader;
@@ -123,7 +125,7 @@ final class NativeBridge {
             File optDir = new File(context.getCodeCacheDir(), "shield-dex");
             ClassLoader fallbackLoader = new DexClassLoader(
                     joinedDexPath, optDir.getAbsolutePath(), null, appLoader);
-            mergeDexElements(appLoader, fallbackLoader);
+            mergeDexElements(appLoader, new ClassLoader[]{fallbackLoader});
             nativeSetAppClassLoader(appLoader);
             mounted = true;
             mountedLoader = appLoader;
@@ -135,22 +137,12 @@ final class NativeBridge {
         }
     }
 
-    private static ClassLoader createInMemoryDexClassLoader(
+    private static ClassLoader[] createInMemoryDexClassLoaders(
             ByteBuffer[] buffers, ClassLoader parent, String librarySearchPath)
             throws Exception {
         Class<?> loaderClass = Class.forName("dalvik.system.InMemoryDexClassLoader");
-        if (Build.VERSION.SDK_INT >= 29 && librarySearchPath != null) {
-            try {
-                Constructor<?> constructor = loaderClass.getConstructor(
-                        ByteBuffer[].class, String.class, ClassLoader.class);
-                return (ClassLoader) constructor.newInstance(buffers, librarySearchPath, parent);
-            } catch (NoSuchMethodException ignored) {
-                // Fall through to the two-arg constructor below.
-            }
-        }
-        Constructor<?> constructor =
-                loaderClass.getConstructor(ByteBuffer[].class, ClassLoader.class);
-        return (ClassLoader) constructor.newInstance(buffers, parent);
+        return InMemoryDexLoaderHelper.createLoaders(
+                loaderClass, Build.VERSION.SDK_INT, buffers, parent, librarySearchPath);
     }
 
     /**
@@ -303,27 +295,40 @@ final class NativeBridge {
         }
     }
 
-    private static void mergeDexElements(ClassLoader appLoader, ClassLoader extractedLoader)
+    private static void mergeDexElements(ClassLoader appLoader, ClassLoader[] extractedLoaders)
             throws Exception {
         Field pathListField = Class.forName("dalvik.system.BaseDexClassLoader")
                 .getDeclaredField("pathList");
         pathListField.setAccessible(true);
         Object appPathList = pathListField.get(appLoader);
-        Object extractedPathList = pathListField.get(extractedLoader);
-        if (appPathList == null || extractedPathList == null) {
+        if (appPathList == null) {
             throw new IllegalStateException("shield: class loader has no dex path list");
         }
         Field dexElementsField = appPathList.getClass().getDeclaredField("dexElements");
         dexElementsField.setAccessible(true);
         Object appElements = dexElementsField.get(appPathList);
-        Object extractedElements = dexElementsField.get(extractedPathList);
         int appCount = Array.getLength(appElements);
-        int extractedCount = Array.getLength(extractedElements);
+        Object[] extractedArrays = new Object[extractedLoaders.length];
+        int totalExtracted = 0;
+        for (int i = 0; i < extractedLoaders.length; i++) {
+            Object extractedPathList = pathListField.get(extractedLoaders[i]);
+            if (extractedPathList == null) {
+                throw new IllegalStateException("shield: class loader has no dex path list");
+            }
+            Object elems = dexElementsField.get(extractedPathList);
+            extractedArrays[i] = elems;
+            totalExtracted += Array.getLength(elems);
+        }
         Object merged = Array.newInstance(
                 appElements.getClass().getComponentType(),
-                appCount + extractedCount);
+                appCount + totalExtracted);
         System.arraycopy(appElements, 0, merged, 0, appCount);
-        System.arraycopy(extractedElements, 0, merged, appCount, extractedCount);
+        int offset = appCount;
+        for (Object elems : extractedArrays) {
+            int count = Array.getLength(elems);
+            System.arraycopy(elems, 0, merged, offset, count);
+            offset += count;
+        }
         dexElementsField.set(appPathList, merged);
     }
 

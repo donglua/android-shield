@@ -22,7 +22,9 @@ the sole `classes.dex`, and rewrites `appComponentFactory` and
 `application@name` in `AndroidManifest.xml` (preserving the
 original names in `<meta-data>`). `NativeBridge` invokes
 `libshield.so` to decrypt and mount the extracted DEX files via
-`InMemoryDexClassLoader` (API 26+) or `PathClassLoader` /
+`InMemoryDexClassLoader` (API 26 `(ByteBuffer, ClassLoader)` per buffer,
+API 27–28 `(ByteBuffer[], ClassLoader)`, API 29+ `(ByteBuffer[], String, ClassLoader)`)
+or `PathClassLoader` /
 `DexClassLoader` (API 24–25). `com.shield.rt.ShieldProvider` is
 retained only for deprecated `--dex-entry-mode provider` opt-in.
 
@@ -31,6 +33,7 @@ Source layout:
 ```text
 runtime-bridge/
 └── src/main/java/com/shield/rt/
+    ├── InMemoryDexLoaderHelper.java
     ├── NativeBridge.java
     ├── StubAppComponentFactory.java
     ├── StubApplication.java

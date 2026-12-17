@@ -14,7 +14,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Array;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -102,10 +101,10 @@ public final class ShieldProvider extends ContentProvider {
                     "shield: application class loader is unavailable");
         }
         try {
-            ClassLoader extractedLoader = Build.VERSION.SDK_INT >= 26
-                    ? inMemoryLoader(dexes, appLoader)
-                    : fileLoader(context, dexes, appLoader);
-            mergeDexElements(appLoader, extractedLoader);
+            ClassLoader[] extractedLoaders = Build.VERSION.SDK_INT >= 26
+                    ? inMemoryLoaders(dexes, appLoader)
+                    : new ClassLoader[]{fileLoader(context, dexes, appLoader)};
+            mergeDexElements(appLoader, extractedLoaders);
         } catch (IllegalStateException e) {
             throw e;
         } catch (Exception e) {
@@ -114,8 +113,12 @@ public final class ShieldProvider extends ContentProvider {
         }
     }
 
-    /** API 26+: in-memory DEX, no plaintext touches disk. */
-    private static ClassLoader inMemoryLoader(byte[][] dexes, ClassLoader parent)
+    /**
+     * API 26+: in-memory DEX, no plaintext touches disk. API 26 uses
+     * {@code (ByteBuffer, ClassLoader)} per buffer; API 27+ uses
+     * {@code (ByteBuffer[], ClassLoader)}.
+     */
+    private static ClassLoader[] inMemoryLoaders(byte[][] dexes, ClassLoader parent)
             throws Exception {
         ByteBuffer[] buffers = new ByteBuffer[dexes.length];
         for (int i = 0; i < dexes.length; i++) {
@@ -126,9 +129,8 @@ public final class ShieldProvider extends ContentProvider {
             buffers[i] = buffer;
         }
         Class<?> loaderClass = Class.forName("dalvik.system.InMemoryDexClassLoader");
-        Constructor<?> constructor =
-                loaderClass.getConstructor(ByteBuffer[].class, ClassLoader.class);
-        return (ClassLoader) constructor.newInstance(buffers, parent);
+        return InMemoryDexLoaderHelper.createLoaders(
+                loaderClass, Build.VERSION.SDK_INT, buffers, parent, null);
     }
 
     /**
@@ -171,14 +173,13 @@ public final class ShieldProvider extends ContentProvider {
      * (primary DEX and bridge DEX keep precedence).
      */
     private static void mergeDexElements(ClassLoader appLoader,
-                                         ClassLoader extractedLoader)
+                                         ClassLoader[] extractedLoaders)
             throws Exception {
         Field pathListField = Class.forName("dalvik.system.BaseDexClassLoader")
                 .getDeclaredField("pathList");
         pathListField.setAccessible(true);
         Object appPathList = pathListField.get(appLoader);
-        Object extractedPathList = pathListField.get(extractedLoader);
-        if (appPathList == null || extractedPathList == null) {
+        if (appPathList == null) {
             throw new IllegalStateException(
                     "shield: class loader has no dex path list");
         }
@@ -186,14 +187,29 @@ public final class ShieldProvider extends ContentProvider {
                 appPathList.getClass().getDeclaredField("dexElements");
         dexElementsField.setAccessible(true);
         Object appElements = dexElementsField.get(appPathList);
-        Object extractedElements = dexElementsField.get(extractedPathList);
         int appCount = Array.getLength(appElements);
-        int extractedCount = Array.getLength(extractedElements);
+        Object[] extractedArrays = new Object[extractedLoaders.length];
+        int totalExtracted = 0;
+        for (int i = 0; i < extractedLoaders.length; i++) {
+            Object extractedPathList = pathListField.get(extractedLoaders[i]);
+            if (extractedPathList == null) {
+                throw new IllegalStateException(
+                        "shield: class loader has no dex path list");
+            }
+            Object elems = dexElementsField.get(extractedPathList);
+            extractedArrays[i] = elems;
+            totalExtracted += Array.getLength(elems);
+        }
         Object merged = Array.newInstance(
                 appElements.getClass().getComponentType(),
-                appCount + extractedCount);
+                appCount + totalExtracted);
         System.arraycopy(appElements, 0, merged, 0, appCount);
-        System.arraycopy(extractedElements, 0, merged, appCount, extractedCount);
+        int offset = appCount;
+        for (Object elems : extractedArrays) {
+            int count = Array.getLength(elems);
+            System.arraycopy(elems, 0, merged, offset, count);
+            offset += count;
+        }
         dexElementsField.set(appPathList, merged);
     }
 
