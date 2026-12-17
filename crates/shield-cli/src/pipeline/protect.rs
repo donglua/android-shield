@@ -726,10 +726,11 @@ impl<'a> ProtectContext<'a> {
                                 })
                                 .and_then(|()| {
                                     if config.skip_hot_ui {
-                                        check_hot_ui_method(
+                                        check_hot_ui_method_with_r8(
                                             &method.class_name,
                                             &method.method_name,
                                             &method.params,
+                                            options.r8_mapping,
                                         )
                                     } else {
                                         Ok(())
@@ -746,10 +747,27 @@ impl<'a> ProtectContext<'a> {
                                                     &method.return_type,
                                                 )
                                             });
+                                        let explicitly_included = explicitly_included
+                                            || options
+                                                .r8_mapping
+                                                .and_then(|m| m.original_class(&method.class_name))
+                                                .is_some_and(|orig_class| {
+                                                    explicit_includes.iter().any(|pat| {
+                                                        pat.matches(
+                                                            orig_class,
+                                                            &method.method_name,
+                                                            &method.params,
+                                                            &method.return_type,
+                                                        )
+                                                    })
+                                                });
                                         if explicitly_included {
                                             Ok(())
                                         } else {
-                                            check_third_party_library(&method.class_name)
+                                            check_third_party_library_with_r8(
+                                                &method.class_name,
+                                                options.r8_mapping,
+                                            )
                                         }
                                     } else {
                                         Ok(())

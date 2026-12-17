@@ -3132,6 +3132,9 @@ pub const THIRD_PARTY_PACKAGE_PREFIXES: &[&str] = &[
     "retrofit2.",
     "io.netty.",
     "org.jetbrains.",
+    "io.reactivex.",
+    "org.conscrypt.",
+    "com.google.common.",
 ];
 
 /// Return [`Err(SkipReason::ThirdPartyLibrary)`] when `class_descriptor`
@@ -3147,6 +3150,47 @@ pub fn check_third_party_library(class_descriptor: &str) -> Result<(), SkipReaso
     } else {
         Ok(())
     }
+}
+
+/// Same as [`check_third_party_library`], but resolves R8-obfuscated class
+/// names through `r8` when provided so shrunk OSS SDK classes (e.g.
+/// `a1b` -> `kotlinx.coroutines.DispatchedTask`) are still skipped.
+pub fn check_third_party_library_with_r8(
+    class_descriptor: &str,
+    r8: Option<&R8Mapping>,
+) -> Result<(), SkipReason> {
+    check_third_party_library(class_descriptor)?;
+    if let Some(orig) = r8.and_then(|m| m.original_class(class_descriptor)) {
+        check_third_party_library(orig)?;
+    }
+    Ok(())
+}
+
+/// Same as [`check_hot_ui_method`], but also resolves R8-obfuscated class,
+/// method, and parameter descriptor names through `r8` when provided.
+pub fn check_hot_ui_method_with_r8(
+    class_descriptor: &str,
+    method_name: &str,
+    proto_or_params: &str,
+    r8: Option<&R8Mapping>,
+) -> Result<(), SkipReason> {
+    check_hot_ui_method(class_descriptor, method_name, proto_or_params)?;
+    let Some(r8) = r8 else {
+        return Ok(());
+    };
+    let orig_class = r8.original_class(class_descriptor).unwrap_or(class_descriptor);
+    let translated_params = translate_params(proto_or_params, &|obf| {
+        r8.original_class(obf).map(str::to_string)
+    });
+    check_hot_ui_method(orig_class, method_name, &translated_params)?;
+    for orig_method in r8.original_methods(class_descriptor, method_name) {
+        check_hot_ui_method(
+            &orig_method.original_class,
+            &orig_method.original_name,
+            &orig_method.original_params,
+        )?;
+    }
+    Ok(())
 }
 
 /// §4.3 `UNSUPPORTED_DEX_FEATURE`: the DEX is skipped whole when a
@@ -4222,6 +4266,59 @@ com.example.Unrenamed -> com.example.Unrenamed:
         for cls in kept {
             assert_eq!(check_third_party_library(cls), Ok(()), "{cls}");
         }
+
+        // Newly added high-volume OSS SDK prefixes.
+        for cls in [
+            "Lio/reactivex/Observable;",
+            "Lorg/conscrypt/ConscryptEngine;",
+            "Lcom/google/common/collect/ImmutableList;",
+        ] {
+            assert_eq!(
+                check_third_party_library(cls),
+                Err(SkipReason::ThirdPartyLibrary),
+                "{cls}"
+            );
+        }
+    }
+
+    #[test]
+    fn r8_mapped_third_party_and_hot_ui_methods_are_skipped() {
+        let mapping = R8Mapping::parse(
+            "kotlinx.coroutines.DispatchedTask -> a1b:
+                 void run() -> run
+okio.RealBufferedSource -> c2d:
+                 long read(okio.Buffer,long) -> a
+com.example.ChartView -> cv1:
+                 void onDraw(android.graphics.Canvas) -> d
+com.example.RiskEngine -> re1:
+                 int score(int) -> s
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            check_third_party_library_with_r8("La1b;", Some(&mapping)),
+            Err(SkipReason::ThirdPartyLibrary)
+        );
+        assert_eq!(
+            check_third_party_library_with_r8("Lc2d;", Some(&mapping)),
+            Err(SkipReason::ThirdPartyLibrary)
+        );
+        assert_eq!(
+            check_third_party_library_with_r8("Lre1;", Some(&mapping)),
+            Ok(())
+        );
+        // Without mapping, raw obfuscated names cannot be matched.
+        assert_eq!(check_third_party_library_with_r8("La1b;", None), Ok(()));
+
+        assert_eq!(
+            check_hot_ui_method_with_r8("Lcv1;", "d", "(Landroid/graphics/Canvas;)", Some(&mapping)),
+            Err(SkipReason::HotUiMethod)
+        );
+        assert_eq!(
+            check_hot_ui_method_with_r8("Lre1;", "s", "(I)", Some(&mapping)),
+            Ok(())
+        );
     }
 
     #[test]
