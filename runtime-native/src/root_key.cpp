@@ -16,6 +16,9 @@ struct KeySlot {
 
 static_assert(sizeof(KeySlot) == kKeySlotSize, "KeySlot size mismatch");
 
+// Threat model: SHIELD_PRIVATE_PEPPER_HEX binds a release .so to its build/CI
+// environment and raises offline extraction effort; it is not an unextractable
+// secret against full disassembly of the binary.
 // Placed in .rodata; volatile forces runtime reads so the compiler cannot
 // constant-fold the unpatched sentinel before shield-cli patches the ELF.
 alignas(8) const volatile KeySlot kKeySlot = {
@@ -24,6 +27,27 @@ alignas(8) const volatile KeySlot kKeySlot = {
     {0},
     {0},
 };
+
+// Embed sentinel || first 8 bytes of SHA-256("SHLD_PFP_TAG_V1" || pepper_digest)
+// so shield-cli can fail fast on SHIELD_PRIVATE_PEPPER mismatches before
+// packaging. When SHIELD_PRIVATE_PEPPER_HEX is set directly without
+// SHIELD_PRIVATE_PEPPER_FP_BYTES, omit the marker to avoid emitting a false
+// zero-pepper tag.
+#if defined(SHIELD_PRIVATE_PEPPER_FP_BYTES)
+#define SHIELD_HAS_PEPPER_FP_MARKER 1
+alignas(8) const volatile std::uint8_t kPepperFpMarker[kPepperFpSize] = {
+    'S', 'H', 'L', 'D', '_', 'P', 'F', 'P', '_', 'V', '1', 0, 0, 0, 0, 0,
+    SHIELD_PRIVATE_PEPPER_FP_BYTES
+};
+#elif !defined(SHIELD_PRIVATE_PEPPER_HEX)
+#define SHIELD_HAS_PEPPER_FP_MARKER 1
+alignas(8) const volatile std::uint8_t kPepperFpMarker[kPepperFpSize] = {
+    'S', 'H', 'L', 'D', '_', 'P', 'F', 'P', '_', 'V', '1', 0, 0, 0, 0, 0,
+    0x2b, 0xd6, 0x46, 0x0f, 0x07, 0x63, 0x4d, 0x3d
+};
+#else
+#define SHIELD_HAS_PEPPER_FP_MARKER 0
+#endif
 
 std::uint8_t rotr8(std::uint8_t value, unsigned shift) noexcept {
     const unsigned s = shift & 7u;
@@ -94,6 +118,40 @@ std::array<std::uint8_t, 32> active_master_key() noexcept {
         return kFastModeRootKey;
     }
     return reconstruct_key_from_slot(buf, compile_time_pepper_digest());
+}
+
+std::array<std::uint8_t, 8> pepper_fingerprint(
+    const std::array<std::uint8_t, 32>& pepper_digest) noexcept {
+    static constexpr std::uint8_t kTagPrefix[15] = {
+        'S', 'H', 'L', 'D', '_', 'P', 'F', 'P', '_', 'T', 'A', 'G', '_', 'V', '1'
+    };
+    std::uint8_t material[sizeof(kTagPrefix) + 32];
+    std::memcpy(material, kTagPrefix, sizeof(kTagPrefix));
+    std::memcpy(material + sizeof(kTagPrefix), pepper_digest.data(), 32);
+    const auto digest = crypto::sha256(material, sizeof(material));
+    std::array<std::uint8_t, 8> out{};
+    std::memcpy(out.data(), digest.data(), out.size());
+    return out;
+}
+
+bool active_pepper_fingerprint(std::array<std::uint8_t, 8>& out) noexcept {
+#if SHIELD_HAS_PEPPER_FP_MARKER
+    const volatile std::uint8_t* raw = kPepperFpMarker;
+    std::uint8_t sentinel[16];
+    for (std::size_t i = 0; i < 16; ++i) {
+        sentinel[i] = raw[i];
+    }
+    if (std::memcmp(sentinel, kPepperFpSentinel.data(), 16) != 0) {
+        return false;
+    }
+    for (std::size_t i = 0; i < 8; ++i) {
+        out[i] = raw[16 + i];
+    }
+    return true;
+#else
+    (void)out;
+    return false;
+#endif
 }
 
 std::array<std::uint8_t, 32> derive_payload_key(

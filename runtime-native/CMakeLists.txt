@@ -13,6 +13,7 @@ option(SHIELD_DEBUG_LOGS "Enable debug logcat output in runtime-native" OFF)
 option(SHIELD_ANTI_DEBUG "Enable RASP anti-debug and anti-hook checks" ON)
 option(SHIELD_PROFILE_HOT "Enable opt-in VMP hot method Top-20 profiling" OFF)
 set(SHIELD_PRIVATE_PEPPER_HEX "" CACHE STRING "Optional 64-hex-char private pepper digest")
+set(SHIELD_PRIVATE_PEPPER_FP_BYTES "" CACHE STRING "Optional 8 comma-separated hex bytes for pepper fingerprint marker")
 
 add_library(shield_build_flags INTERFACE)
 target_compile_features(shield_build_flags INTERFACE cxx_std_17)
@@ -24,6 +25,11 @@ target_compile_definitions(shield_build_flags INTERFACE
 if(SHIELD_PRIVATE_PEPPER_HEX)
     target_compile_definitions(shield_build_flags INTERFACE
         SHIELD_PRIVATE_PEPPER_HEX="${SHIELD_PRIVATE_PEPPER_HEX}"
+    )
+endif()
+if(SHIELD_PRIVATE_PEPPER_FP_BYTES)
+    target_compile_definitions(shield_build_flags INTERFACE
+        SHIELD_PRIVATE_PEPPER_FP_BYTES=${SHIELD_PRIVATE_PEPPER_FP_BYTES}
     )
 endif()
 

@@ -16,6 +16,8 @@ namespace shield::prof {
 namespace {
 
 constexpr std::size_t kMaxBuckets = kHotProfilerCapacity;
+constexpr std::size_t kFilterWords = 1024;  // 65,536-bit (8 KB) bloom filter.
+constexpr std::size_t kFilterBits = kFilterWords * 64;
 constexpr std::uint64_t kDumpIntervalNs = 5ULL * 1000ULL * 1000ULL * 1000ULL;
 
 struct Bucket {
@@ -39,27 +41,75 @@ BucketTable& prof_buckets() noexcept {
     return buckets;
 }
 
+std::vector<std::size_t>& claimed_slots() noexcept {
+    static std::vector<std::size_t> slots;
+    return slots;
+}
+
+std::atomic<std::uint64_t> g_id_filter[kFilterWords]{};
+std::atomic<bool> g_table_full{false};
+std::atomic<std::uint64_t> g_dropped_samples{0};
 std::atomic<std::uint64_t> g_last_dump_ns{0};
-std::uint64_t g_dropped_samples = 0;  // guarded by prof_mutex()
+
+std::size_t filter_bit_a(std::uint32_t id) noexcept {
+    return (static_cast<std::size_t>(id) * 2654435761u) & (kFilterBits - 1);
+}
+
+std::size_t filter_bit_b(std::uint32_t id) noexcept {
+    std::uint32_t h = id ^ (id >> 16);
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    return static_cast<std::size_t>(h) & (kFilterBits - 1);
+}
+
+void id_filter_insert(std::uint32_t id) noexcept {
+    const std::size_t a = filter_bit_a(id);
+    const std::size_t b = filter_bit_b(id);
+    g_id_filter[a >> 6].fetch_or(std::uint64_t{1} << (a & 63),
+                                  std::memory_order_release);
+    g_id_filter[b >> 6].fetch_or(std::uint64_t{1} << (b & 63),
+                                  std::memory_order_release);
+}
+
+bool id_filter_may_contain(std::uint32_t id) noexcept {
+    const std::size_t a = filter_bit_a(id);
+    const std::size_t b = filter_bit_b(id);
+    const bool has_a =
+        (g_id_filter[a >> 6].load(std::memory_order_acquire) &
+         (std::uint64_t{1} << (a & 63))) != 0;
+    const bool has_b =
+        (g_id_filter[b >> 6].load(std::memory_order_acquire) &
+         (std::uint64_t{1} << (b & 63))) != 0;
+    return has_a && has_b;
+}
 
 std::size_t find_or_claim_bucket(Bucket (&buckets)[kMaxBuckets],
                                  std::uint32_t id) noexcept {
     const std::size_t mask = kMaxBuckets - 1;
     std::size_t idx = (static_cast<std::size_t>(id) * 2654435761u) & mask;
     for (std::size_t probe = 0; probe < kMaxBuckets; ++probe) {
-        Bucket& b = buckets[(idx + probe) & mask];
-        if (!b.occupied || b.id == id) {
-            if (!b.occupied) {
-                b.occupied = true;
-                b.id = id;
-                b.calls = 0;
-                b.total_ns = 0;
-                b.max_ns = 0;
-                b.total_steps = 0;
+        const std::size_t pos = (idx + probe) & mask;
+        Bucket& b = buckets[pos];
+        if (b.occupied && b.id == id) {
+            return pos;
+        }
+        if (!b.occupied) {
+            b.occupied = true;
+            b.id = id;
+            b.calls = 0;
+            b.total_ns = 0;
+            b.max_ns = 0;
+            b.total_steps = 0;
+            id_filter_insert(id);
+            auto& slots = claimed_slots();
+            slots.push_back(pos);
+            if (slots.size() >= kMaxBuckets) {
+                g_table_full.store(true, std::memory_order_release);
             }
-            return (idx + probe) & mask;
+            return pos;
         }
     }
+    g_table_full.store(true, std::memory_order_release);
     return mask + 1;
 }
 
@@ -77,11 +127,18 @@ std::uint64_t monotonic_now_ns() noexcept {
 void record_method_sample(std::uint32_t id,
                           std::uint64_t elapsed_ns,
                           std::uint64_t steps) noexcept {
+    // Fast-exit without locking or probing when the table is full and the
+    // bloom filter proves `id` is not already tracked.
+    if (g_table_full.load(std::memory_order_acquire) &&
+        !id_filter_may_contain(id)) {
+        g_dropped_samples.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     std::lock_guard<std::mutex> lock(prof_mutex());
     Bucket (&buckets)[kMaxBuckets] = prof_buckets();
     const std::size_t slot = find_or_claim_bucket(buckets, id);
     if (slot >= kMaxBuckets) {
-        ++g_dropped_samples;
+        g_dropped_samples.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     Bucket& b = buckets[slot];
@@ -98,8 +155,10 @@ std::vector<HotMethodStat> snapshot_top_methods(std::size_t limit) noexcept {
     {
         std::lock_guard<std::mutex> lock(prof_mutex());
         const Bucket (&buckets)[kMaxBuckets] = prof_buckets();
-        out.reserve(64);
-        for (const Bucket& b : buckets) {
+        const auto& slots = claimed_slots();
+        out.reserve(slots.size() < 64 ? slots.size() : 64);
+        for (const std::size_t pos : slots) {
+            const Bucket& b = buckets[pos];
             if (b.occupied && b.calls > 0) {
                 out.push_back(HotMethodStat{
                     b.id, b.calls, b.total_ns, b.max_ns, b.total_steps});
@@ -125,16 +184,21 @@ std::vector<HotMethodStat> snapshot_top_methods(std::size_t limit) noexcept {
 void reset_hot_profiler() noexcept {
     std::lock_guard<std::mutex> lock(prof_mutex());
     Bucket (&buckets)[kMaxBuckets] = prof_buckets();
-    for (Bucket& b : buckets) {
-        b = Bucket{};
+    auto& slots = claimed_slots();
+    for (const std::size_t pos : slots) {
+        buckets[pos] = Bucket{};
     }
-    g_dropped_samples = 0;
+    slots.clear();
+    for (auto& word : g_id_filter) {
+        word.store(0, std::memory_order_relaxed);
+    }
+    g_table_full.store(false, std::memory_order_release);
+    g_dropped_samples.store(0, std::memory_order_relaxed);
     g_last_dump_ns.store(0, std::memory_order_relaxed);
 }
 
 std::uint64_t dropped_sample_count() noexcept {
-    std::lock_guard<std::mutex> lock(prof_mutex());
-    return g_dropped_samples;
+    return g_dropped_samples.load(std::memory_order_relaxed);
 }
 
 void dump_hot_methods_top20() noexcept {

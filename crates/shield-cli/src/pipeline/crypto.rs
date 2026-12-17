@@ -152,6 +152,52 @@ fn find_key_slot(so_bytes: &[u8]) -> Option<usize> {
         .position(|w| w[..16] == KEY_SLOT_SENTINEL && w[16..].iter().all(|&b| b == 0))
 }
 
+pub(super) const PEPPER_FP_SIZE: usize = 24;
+pub(super) const PEPPER_FP_SENTINEL: [u8; 16] = [
+    b'S', b'H', b'L', b'D', b'_', b'P', b'F', b'P', b'_', b'V', b'1', 0, 0, 0, 0, 0,
+];
+
+pub(super) fn pepper_fingerprint(pepper_digest: &[u8; 32]) -> [u8; 8] {
+    let mut buf = [0u8; 15 + 32];
+    buf[..15].copy_from_slice(b"SHLD_PFP_TAG_V1");
+    buf[15..].copy_from_slice(pepper_digest);
+    let digest = sha256(&buf);
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&digest[..8]);
+    tag
+}
+
+pub(super) fn find_pepper_fingerprint(so_bytes: &[u8]) -> Option<[u8; 8]> {
+    let offset = so_bytes
+        .windows(PEPPER_FP_SIZE)
+        .position(|w| w[..16] == PEPPER_FP_SENTINEL)?;
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&so_bytes[offset + 16..offset + PEPPER_FP_SIZE]);
+    Some(tag)
+}
+
+/// Verify that `lib/<abi>/libshield.so` was built with the same
+/// `SHIELD_PRIVATE_PEPPER` as the current CLI invocation. Returns:
+/// - `Ok(true)` when the marker is present and matches,
+/// - `Ok(false)` when an older `.so` has no fingerprint marker,
+/// - `Err(...)` when the marker is present and mismatches.
+pub(super) fn verify_pepper_fingerprint(
+    abi: &str,
+    so_bytes: &[u8],
+    expected_pepper_digest: &[u8; 32],
+) -> Result<bool, PipelineError> {
+    let Some(actual) = find_pepper_fingerprint(so_bytes) else {
+        return Ok(false);
+    };
+    let expected = pepper_fingerprint(expected_pepper_digest);
+    if actual != expected {
+        return Err(message(format!(
+            "SHIELD_PRIVATE_PEPPER mismatch for lib/{abi}/libshield.so: the native library              was built with a different pepper (or unset vs set) than this CLI run"
+        )));
+    }
+    Ok(true)
+}
+
 pub(super) fn has_patchable_key_slot(so_bytes: &[u8]) -> bool {
     find_key_slot(so_bytes).is_some()
 }
@@ -198,5 +244,37 @@ mod tests {
         assert!(!has_patchable_key_slot(&mock_elf));
         let patched: [u8; KEY_SLOT_SIZE] = mock_elf[64..64 + KEY_SLOT_SIZE].try_into().unwrap();
         assert_eq!(reconstruct_key_from_slot(&patched, &pepper), key1);
+    }
+
+    #[test]
+    fn pepper_fingerprint_verification_catches_mismatch() {
+        let zero = [0u8; 32];
+        let pepper = sha256(b"SHLD_PEPPER_V1test-pepper");
+        let zero_tag = pepper_fingerprint(&zero);
+        assert_eq!(
+            zero_tag,
+            [0x2b, 0xd6, 0x46, 0x0f, 0x07, 0x63, 0x4d, 0x3d]
+        );
+        let pepper_tag = pepper_fingerprint(&pepper);
+        assert_ne!(zero_tag, pepper_tag);
+
+        let mut so = vec![0u8; 128];
+        // Older .so without marker passes as Ok(false).
+        assert_eq!(verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap(), false);
+
+        // Embed peppered marker.
+        so[32..32 + 16].copy_from_slice(&PEPPER_FP_SENTINEL);
+        so[32 + 16..32 + 24].copy_from_slice(&pepper_tag);
+        assert_eq!(verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap(), true);
+        // Mismatched pepper (including unset/zero vs peppered) fails fast.
+        let err = verify_pepper_fingerprint("arm64-v8a", &so, &zero).unwrap_err();
+        assert!(err.to_string().contains("arm64-v8a"));
+        assert!(err.to_string().contains("SHIELD_PRIVATE_PEPPER"));
+
+        // Embed zero-pepper marker and check set pepper fails fast.
+        so[32 + 16..32 + 24].copy_from_slice(&zero_tag);
+        assert_eq!(verify_pepper_fingerprint("armeabi-v7a", &so, &zero).unwrap(), true);
+        let err2 = verify_pepper_fingerprint("armeabi-v7a", &so, &pepper).unwrap_err();
+        assert!(err2.to_string().contains("armeabi-v7a"));
     }
 }

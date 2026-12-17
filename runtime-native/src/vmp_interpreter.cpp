@@ -1277,8 +1277,8 @@ private:
     template <typename Resolver>
     const runtime::ResolutionHandle& local_resolve(
         std::uint64_t key, Resolver&& resolver) noexcept {
-        // Persist the L1 direct-mapped cache across calls on the same
-        // thread so hot methods do not heap-allocate LocalSlot[16] or
+        // Persist the 256-slot thread_local direct-mapped L1 cache across
+        // calls on the same thread so hot methods do not heap-allocate or
         // lock the global resolution_cache shard on every invocation.
         ThreadLocalCache& cache = tls_resolution_cache();
         const std::uint64_t epoch = runtime::resolution_cache_epoch();
@@ -2638,7 +2638,9 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
             if (!resolved) {
                 runtime::drain_retired_global_refs(env_);
                 target_id = kPicJniFallback;
-                const runtime::ResolutionHandle& owner_cls =
+                // Hold by value: subsequent resolve_class()/local_resolve()
+                // calls can collide on the same 256-slot thread_local bucket.
+                const runtime::ResolutionHandle owner_cls =
                     resolve_class(method.owner_type_idx);
                 if (!owner_cls) {
                     if (env_->ExceptionCheck() == JNI_TRUE) {
@@ -2667,7 +2669,7 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
                             ? slice.exact_owner_vmp_id
                             : kPicJniFallback;
                 } else {
-                    const runtime::ResolutionHandle& declaring_cls =
+                    const runtime::ResolutionHandle declaring_cls =
                         resolve_class(meta_.declaring_class_idx);
                     if (!declaring_cls) {
                         if (env_->ExceptionCheck() == JNI_TRUE) {

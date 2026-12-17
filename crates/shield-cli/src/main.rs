@@ -196,6 +196,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "cert",
     "key",
     "bridge-dex",
+    "dex-entry-mode",
     "native-lib-dir",
     "mapping-out",
     "report",
@@ -1055,5 +1056,32 @@ mod tests {
         let options = parse_options(&args).unwrap();
         assert_eq!(options["include"], vec!["a.B#*", "a.D#*"]);
         assert_eq!(options["exclude"], vec!["a.C#*"]);
+    }
+
+    #[test]
+    fn dex_entry_mode_option_is_accepted_and_validated() {
+        let standalone = parse_options(&[
+            "--dex-entry-mode".to_string(),
+            "standalone-shell".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(standalone["dex-entry-mode"], vec!["standalone-shell"]);
+        assert_eq!(
+            crate::config::DexEntryMode::parse(&standalone["dex-entry-mode"][0]).unwrap(),
+            crate::config::DexEntryMode::StandaloneShell
+        );
+
+        let provider = parse_options(&[
+            "--dex-entry-mode".to_string(),
+            "provider".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(provider["dex-entry-mode"], vec!["provider"]);
+        assert_eq!(
+            crate::config::DexEntryMode::parse(&provider["dex-entry-mode"][0]).unwrap(),
+            crate::config::DexEntryMode::Provider
+        );
+
+        assert!(crate::config::DexEntryMode::parse("invalid").is_err());
     }
 }

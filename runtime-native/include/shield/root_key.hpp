@@ -21,6 +21,20 @@ inline constexpr std::array<std::uint8_t, 16> kKeySlotSentinel = {
     'O', 'T', '_', 'V', '1', 0,   0,   0,
 };
 
+inline constexpr std::size_t kPepperFpSize = 24;
+inline constexpr std::array<std::uint8_t, 16> kPepperFpSentinel = {
+    'S', 'H', 'L', 'D', '_', 'P', 'F', 'P',
+    '_', 'V', '1', 0,   0,   0,   0,   0,
+};
+
+// First 8 bytes of SHA-256("SHLD_PFP_TAG_V1" || pepper_digest).
+std::array<std::uint8_t, 8> pepper_fingerprint(
+    const std::array<std::uint8_t, 32>& pepper_digest) noexcept;
+
+// Read the embedded 8-byte pepper fingerprint marker, if present.
+// Returns true and fills `out` when the .rodata marker is embedded.
+bool active_pepper_fingerprint(std::array<std::uint8_t, 8>& out) noexcept;
+
 // Reconstruct a 32-byte master key from a 112-byte split-share slot
 // (`nonce[16] || share_a[32] || share_b[32] || share_c[32]`) using the
 // 32-byte private pepper digest.

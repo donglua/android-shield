@@ -370,3 +370,5 @@ vmp:
 提取率门禁：实际提取率低于阈值时 protect fail-fast，错误中列出
 实际提取率、被豁免的 DEX 路径与 `truncated_frontier` 审计信息；
 确需放行时显式调低该值。
+
+> 威胁模型说明：`SHIELD_PRIVATE_PEPPER_HEX` 仅将发布版 `.so` 绑定到构建/CI 环境并提高离线提取成本，并非针对完整反汇编的不可提取秘密。

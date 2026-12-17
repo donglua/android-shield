@@ -1,6 +1,7 @@
 use super::crypto::{
     derive_payload_key, derive_payload_key_with_root, has_patchable_key_slot,
     patch_libshield_key_slot, private_pepper_digest, random_bytes, random_u64, splitmix,
+    verify_pepper_fingerprint,
     vmp_section,
 };
 use super::dex_encrypt::check_dex_encrypt_startup_classes;
@@ -1229,6 +1230,10 @@ impl<'a> ProtectContext<'a> {
             // Per-APK key only when every injected ABI library carries a
             // patchable slot; a single unpatched (older) .so would fall
             // back to the fast-mode root key and fail to decrypt.
+            let pepper_digest_check = private_pepper_digest();
+            for (abi, bytes) in &options.native_libraries {
+                verify_pepper_fingerprint(abi, bytes, &pepper_digest_check)?;
+            }
             let patchable_native = !options.native_libraries.is_empty()
                 && options
                     .native_libraries
@@ -1397,6 +1402,12 @@ impl<'a> ProtectContext<'a> {
             let mut patched_libraries: Vec<(String, Vec<u8>)> =
                 Vec::with_capacity(options.native_libraries.len());
             for (abi, bytes) in &options.native_libraries {
+                let has_marker = verify_pepper_fingerprint(abi, bytes, &pepper_digest)?;
+                if !has_marker && has_patchable_key_slot(bytes) {
+                    report.warnings.push(format!(
+                        "lib/{abi}/libshield.so has no pepper fingerprint marker;                          rebuild with the latest scripts/build-native.sh to enable                          SHIELD_PRIVATE_PEPPER mismatch checks"
+                    ));
+                }
                 let mut lib_bytes = bytes.clone();
                 if let Some(ref master) = per_apk_master_key {
                     patch_libshield_key_slot(&mut lib_bytes, master, &pepper_digest)?;

@@ -80,6 +80,29 @@ int main() {
         CHECK(reconstructed == expected_key);
     }
 
+    // Pepper fingerprint tag matches SHA-256("SHLD_PFP_TAG_V1" || pepper_digest)[0..8].
+    {
+        const std::array<std::uint8_t, 32> zero_pepper{};
+        const std::array<std::uint8_t, 8> expected_zero_tag = {
+            0x2b, 0xd6, 0x46, 0x0f, 0x07, 0x63, 0x4d, 0x3d
+        };
+        CHECK(shield::pepper_fingerprint(zero_pepper) == expected_zero_tag);
+
+        const char* pstr = "SHLD_PEPPER_V1test-pepper";
+        const auto test_pepper = shield::crypto::sha256(
+            reinterpret_cast<const std::uint8_t*>(pstr), std::strlen(pstr));
+        const std::array<std::uint8_t, 8> expected_test_tag = {
+            0x03, 0x26, 0x7b, 0x27, 0x1c, 0xc5, 0xa3, 0x2b
+        };
+        CHECK(shield::pepper_fingerprint(test_pepper) == expected_test_tag);
+
+#if !defined(SHIELD_PRIVATE_PEPPER_HEX)
+        std::array<std::uint8_t, 8> active_tag{};
+        CHECK(shield::active_pepper_fingerprint(active_tag));
+        CHECK(active_tag == expected_zero_tag);
+#endif
+    }
+
     std::cout << "root_key_test passed\n";
     return 0;
 }

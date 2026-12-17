@@ -4057,9 +4057,14 @@ int test_hot_profiler_table_overflow() {
     shield::prof::record_method_sample(capacity, 5000ULL, 1ULL);
     shield::prof::record_method_sample(capacity + 1, 5000ULL, 1ULL);
     CHECK(shield::prof::dropped_sample_count() == 2);
+    // Burst of absent IDs exercises the lock-free g_table_full fast-exit.
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        shield::prof::record_method_sample(capacity + 100 + i, 5000ULL, 1ULL);
+    }
+    CHECK(shield::prof::dropped_sample_count() == 18);
     // Already-tracked methods keep recording while the table is full.
     shield::prof::record_method_sample(7, 9000ULL, 1ULL);
-    CHECK(shield::prof::dropped_sample_count() == 2);
+    CHECK(shield::prof::dropped_sample_count() == 18);
     const auto top = shield::prof::snapshot_top_methods(1);
     CHECK(top.size() == 1);
     CHECK(top[0].id == 7);
@@ -4069,6 +4074,35 @@ int test_hot_profiler_table_overflow() {
     return 0;
 }
 #endif
+
+int test_tls_cache_collision_value_handle_safety() {
+    auto slot_of = [](std::uint32_t type_idx) -> std::size_t {
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(type_idx) << 4) | 1u;
+        std::uint64_t h = key + 0x9e3779b97f4a7c15ull;
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+        h = (h ^ (h >> 27)) * 0x94d049bb133111ebull;
+        return static_cast<std::size_t>((h ^ (h >> 31)) & 255u);
+    };
+    // Confirm the two type indices collide on the 256-slot thread_local cache.
+    CHECK(slot_of(4) == slot_of(6));
+
+    // Holding ResolutionHandle by value keeps its global ref valid even if a
+    // colliding slot overwrites the cached entry before comparison.
+    shield::testing::MockJniHarness jni;
+    JNIEnv* env = &jni.env;
+    const shield::runtime::ResolutionHandle handle_a =
+        shield::runtime::resolve_class_cached(env, "p/CollidingA");
+    CHECK(handle_a);
+    const jclass a_before = handle_a.cls();
+    const shield::runtime::ResolutionHandle handle_b =
+        shield::runtime::resolve_class_cached(env, "p/CollidingB");
+    CHECK(handle_b);
+    CHECK(handle_a.cls() == a_before);
+    CHECK(env->IsSameObject(handle_a.cls(), handle_b.cls()) == JNI_FALSE);
+    shield::runtime::clear_resolution_cache(env);
+    return 0;
+}
 
 int main() {
     if (test_frame_arena_stability_and_ref_slots() != 0) {
@@ -4174,6 +4208,9 @@ int main() {
         return 1;
     }
     if (test_randomized_isa_verified_checked_and_invalid_opcode() != 0) {
+        return 1;
+    }
+    if (test_tls_cache_collision_value_handle_safety() != 0) {
         return 1;
     }
 #if SHIELD_PROFILE_HOT

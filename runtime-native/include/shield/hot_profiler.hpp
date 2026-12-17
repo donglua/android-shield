@@ -33,7 +33,7 @@ std::vector<HotMethodStat> snapshot_top_methods(std::size_t limit = 20) noexcept
 void reset_hot_profiler() noexcept;
 
 // Distinct-method capacity of the sample table.
-constexpr std::size_t kHotProfilerCapacity = 262144;
+constexpr std::size_t kHotProfilerCapacity = 65536;
 
 // Samples dropped because the table was full (method not yet tracked).
 // Non-zero means the Top-20 ranking may miss hot methods.
