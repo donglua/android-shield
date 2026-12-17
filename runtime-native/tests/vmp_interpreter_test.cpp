@@ -4041,6 +4041,31 @@ int test_hot_profiler_top20_sorting() {
         CHECK(top[i - 1].total_ns >= top[i].total_ns);
     }
     shield::prof::reset_hot_profiler();
+    CHECK(shield::prof::dropped_sample_count() == 0);
+    return 0;
+}
+
+int test_hot_profiler_table_overflow() {
+    shield::prof::reset_hot_profiler();
+    const std::uint32_t capacity =
+        static_cast<std::uint32_t>(shield::prof::kHotProfilerCapacity);
+    for (std::uint32_t id = 0; id < capacity; ++id) {
+        shield::prof::record_method_sample(id, 1000ULL, 1ULL);
+    }
+    CHECK(shield::prof::dropped_sample_count() == 0);
+    // A new method past capacity is dropped and counted, not silent.
+    shield::prof::record_method_sample(capacity, 5000ULL, 1ULL);
+    shield::prof::record_method_sample(capacity + 1, 5000ULL, 1ULL);
+    CHECK(shield::prof::dropped_sample_count() == 2);
+    // Already-tracked methods keep recording while the table is full.
+    shield::prof::record_method_sample(7, 9000ULL, 1ULL);
+    CHECK(shield::prof::dropped_sample_count() == 2);
+    const auto top = shield::prof::snapshot_top_methods(1);
+    CHECK(top.size() == 1);
+    CHECK(top[0].id == 7);
+    CHECK(top[0].calls == 2);
+    shield::prof::reset_hot_profiler();
+    CHECK(shield::prof::dropped_sample_count() == 0);
     return 0;
 }
 #endif
@@ -4152,7 +4177,8 @@ int main() {
         return 1;
     }
 #if SHIELD_PROFILE_HOT
-    if (test_hot_profiler_top20_sorting() != 0) {
+    if (test_hot_profiler_top20_sorting() != 0 ||
+        test_hot_profiler_table_overflow() != 0) {
         return 1;
     }
 #endif

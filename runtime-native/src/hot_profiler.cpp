@@ -15,7 +15,7 @@
 namespace shield::prof {
 namespace {
 
-constexpr std::size_t kMaxBuckets = 4096;
+constexpr std::size_t kMaxBuckets = kHotProfilerCapacity;
 constexpr std::uint64_t kDumpIntervalNs = 5ULL * 1000ULL * 1000ULL * 1000ULL;
 
 struct Bucket {
@@ -40,6 +40,7 @@ BucketTable& prof_buckets() noexcept {
 }
 
 std::atomic<std::uint64_t> g_last_dump_ns{0};
+std::uint64_t g_dropped_samples = 0;  // guarded by prof_mutex()
 
 std::size_t find_or_claim_bucket(Bucket (&buckets)[kMaxBuckets],
                                  std::uint32_t id) noexcept {
@@ -80,6 +81,7 @@ void record_method_sample(std::uint32_t id,
     Bucket (&buckets)[kMaxBuckets] = prof_buckets();
     const std::size_t slot = find_or_claim_bucket(buckets, id);
     if (slot >= kMaxBuckets) {
+        ++g_dropped_samples;
         return;
     }
     Bucket& b = buckets[slot];
@@ -104,16 +106,19 @@ std::vector<HotMethodStat> snapshot_top_methods(std::size_t limit) noexcept {
             }
         }
     }
-    std::sort(out.begin(), out.end(),
-              [](const HotMethodStat& a, const HotMethodStat& b) {
-                  if (a.total_ns != b.total_ns) {
-                      return a.total_ns > b.total_ns;
-                  }
-                  return a.id < b.id;
-              });
+    const auto hotter = [](const HotMethodStat& a, const HotMethodStat& b) {
+        if (a.total_ns != b.total_ns) {
+            return a.total_ns > b.total_ns;
+        }
+        return a.id < b.id;
+    };
     if (out.size() > limit) {
+        std::nth_element(out.begin(),
+                         out.begin() + static_cast<std::ptrdiff_t>(limit),
+                         out.end(), hotter);
         out.resize(limit);
     }
+    std::sort(out.begin(), out.end(), hotter);
     return out;
 }
 
@@ -123,10 +128,31 @@ void reset_hot_profiler() noexcept {
     for (Bucket& b : buckets) {
         b = Bucket{};
     }
+    g_dropped_samples = 0;
     g_last_dump_ns.store(0, std::memory_order_relaxed);
 }
 
+std::uint64_t dropped_sample_count() noexcept {
+    std::lock_guard<std::mutex> lock(prof_mutex());
+    return g_dropped_samples;
+}
+
 void dump_hot_methods_top20() noexcept {
+    const std::uint64_t dropped = dropped_sample_count();
+    if (dropped > 0) {
+#if defined(__ANDROID__)
+        __android_log_print(
+            ANDROID_LOG_WARN, "ShieldHotProf",
+            "WARNING table_full capacity=%zu dropped_samples=%llu "
+            "ranking may miss hot methods",
+            kMaxBuckets, static_cast<unsigned long long>(dropped));
+#else
+        std::fprintf(stderr,
+                     "[W/ShieldHotProf] WARNING table_full capacity=%zu "
+                     "dropped_samples=%llu ranking may miss hot methods\n",
+                     kMaxBuckets, static_cast<unsigned long long>(dropped));
+#endif
+    }
     const auto top = snapshot_top_methods(20);
     if (top.empty()) {
         return;
