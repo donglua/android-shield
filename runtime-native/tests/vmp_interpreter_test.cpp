@@ -4763,6 +4763,108 @@ int test_stack_overflow_does_not_poison_tls_cache() {
     return 0;
 }
 
+// Two methods in different declaring classes (x/Sub -> x/Mid, x/Other -> x/Base)
+// executing INVOKE_SUPER on the exact same method_idx must dispatch to each
+// class's own superclass rather than colliding in ThreadLocalCache.
+int test_invoke_super_tls_isolation_across_declaring_classes() {
+    auto run_case = [](bool permute_isa) -> int {
+        shield::testing::MockJniHarness jni;
+        shield::runtime::clear_resolution_cache(&jni.env);
+        jni.state.superclass_by_name["x/Sub"] = "x/Mid";
+        jni.state.superclass_by_name["x/Other"] = "x/Base";
+        jni.jni_table.CallNonvirtualIntMethodA =
+            [](JNIEnv*, jobject, jclass clazz, jmethodID, const jvalue*) -> jint {
+            auto* mock_cls = static_cast<shield::testing::MockClassObject*>(clazz);
+            if (mock_cls != nullptr) {
+                shield::testing::mock_state_slot()->last_nonvirtual_owner =
+                    mock_cls->name;
+                if (mock_cls->name == "x/Mid") return 11;
+                if (mock_cls->name == "x/Base") return 22;
+            }
+            return -1;
+        };
+
+        DispatchFixture fx;
+        fx.prog.program_id = permute_isa ? 0xCAFE3002ull : 0xCAFE3001ull;
+        const std::uint32_t sub_ty = fx.add_type("Lx/Sub;");
+        const std::uint32_t other_ty = fx.add_type("Lx/Other;");
+        const std::uint32_t abs_ty = fx.add_type("Lx/AbstractBase;");
+        fx.add_pool_method(abs_ty, "value", "()I", 0x0000,
+                           shld::value_kind::INT);
+
+        auto make_super_code = [](std::uint32_t new_ty) {
+            std::vector<std::uint8_t> code;
+            code.push_back(shld::opcode::NEW_INSTANCE);
+            code.push_back(1);
+            push_u32_le(code, new_ty);
+            code.push_back(shld::opcode::INVOKE_SUPER);
+            push_u32_le(code, 0);  // exact same method_idx in both methods
+            code.push_back(1);
+            code.push_back(1);
+            code.push_back(shld::opcode::MOVE_RESULT_32);
+            code.push_back(0);
+            code.push_back(shld::opcode::RETURN_32);
+            code.push_back(0);
+            return code;
+        };
+
+        fx.add_method(2, 0, 0x0000, sub_ty, make_super_code(sub_ty), {});
+        fx.add_method(2, 0, 0x0000, other_ty, make_super_code(other_ty), {});
+        fx.finish();
+
+        if (permute_isa) {
+            std::uint8_t encode_table[256];
+            std::uint64_t rng = 0x517cc1b727220a95ULL;
+            for (std::size_t i = 0; i < 256; ++i) {
+                fx.prog.isa.decode_table[i] = static_cast<std::uint8_t>(i);
+            }
+            for (std::size_t i = 255; i > 0; --i) {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                const std::size_t j = (rng * 0x2545F4914F6CDD1DULL) % (i + 1);
+                const std::uint8_t tmp = fx.prog.isa.decode_table[i];
+                fx.prog.isa.decode_table[i] = fx.prog.isa.decode_table[j];
+                fx.prog.isa.decode_table[j] = tmp;
+            }
+            for (std::size_t wire = 0; wire < 256; ++wire) {
+                encode_table[fx.prog.isa.decode_table[wire]] =
+                    static_cast<std::uint8_t>(wire);
+            }
+            // Opcode offsets in make_super_code: NEW_INSTANCE(0), INVOKE_SUPER(6),
+            // MOVE_RESULT_32(13), RETURN_32(15).
+            const std::size_t op_pos[] = {0, 6, 13, 15};
+            for (const auto& m : fx.prog.methods.methods) {
+                for (const std::size_t pos : op_pos) {
+                    fx.prog.methods.code_blob[m.code_off + pos] =
+                        encode_table[fx.prog.methods.code_blob[m.code_off + pos]];
+                }
+            }
+        }
+
+        shield::VmpInterpreter interp;
+        shield::ExecuteResult res;
+        jni.state.last_nonvirtual_owner.clear();
+        CHECK(interp.execute(fx.prog, 0, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 11);
+        CHECK(jni.state.last_nonvirtual_owner == "x/Mid");
+
+        jni.state.last_nonvirtual_owner.clear();
+        CHECK(interp.execute(fx.prog, 1, nullptr, 0, res, &jni.env) ==
+              shield::Status::kOk);
+        CHECK(res.i32_value == 22);
+        CHECK(jni.state.last_nonvirtual_owner == "x/Base");
+
+        shield::runtime::clear_resolution_cache(&jni.env);
+        return 0;
+    };
+
+    if (run_case(false) != 0) return 1;
+    if (run_case(true) != 0) return 1;
+    return 0;
+}
+
 int test_do_field_primitive_and_object_semantics() {
     shield::testing::MockJniHarness jni;
     JNIEnv* env = &jni.env;
@@ -5367,6 +5469,9 @@ int main() {
         return 1;
     }
     if (test_invoke_super_abstract_owner_anchors_at_superclass() != 0) {
+        return 1;
+    }
+    if (test_invoke_super_tls_isolation_across_declaring_classes() != 0) {
         return 1;
     }
     if (test_float_double_field_put_bits() != 0) {

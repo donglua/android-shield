@@ -1272,7 +1272,7 @@ private:
         kLocalClass = 0,
         kLocalMethodInstance = 1,
         kLocalMethodStatic = 2,
-        kLocalMethodSuper = 3,
+        // 3 reserved: INVOKE_SUPER bypasses TLS cache (keyed by declaring class).
         kLocalFieldInstance = 4,
         kLocalFieldStatic = 5,
         kLocalCtorObject = 6,
@@ -3293,25 +3293,30 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
     // declaring-class metadata is missing, owner resolution is
     // exactly the previous fallback.
     const char* owner_name = type_findclass_name(method->owner_type_idx);
-    const std::uint32_t local_kind =
-        op == INVOKE_SUPER
-            ? kLocalMethodSuper
-            : (is_static ? kLocalMethodStatic : kLocalMethodInstance);
-    const runtime::ResolutionHandle& resolved =
-        local_resolve(local_key(method_idx, local_kind), [&] {
-            if (op == INVOKE_SUPER) {
-                const char* declaring_name =
-                    type_findclass_name(meta_.declaring_class_idx);
-                if (declaring_name != nullptr) {
-                    return runtime::resolve_super_method_cached(
-                        env_, declaring_name, owner_name, name, desc);
-                }
-                return runtime::resolve_method_cached(env_, false, owner_name,
-                                                      name, desc);
-            }
+    // Bypass ThreadLocalCache for INVOKE_SUPER because its key must include
+    // meta_.declaring_class_idx; the global cache already keys on declaring_name.
+    runtime::ResolutionHandle super_resolved;
+    const runtime::ResolutionHandle* resolved_ptr = nullptr;
+    if (op == INVOKE_SUPER) {
+        const char* declaring_name =
+            type_findclass_name(meta_.declaring_class_idx);
+        super_resolved =
+            declaring_name != nullptr
+                ? runtime::resolve_super_method_cached(
+                      env_, declaring_name, owner_name, name, desc)
+                : runtime::resolve_method_cached(env_, false, owner_name, name,
+                                                 desc);
+        refresh_cache_tokens();
+        resolved_ptr = &super_resolved;
+    } else {
+        const std::uint32_t local_kind =
+            is_static ? kLocalMethodStatic : kLocalMethodInstance;
+        resolved_ptr = &local_resolve(local_key(method_idx, local_kind), [&] {
             return runtime::resolve_method_cached(env_, is_static, owner_name,
                                                   name, desc);
         });
+    }
+    const runtime::ResolutionHandle& resolved = *resolved_ptr;
     if (!resolved) {
         if (jni_failed(flow)) return flow;
         return fail_flow(Status::kInvalidOpcode);

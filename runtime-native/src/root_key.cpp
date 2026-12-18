@@ -107,6 +107,13 @@ std::array<std::uint8_t, 32> reconstruct_key_from_slot(
 }
 
 std::array<std::uint8_t, 32> active_master_key() noexcept {
+#if SHIELD_HAS_PEPPER_FP_MARKER
+    // Reference the marker from a live symbol reachable from JNI_OnLoad so
+    // -ffunction-sections -fdata-sections -Wl,--gc-sections keeps SHLD_PFP in
+    // libshield.so on both GCC and Clang/LLD.
+    const volatile std::uint8_t* pfp = kPepperFpMarker;
+    (void)pfp[0];
+#endif
     std::uint8_t buf[kKeySlotSize];
     const volatile std::uint8_t* raw =
         reinterpret_cast<const volatile std::uint8_t*>(&kKeySlot);

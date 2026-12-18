@@ -150,6 +150,9 @@ build_abi() {
         pepper_fp_bytes="$(python3 -c 'import hashlib,os; d=hashlib.sha256(b"SHLD_PEPPER_V1" + os.environ["SHIELD_PRIVATE_PEPPER"].encode()).digest(); t=hashlib.sha256(b"SHLD_PFP_TAG_V1" + d).digest()[:8]; print(",".join(f"0x{b:02x}" for b in t))')"
         cmake_args+=("-DSHIELD_PRIVATE_PEPPER_HEX=$pepper_hex")
         cmake_args+=("-DSHIELD_PRIVATE_PEPPER_FP_BYTES=$pepper_fp_bytes")
+    else
+        cmake_args+=("-DSHIELD_PRIVATE_PEPPER_HEX=")
+        cmake_args+=("-DSHIELD_PRIVATE_PEPPER_FP_BYTES=")
     fi
     if [[ -n "${SHIELD_CLANG_BIN:-}" ]]; then
         cmake_args+=("-DSHIELD_CLANG_BIN=$SHIELD_CLANG_BIN")
