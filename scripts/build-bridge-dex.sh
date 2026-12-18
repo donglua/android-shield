@@ -145,6 +145,7 @@ if [[ "$check_only" == 1 ]]; then
     printf ' %q' "${sources[@]}"
     printf '\n%q --min-api %q --output %q' "$d8_bin" "$api" "$dex_dir"
     printf ' %q' "$classes_dir/com/shield/rt/InMemoryDexLoaderHelper.class" \
+        "$classes_dir/com/shield/rt/InMemoryDexLoaderHelper\$Mode.class" \
         "$classes_dir/com/shield/rt/NativeBridge.class" \
         "$classes_dir/com/shield/rt/ProcessFilter.class" \
         "$classes_dir/com/shield/rt/ShieldLog.class" \

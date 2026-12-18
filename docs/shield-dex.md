@@ -184,7 +184,7 @@ Dalvik 对 `const/4 vA, 0` 与 `if-eq`/`if-eqz` 不区分标量与引用，而 J
 
 ### 6.1 桥接类统一契约（`vmp-bridge.dex`）
 
-预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`。桥接类名统一定义于 `protocol/shld_spec.toml`（默认 `com.shield.rt.VmpRuntime`，强加固模式支持随机化类名），供 `vmp-bridge.dex`、`shield-dex` 与 `runtime-native` 的 `RegisterNatives` 三端共享。Native ABI 标记为 `shield-native-abi-10`，`protect` 拒绝注入不带该标记的预编译 `libshield.so`。
+仅启用 VMP 时，预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`（默认 `dexEncrypt` `standalone-shell` 模式下作为唯一 `classes.dex`）。桥接类名统一定义于 `protocol/shld_spec.toml`（当前固定为 `com.shield.rt.VmpRuntime`），供 `vmp-bridge.dex`、`shield-dex` 与 `runtime-native` 的 `RegisterNatives` 三端共享。Native ABI 标记为 `shield-native-abi-10`，`protect` 拒绝注入不带该标记的预编译 `libshield.so`。
 
 标量参数以原始 `long` 位模式免装箱传递（`float` 位模式占低 32 位，经 `Float.floatToRawIntBits` / `Double.doubleToRawLongBits` 转换，保留 NaN 载荷与符号零），引用参数直接传递。按参数形态分三档、按返回通道分三类（`V` = `void`、`J` = 全部标量返回的规范化 `long` 位模式、`L` = 引用），共 9 个入口：
 

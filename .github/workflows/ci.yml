@@ -30,6 +30,12 @@ jobs:
       - name: Run sample-matrix script self-test
         run: bash scripts/tests/sample-matrix-test.sh
 
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Run InMemoryDexLoaderHelper JVM test
         run: |
           mkdir -p /tmp/rt-test

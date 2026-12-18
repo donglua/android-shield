@@ -111,10 +111,10 @@ Nonce 与密钥派生约定：
 
 ### 3.4 零 `Application` 侵入加载与 MultiDex / ABI 兼容
 
-- **载荷加载（`assets/shield.dat` 双通道）**：载荷统一存放在标准 `assets/shield.dat`（强制 `STORED` 不压缩），原生兼容 APK 与未来 AAB（`base/assets/`）目录规范。`VmpRuntime` 静态块执行 `System.loadLibrary("shield")` 后仅调用 `nativeInit(appClassLoader)`，不依赖 `Context`，无需修改 `AndroidManifest.xml` 或代理 `Application`：
+- **载荷加载（`assets/shield.dat` 双通道）**：载荷统一存放在标准 `assets/shield.dat`（强制 `STORED` 不压缩），原生兼容 APK 与未来 AAB（`base/assets/`）目录规范。仅启用 VMP（未开启 `dexEncrypt`）时，`VmpRuntime` 静态块执行 `System.loadLibrary("shield")` 后仅调用 `nativeInit(appClassLoader)`，不依赖 `Context`，无需修改 `AndroidManifest.xml` 或代理 `Application`（开启 `dexEncrypt` 时会改写 `AndroidManifest.xml` 并注入 `StubAppComponentFactory` / `StubApplication` 或 `ShieldProvider`，见 §3.6）：
   - **主通道（Native 零拷贝直读）**：Native 层通过 `/proc/self/maps` 或 `ClassLoader` 定位 `base.apk` 路径，直接解析 ZIP Local File Header 并以 `mmap` 只读映射 `assets/shield.dat`（RASP 扩展阶段无缝切换为内联 `SVC #0` `openat`/`mmap` 绕过 `libc` Hook），避免 Java 堆整包拷贝峰值，也消除 `nativeInit(byte[], ...)` 入参被 Java 层 Hook 直接截获的风险；同时缓存 `appClassLoader` 避免后台线程 `FindClass` 查找业务类失败。
   - **回退通道（`ClassLoader` 流式兜底）**：仅当 Split APK 或定制容器导致 Native 无法直接定位主 APK 时，回退至 `VmpRuntime.class.getClassLoader().getResourceAsStream("assets/shield.dat")` 读取。
-- **MultiDex 注入与 64K 槽位预检**：不向原 `classes.dex` 追加桥接类，而是将预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`（开启 DEX 抽取时次级 DEX 已移除，桥接 DEX 顺延为 `classes2.dex`，见 §3.6）。但将源 DEX 内的受保护方法改写为调用 `VmpRuntime.exec*` 的 Stub 时，仍会在源 DEX 中按需新增 `VmpRuntime` 与 `Float`/`Double` 位转换的 `method_ids` / `type_ids` / `proto_ids` 引用（完整契约 13 方法 + 5 类型，按签名逐方法选档只注入子集）；因此 **Pass 1 资格校验**会按目标 DEX 实际待保护方法精确估算新增引用数并核查 65535 剩余槽位，字符串表因 `const-string`（`21c`）操作数越界时，先回收仅被待虚拟化方法代码引用的字符串（Stub 替换后无引用）重试重映射；仍不足时自动跳过该 DEX 并在 `report.json` 输出告警。
+- **MultiDex 注入与 64K 槽位预检**：不向原 `classes.dex` 追加桥接类；仅启用 VMP 时将预编译的 `vmp-bridge.dex` 追加为 `classes{N+1}.dex`（开启 `dexEncrypt` 时：默认 `standalone-shell` 模式下桥接 DEX 成为唯一的 `classes.dex`，已弃用 `provider` 模式下次级 DEX 已移除、桥接 DEX 顺延为 `classes2.dex`，见 §3.6）。但将源 DEX 内的受保护方法改写为调用 `VmpRuntime.exec*` 的 Stub 时，仍会在源 DEX 中按需新增 `VmpRuntime` 与 `Float`/`Double` 位转换的 `method_ids` / `type_ids` / `proto_ids` 引用（完整契约 13 方法 + 5 类型，按签名逐方法选档只注入子集）；因此 **Pass 1 资格校验**会按目标 DEX 实际待保护方法精确估算新增引用数并核查 65535 剩余槽位，字符串表因 `const-string`（`21c`）操作数越界时，先回收仅被待虚拟化方法代码引用的字符串（Stub 替换后无引用）重试重映射；仍不足时自动跳过该 DEX 并在 `report.json` 输出告警。
 - **ABI 严格匹配与过滤开关**：仅向原 APK `lib/` 目录下已存在的 ABI 注入对应架构的 `libshield.so`；当原 APK 不包含任何 `.so`（纯 Java/Kotlin 应用）时，按 `abiFilter` 配置决定注入策略——默认 `auto` 同时注入 `arm64-v8a` 与 `armeabi-v7a`，设为 `arm64-only` 时仅注入 `arm64-v8a` 以节省 32 位原生库体积。
 
 ### 3.5 可观测性与安全降级
@@ -127,10 +127,10 @@ Nonce 与密钥派生约定：
 配置 `dexEncrypt.enabled: true` 或 CLI `--dex-encrypt` 开启。默认入口模式为 `standalone-shell`（双入口独立壳，`dexEncrypt.entryMode: provider` 已弃用）：
 
 - **默认 `standalone-shell` 模式**：在虚拟化 Stub 改写与保守优化之后，将包含主 DEX（`classes.dex`）在内的全部 `classes*.dex` 整包抽取；桥接 DEX（须含 `StubAppComponentFactory` 与 `StubApplication`）成为 APK 中唯一的 `classes.dex`。二进制 Manifest 将 `appComponentFactory` 与 Application `name` 改写为壳入口、原值存入 meta-data：API 28+ 由 `StubAppComponentFactory` 挂载并委托原工厂/Application，API 24–27 由 `StubApplication` 降级挂载。
-- **已弃用 `provider` 模式**：保留 `classes.dex` 明文，仅抽取 `classes2.dex` 起次级 DEX（单 DEX 应用只警告不抽取），并注入最高 `initOrder` 的 `com.shield.rt.ShieldProvider` 作为 `<application>` 首个子元素（若已声明同类 Provider 或 authority 冲突、缺 `<application>` 或 Manifest 无法解析则报错）。
+- **已弃用 `provider` 模式**：保留 `classes.dex` 明文，仅抽取 `classes2.dex` 起次级 DEX（单 DEX 应用直接报错，不产出产物），并注入最高 `initOrder` 的 `com.shield.rt.ShieldProvider` 作为 `<application>` 首个子元素（若已声明同类 Provider 或 authority 冲突、缺 `<application>` 或 Manifest 无法解析则报错）。
 - **主机端打包格式**：每个抽取 DEX 以最终字节优先做 raw LZ4 block 压缩（无体积收益时原文），写入 `SHLD` 容器 `0x0100` 段（每 DEX 一段，按原 DEX 序号升序，段 `flags=2` 为 LZ4，`flags=0` 为原文，`flags=1` DEFLATE 保留向后兼容）；段明文为 `dex_index | raw_size | compressed_size | crc32`（各 u32）加对应载荷流，与 VMP 段共用同一容器、会话密钥与 AEAD。开启抽取时 `--bridge-dex` 与 `--native-lib-dir` 为硬性要求。
-- **运行时**：`ShieldProvider` 以最高 `initOrder` 在其他 Provider
-  与 `Application.onCreate` 之前安装：读 `assets/shield.dat`，
+- **运行时**：默认 `standalone-shell` 模式下，API 28+ 由 `StubAppComponentFactory`、API 24–27 由 `StubApplication` 在业务类加载与 `Application.onCreate` 之前触发安装并委托回原工厂/Application；已弃用 `provider` 模式下，由 `ShieldProvider` 以最高 `initOrder` 在其他 Provider
+  与 `Application.onCreate` 之前安装。两者共用同一套解密与装载流程：读 `assets/shield.dat`，
   Native 侧解密容器、逐段解压（LZ4/DEFLATE/原文）并校验序号单调、尺寸、CRC 与
   DEX magic（任一失败整包拒绝并抛错，不做部分装载），同时发布
   VMP 程序（无虚拟化方法时容器只有抽取段，程序为空表）；
@@ -179,7 +179,7 @@ Nonce 与密钥派生约定：
   未选中/跳过方法以明文字节码形态存放在加密段内。coverage 按
   虚拟化 / 抽取 / 明文三划分总方法数（见
   `docs/compatibility.md` §9），抽取段字节计入 `sizes` 的载荷与
-  总体积。快速模式密钥模型不变：抽取抗静态反编译与篡改，不抗
+  总体积。每包密钥与容器模型不变：抽取抗静态反编译与篡改，不抗
   针对通用运行时库的离线脱壳。
 
 ## 4. 设备端 Native 运行时设计要点
@@ -349,8 +349,8 @@ vmp:
 
 后续扩展配置块（`soProtect`、`rasp`）尚未实现，
 当前写入配置文件会按未知键报错。`dexEncrypt` 支持 `enabled`、`minRatio` 与 `entryMode` 子键，未知子键报错。
-`minRatio`（默认 `0.5`，合法范围 `0.0..=1.0`）为次级 DEX 字节
-提取率门禁：实际提取率低于阈值时 protect fail-fast，错误中列出
+`minRatio`（默认 `0.5`，合法范围 `0.0..=1.0`）仅在已弃用 `provider` 分支下作为次级 DEX 字节
+提取率门禁（`standalone-shell` 整包抽取不走此门禁）：实际提取率低于阈值时 protect fail-fast，错误中列出
 实际提取率、被豁免的 DEX 路径与 `truncated_frontier` 审计信息；
 确需放行时显式调低该值。
 

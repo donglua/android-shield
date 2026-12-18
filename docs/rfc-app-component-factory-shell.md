@@ -160,7 +160,7 @@ DexEntry（48 字节，按原 DEX 顺序）：
 ```yaml
 dex_encrypt:
   enabled: true
-  entry_mode: "app_component_factory"
+  entry_mode: "standalone-shell"
   payload_asset_path: "assets/shield_dex.bin"
   compress: "lz4"            # none | lz4
   legacy_sdk_policy: "fail"  # fail | split_apk | auto_degrade
@@ -198,7 +198,7 @@ versionCode 上限为 2100000000，`orig * multiplier + 2`（默认
 {
   "dex_encrypt": {
     "requested": true,
-    "entry_mode": "app_component_factory",
+    "entry_mode": "standalone-shell",
     "input_min_sdk": 24,
     "legacy_sdk_policy": "split_apk",
     "policy_triggered": true,

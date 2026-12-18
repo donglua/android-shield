@@ -267,12 +267,12 @@ mod tests {
 
         let mut so = vec![0u8; 128];
         // Older .so without marker passes as Ok(false).
-        assert_eq!(verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap(), false);
+        assert!(!verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap());
 
         // Embed peppered marker.
         so[32..32 + 16].copy_from_slice(&PEPPER_FP_SENTINEL);
         so[32 + 16..32 + 24].copy_from_slice(&pepper_tag);
-        assert_eq!(verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap(), true);
+        assert!(verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap());
         // Mismatched pepper (including unset/zero vs peppered) fails fast.
         let err = verify_pepper_fingerprint("arm64-v8a", &so, &zero).unwrap_err();
         assert!(err.to_string().contains("arm64-v8a"));
@@ -280,7 +280,7 @@ mod tests {
 
         // Embed zero-pepper marker and check set pepper fails fast.
         so[32 + 16..32 + 24].copy_from_slice(&zero_tag);
-        assert_eq!(verify_pepper_fingerprint("armeabi-v7a", &so, &zero).unwrap(), true);
+        assert!(verify_pepper_fingerprint("armeabi-v7a", &so, &zero).unwrap());
         let err2 = verify_pepper_fingerprint("armeabi-v7a", &so, &pepper).unwrap_err();
         assert!(err2.to_string().contains("armeabi-v7a"));
     }
@@ -305,10 +305,7 @@ mod tests {
         // Patchable key slot + matching marker passes.
         so[192..192 + 16].copy_from_slice(&PEPPER_FP_SENTINEL);
         so[192 + 16..192 + 24].copy_from_slice(&pepper_tag);
-        assert_eq!(
-            verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap(),
-            true
-        );
+        assert!(verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap());
 
         // Patchable key slot + mismatching marker fails closed.
         let err_mismatch = verify_pepper_fingerprint("arm64-v8a", &so, &zero).unwrap_err();

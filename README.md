@@ -68,7 +68,7 @@ android-shield/
 运行时日志默认在编译期剥离（Release 不带日志字符串、不链接 liblog）；调试时对两个脚本均设置 SHIELD_DEBUG_LOGS=1 可开启 logcat 输出。
 RASP 反调试/反注入自检默认开启（SHIELD_ANTI_DEBUG，Release 默认 ON）；本地联调时对 build-native.sh 设置 SHIELD_ANTI_DEBUG=0 可关闭。
 VMP 热点方法 Top-20 采样默认关闭（SHIELD_PROFILE_HOT，Release 默认 OFF，关闭时零开销且不链接 liblog）；对 build-native.sh 设置 SHIELD_PROFILE_HOT=1 开启后，每约 5 秒向 logcat 标签 ShieldHotProf 打印按 inclusive 总耗时排序的 Top 20（方法索引与 vmp-mapping 对应；采样表容纳 65536 个不同方法，表满后新方法的样本被丢弃并在 dump 中打印 WARNING table_full 与累计丢弃数，出现该告警时排行可能漏掉热点方法）。
-每次 `protect` 生成 per-APK 随机主密钥并以随机份额槽位回填各 ABI 的 `libshield.so`（全部 ABI 库均带槽位时启用，旧库回退快速模式根密钥）；可选私有发版因子 `SHIELD_PRIVATE_PEPPER` 须在 `build-native.sh` 与 `protect` 两处设置同一值，原始口令不入产物。
+每次 `protect` 生成 per-APK 随机主密钥并以随机份额槽位回填各 ABI 的 `libshield.so`（全部 ABI 库均带槽位时启用，旧库回退内建根密钥）；可选私有发版因子 `SHIELD_PRIVATE_PEPPER` 须在 `build-native.sh` 与 `protect` 两处设置同一值，原始口令不入产物。
 
 ## 加固前后的产物变化
 
@@ -76,7 +76,7 @@ VMP 热点方法 Top-20 采样默认关闭（SHIELD_PROFILE_HOT，Release 默认
   `VmpRuntime.exec*` 的桩；真实逻辑降级为 VMP 字节码，加密存入
   `assets/shield.dat`（ChaCha20-Poly1305，`STORED` 不压缩）。
 - 注入文件：`lib/<abi>/libshield.so`（VMP 解释器）与
-  `vmp-bridge.dex`（追加为 `classes{N+1}.dex`，含 `VmpRuntime`）。
+  `vmp-bridge.dex`（仅启用 VMP 时追加为 `classes{N+1}.dex`，默认 `dexEncrypt` `standalone-shell` 模式下成为唯一 `classes.dex`，含 `VmpRuntime`）。
 - 未选中的代码（UI、AndroidX、Compose、生成代码、三方库及被跳过的方法）
   保持明文 DEX；资源、assets 与原有 native 库等未改动条目原样
   复制压缩流，不重新压缩。
