@@ -179,14 +179,21 @@ pub(super) fn find_pepper_fingerprint(so_bytes: &[u8]) -> Option<[u8; 8]> {
 /// Verify that `lib/<abi>/libshield.so` was built with the same
 /// `SHIELD_PRIVATE_PEPPER` as the current CLI invocation. Returns:
 /// - `Ok(true)` when the marker is present and matches,
-/// - `Ok(false)` when an older `.so` has no fingerprint marker,
-/// - `Err(...)` when the marker is present and mismatches.
+/// - `Ok(false)` when a legacy static-key `.so` (no patchable key slot) has no
+///   fingerprint marker,
+/// - `Err(...)` when a patchable-key-slot `.so` lacks the fingerprint marker
+///   (fail-closed), or when the marker is present and mismatches.
 pub(super) fn verify_pepper_fingerprint(
     abi: &str,
     so_bytes: &[u8],
     expected_pepper_digest: &[u8; 32],
 ) -> Result<bool, PipelineError> {
     let Some(actual) = find_pepper_fingerprint(so_bytes) else {
+        if has_patchable_key_slot(so_bytes) {
+            return Err(message(format!(
+                "lib/{abi}/libshield.so has a patchable key slot but is missing the SHLD_PFP_V1 pepper fingerprint marker; rebuild with the latest scripts/build-native.sh"
+            )));
+        }
         return Ok(false);
     };
     let expected = pepper_fingerprint(expected_pepper_digest);
@@ -276,5 +283,35 @@ mod tests {
         assert_eq!(verify_pepper_fingerprint("armeabi-v7a", &so, &zero).unwrap(), true);
         let err2 = verify_pepper_fingerprint("armeabi-v7a", &so, &pepper).unwrap_err();
         assert!(err2.to_string().contains("armeabi-v7a"));
+    }
+
+    #[test]
+    fn patchable_key_slot_requires_pepper_fingerprint_marker() {
+        let zero = [0u8; 32];
+        let pepper = sha256(b"SHLD_PEPPER_V1test-pepper");
+        let pepper_tag = pepper_fingerprint(&pepper);
+
+        let mut so = vec![0u8; 256];
+        so[64..64 + 16].copy_from_slice(&KEY_SLOT_SENTINEL);
+        assert!(has_patchable_key_slot(&so));
+
+        // Patchable key slot + missing SHLD_PFP_V1 marker fails closed.
+        let err = verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("arm64-v8a"));
+        assert!(msg.contains("SHLD_PFP_V1"));
+        assert!(msg.contains("scripts/build-native.sh"));
+
+        // Patchable key slot + matching marker passes.
+        so[192..192 + 16].copy_from_slice(&PEPPER_FP_SENTINEL);
+        so[192 + 16..192 + 24].copy_from_slice(&pepper_tag);
+        assert_eq!(
+            verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap(),
+            true
+        );
+
+        // Patchable key slot + mismatching marker fails closed.
+        let err_mismatch = verify_pepper_fingerprint("arm64-v8a", &so, &zero).unwrap_err();
+        assert!(err_mismatch.to_string().contains("SHIELD_PRIVATE_PEPPER"));
     }
 }

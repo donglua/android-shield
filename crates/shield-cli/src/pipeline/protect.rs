@@ -1396,12 +1396,7 @@ impl<'a> ProtectContext<'a> {
             let mut patched_libraries: Vec<(String, Vec<u8>)> =
                 Vec::with_capacity(options.native_libraries.len());
             for (abi, bytes) in &options.native_libraries {
-                let has_marker = verify_pepper_fingerprint(abi, bytes, &pepper_digest)?;
-                if !has_marker && has_patchable_key_slot(bytes) {
-                    report.warnings.push(format!(
-                        "lib/{abi}/libshield.so has no pepper fingerprint marker;                          rebuild with the latest scripts/build-native.sh to enable                          SHIELD_PRIVATE_PEPPER mismatch checks"
-                    ));
-                }
+                verify_pepper_fingerprint(abi, bytes, &pepper_digest)?;
                 let mut lib_bytes = bytes.clone();
                 if let Some(ref master) = per_apk_master_key {
                     patch_libshield_key_slot(&mut lib_bytes, master, &pepper_digest)?;
