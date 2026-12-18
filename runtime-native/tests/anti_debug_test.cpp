@@ -1,6 +1,7 @@
 #include <shield/anti_debug.hpp>
 
 #include <iostream>
+#include <limits>
 
 namespace {
 
@@ -25,6 +26,15 @@ int main() {
 
     CHECK(!shield::rasp::parse_tracer_pid("Name:\tapp\nPid:\t999\n", &pid));
     CHECK(pid == 0);
+
+    CHECK(shield::rasp::parse_tracer_pid("TracerPid:\t999999999999999999999\n", &pid));
+    CHECK(pid == std::numeric_limits<int>::max());
+
+    CHECK(shield::rasp::parse_tracer_pid("TracerPid:\t-999999999999999999999\n", &pid));
+    CHECK(pid == std::numeric_limits<int>::min());
+
+    CHECK(shield::rasp::parse_tracer_pid("TracerPid:\t-42\r\n", &pid));
+    CHECK(pid == -42);
 
     // /proc/self/maps hook scanning.
     const char* clean_maps =

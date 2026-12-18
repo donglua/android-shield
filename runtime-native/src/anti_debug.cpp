@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <pthread.h>
 
 #include <shield/runtime_state.hpp>
@@ -115,18 +116,29 @@ bool parse_tracer_pid(std::string_view status_text, int* out_pid) noexcept {
                 }
                 int pid = 0;
                 bool any_digit = false;
+                bool overflow = false;
+                constexpr int kMaxInt = std::numeric_limits<int>::max();
                 while (i < rest.size() &&
                        std::isdigit(static_cast<unsigned char>(rest[i]))) {
                     any_digit = true;
-                    pid = pid * 10 + (rest[i] - '0');
+                    const int digit = rest[i] - '0';
+                    if (overflow || pid > (kMaxInt - digit) / 10) {
+                        overflow = true;
+                    } else {
+                        pid = pid * 10 + digit;
+                    }
                     ++i;
                 }
                 if (any_digit) {
-                    if (neg) pid = -pid;
+                    if (overflow) {
+                        pid = neg ? std::numeric_limits<int>::min() : kMaxInt;
+                    } else if (neg) {
+                        pid = -pid;
+                    }
                     if (out_pid != nullptr) {
                         *out_pid = pid;
                     }
-                    return pid != 0;
+                    return overflow || pid != 0;
                 }
             }
             return false;
