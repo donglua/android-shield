@@ -1167,7 +1167,7 @@ private:
             }
             bool match = (t.catch_type_idx == 0xffffffffu);
             if (!match && env_ != nullptr && throwable != nullptr) {
-                const runtime::ResolutionHandle& catch_cls =
+                const runtime::ResolutionHandle catch_cls =
                     resolve_class(t.catch_type_idx);
                 if (catch_cls) {
                     match =
@@ -1261,13 +1261,14 @@ private:
     // keyed by pool index and call shape sits in front of the
     // process-wide resolution cache. Loop iterations repeat the
     // same pool indices, so the hot path is an integer compare
-    // with no string hashing, locking, or handle copy; the
-    // global cache provides cross-call reuse and loader
-    // isolation. A slot collision simply replaces the entry and
-    // re-resolves through the global cache. Failures are not
-    // stored at either level. The returned reference is valid
-    // until the next local resolution that replaces its slot;
-    // callers use it only for the immediate JNI call.
+    // with no string hashing or locking; the global cache
+    // provides cross-call reuse and loader isolation. A slot
+    // collision simply replaces the entry and re-resolves
+    // through the global cache. Failures are not stored at
+    // either level. Returns a ResolutionHandle by value (one
+    // atomic refcount bump on hit) so subsequent local
+    // resolutions or cache flushes cannot invalidate a handle
+    // still held by the caller.
     enum LocalKind : std::uint32_t {
         kLocalClass = 0,
         kLocalMethodInstance = 1,
@@ -1310,7 +1311,7 @@ private:
         tls_resolution_cache().clear();
     }
     template <typename Resolver>
-    const runtime::ResolutionHandle& local_resolve(
+    runtime::ResolutionHandle local_resolve(
         std::uint64_t key, Resolver&& resolver) noexcept {
         // Persist the 256-slot thread_local direct-mapped L1 cache across
         // calls on the same thread so hot methods do not heap-allocate or
@@ -1341,8 +1342,7 @@ private:
         runtime::ResolutionHandle resolved = resolver();
         refresh_cache_tokens();
         if (!resolved) {
-            static const runtime::ResolutionHandle empty;
-            return empty;
+            return runtime::ResolutionHandle();
         }
         if (cache.program_id != program_.program_id ||
             cache.loader_gen != cached_loader_gen_ ||
@@ -1355,13 +1355,13 @@ private:
                 &flush_tls_resolution_cache);
         }
         slot.key = key;
-        slot.handle = std::move(resolved);
-        return slot.handle;
+        slot.handle = resolved;
+        return resolved;
     }
 
     // On failure the handle is empty and the JNI exception is
     // left pending, matching the uncached FindClass contract.
-    const runtime::ResolutionHandle& resolve_class(
+    runtime::ResolutionHandle resolve_class(
         std::uint32_t type_idx) noexcept {
         return local_resolve(local_key(type_idx, kLocalClass), [&] {
             const char* name = type_findclass_name(type_idx);
@@ -1932,7 +1932,7 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
                 }
             }
             if (wrapper != nullptr) {
-                const runtime::ResolutionHandle& type_field = local_resolve(
+                const runtime::ResolutionHandle type_field = local_resolve(
                     local_key(static_cast<std::uint8_t>(desc[0]),
                               kLocalPrimitiveTypeField),
                     [&] {
@@ -1952,7 +1952,7 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
                 pc_ += 6;
                 return Flow::kContinue;
             }
-            const runtime::ResolutionHandle& cls = resolve_class(type_idx);
+            const runtime::ResolutionHandle cls = resolve_class(type_idx);
             if (!cls) {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
@@ -1977,7 +1977,7 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
                 pc_ += 6;
                 return Flow::kContinue;
             }
-            const runtime::ResolutionHandle& cls = resolve_class(type_idx);
+            const runtime::ResolutionHandle cls = resolve_class(type_idx);
             if (!cls) {
                 if (jni_failed(flow)) return flow;
                 return fail_flow(Status::kInvalidOpcode);
@@ -2013,7 +2013,7 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
             }
             const char* name = program_.pools.string_at(method->name_str_idx);
             const char* desc = program_.pools.string_at(method->desc_str_idx);
-            const runtime::ResolutionHandle& ctor = local_resolve(
+            const runtime::ResolutionHandle ctor = local_resolve(
                 (static_cast<std::uint64_t>(type_idx) << 36) |
                     local_key(method_idx, kLocalCtorObject),
                 [&] {
@@ -2039,7 +2039,7 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
             if (!reg_ok(c[1])) return fail_flow(Status::kRegisterOutOfBounds);
             jobject ref = frame_.regs[c[1]].ref_handle;
             if (ref != nullptr) {
-                const runtime::ResolutionHandle& cls =
+                const runtime::ResolutionHandle cls =
                     resolve_class(read_u32_le(c + 2));
                 if (!cls) {
                     if (jni_failed(flow)) return flow;
@@ -2058,7 +2058,7 @@ Flow Runner::do_object(std::uint8_t op) noexcept {
             jobject ref = frame_.regs[c[2]].ref_handle;
             std::int32_t result = 0;
             if (ref != nullptr) {
-                const runtime::ResolutionHandle& cls =
+                const runtime::ResolutionHandle cls =
                     resolve_class(read_u32_le(c + 3));
                 if (!cls) {
                     if (jni_failed(flow)) return flow;
@@ -2098,7 +2098,7 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
         }
         // Object / nested array component (per-frame + global cached,
         // stack-buffered for normal class names to avoid heap churn).
-        const runtime::ResolutionHandle& elem_cls = local_resolve(
+        const runtime::ResolutionHandle elem_cls = local_resolve(
             local_key(type_idx, kLocalArrayElemClass),
             [&]() -> runtime::ResolutionHandle {
                 char stack_buf[256];
@@ -2216,7 +2216,7 @@ Flow Runner::do_array(std::uint8_t op) noexcept {
                         elem_kind = slot->array_elem_kind;
                     }
                 } else {
-                    const runtime::ResolutionHandle& array_cls =
+                    const runtime::ResolutionHandle array_cls =
                         local_resolve(
                             local_key(wide ? 1 : 0, kLocalArrayClass),
                             [&] {
@@ -2456,7 +2456,7 @@ Flow Runner::do_field(std::uint8_t op) noexcept {
     }
     const char* name = program_.pools.string_at(field->name_str_idx);
     const char* desc = program_.pools.string_at(field->desc_str_idx);
-    const runtime::ResolutionHandle& resolved = local_resolve(
+    const runtime::ResolutionHandle resolved = local_resolve(
         local_key(field_idx, is_static ? kLocalFieldStatic
                                        : kLocalFieldInstance),
         [&] {
@@ -2751,7 +2751,7 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
                                 const container::DispatchEntry& entry =
                                     program_.dispatch
                                         .entries[slice.entries_start + i];
-                                const runtime::ResolutionHandle& entry_cls =
+                                const runtime::ResolutionHandle entry_cls =
                                     resolve_class(entry.receiver_type_idx);
                                 const bool match =
                                     entry_cls &&
@@ -2836,7 +2836,7 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
                     const container::DispatchEntry& entry =
                         program_.dispatch
                             .entries[slice.entries_start + i];
-                    const runtime::ResolutionHandle& entry_cls =
+                    const runtime::ResolutionHandle entry_cls =
                         resolve_class(entry.receiver_type_idx);
                     const bool match =
                         entry_cls &&
@@ -3001,7 +3001,7 @@ bool Runner::invoke_vmp_direct(std::uint8_t op,
             jobject lock_obj = receiver;
             std::uint16_t lock_slot = receiver_slot;
             if (target->is_static()) {
-                const runtime::ResolutionHandle& cls =
+                const runtime::ResolutionHandle cls =
                     resolve_class(target->declaring_class_idx);
                 lock_obj = cls ? cls.cls() : nullptr;
                 if (lock_obj != nullptr && child_frame.free_slots > 4) {
@@ -3154,7 +3154,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
                     program_.pools.string_at(method->desc_str_idx);
                 const char* owner_name =
                     type_findclass_name(method->owner_type_idx);
-                const runtime::ResolutionHandle& resolved = local_resolve(
+                const runtime::ResolutionHandle resolved = local_resolve(
                     local_key(method_idx, kLocalMethodInstance), [&] {
                         return runtime::resolve_method_cached(
                             env_, false, owner_name, name, desc);
@@ -3246,7 +3246,7 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
     if (op == INVOKE_DIRECT && receiver == nullptr && receiver_alias != 0 &&
         frame_.has_uninit_flow &&
         frame_.uninit_strings.contains(receiver_alias)) {
-        const runtime::ResolutionHandle& ctor = local_resolve(
+        const runtime::ResolutionHandle ctor = local_resolve(
             local_key(method_idx, kLocalMethodInstance), [&] {
                 return runtime::resolve_method_cached(
                     env_, false, type_findclass_name(method->owner_type_idx),
@@ -3295,28 +3295,25 @@ Flow Runner::do_invoke(std::uint8_t op) noexcept {
     const char* owner_name = type_findclass_name(method->owner_type_idx);
     // Bypass ThreadLocalCache for INVOKE_SUPER because its key must include
     // meta_.declaring_class_idx; the global cache already keys on declaring_name.
-    runtime::ResolutionHandle super_resolved;
-    const runtime::ResolutionHandle* resolved_ptr = nullptr;
+    runtime::ResolutionHandle resolved;
     if (op == INVOKE_SUPER) {
         const char* declaring_name =
             type_findclass_name(meta_.declaring_class_idx);
-        super_resolved =
+        resolved =
             declaring_name != nullptr
                 ? runtime::resolve_super_method_cached(
                       env_, declaring_name, owner_name, name, desc)
                 : runtime::resolve_method_cached(env_, false, owner_name, name,
                                                  desc);
         refresh_cache_tokens();
-        resolved_ptr = &super_resolved;
     } else {
         const std::uint32_t local_kind =
             is_static ? kLocalMethodStatic : kLocalMethodInstance;
-        resolved_ptr = &local_resolve(local_key(method_idx, local_kind), [&] {
+        resolved = local_resolve(local_key(method_idx, local_kind), [&] {
             return runtime::resolve_method_cached(env_, is_static, owner_name,
                                                   name, desc);
         });
     }
-    const runtime::ResolutionHandle& resolved = *resolved_ptr;
     if (!resolved) {
         if (jni_failed(flow)) return flow;
         return fail_flow(Status::kInvalidOpcode);
