@@ -1086,7 +1086,7 @@ fn scope_auto_excludes_generated_and_reports_zero_hit_and_package_drift() {
 
     // Zero-hit user include and exclude rules produce warnings
     let zero_cfg = Config::parse(
-            "version: 1\nvmp:\n  scope: all\n  rules:\n    include:\n      - com.example.Calc#*\n      - com.example.Ghost#*\n    exclude:\n      - com.example.MissingExclude#*\n",
+            "version: 1\nvmp:\n  scope: all\n  skipTrivial: false\n  rules:\n    include:\n      - com.example.Calc#*\n      - com.example.Ghost#*\n    exclude:\n      - com.example.MissingExclude#*\n",
         )
         .unwrap();
     let (_signed, zero_report) = protect(
@@ -2924,4 +2924,98 @@ fn report_json_dex_encrypt_metrics_zero_denominator_and_partial_exemption() {
         partial_shell_json.contains("\"encryption_rate_percent\": 66.67"),
         "{partial_shell_json}"
     );
+}
+
+#[test]
+fn r8_explicit_include_bypasses_third_party_skip_for_renamed_method() {
+    let mapping = R8Mapping::parse(
+        "com.google.gson.SampleAdapter -> a.b:
+    int calculate(int,int) -> add
+    int doubleValue(int) -> twice
+",
+    )
+    .unwrap();
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let apk = write_zip(&[
+        WriteEntry::new(
+            "AndroidManifest.xml",
+            CompressionMethod::Deflated,
+            fixture_manifest_with_application(),
+        ),
+        WriteEntry::new(
+            "classes.dex",
+            CompressionMethod::Deflated,
+            fixture_dex_with_descriptor("La/b;"),
+        ),
+    ])
+    .unwrap();
+
+    // Without an explicit include, both methods are skipped as ThirdPartyLibrary.
+    let default_cfg = Config::parse(
+        "version: 1\nabiFilter: arm64-only\nvmp:\n  scope: all\n  skipTrivial: false\n",
+    )
+    .unwrap();
+    let (_, default_report) = protect(
+        &apk,
+        &ProtectOptions {
+            config: &default_cfg,
+            r8_mapping: Some(&mapping),
+            signing_key: &key,
+            bridge_dex: Some(fixture_bridge_dex()),
+            native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+            seed: Some(90),
+        },
+    )
+    .unwrap();
+    assert!(default_report.protected.is_empty());
+    assert!(default_report
+        .skipped
+        .iter()
+        .any(|s| s.method_name == "add" && s.reason == SkipReason::ThirdPartyLibrary));
+    assert!(default_report
+        .skipped
+        .iter()
+        .any(|s| s.method_name == "twice" && s.reason == SkipReason::ThirdPartyLibrary));
+
+    // With an explicit include using the original class and method name,
+    // `add` (originally `calculate`) bypasses ThirdPartyLibrary and is protected.
+    let include_cfg = Config::parse(
+        "version: 1\nabiFilter: arm64-only\nvmp:\n  scope: all\n  skipTrivial: false\n  rules:\n    include:\n      - com.google.gson.SampleAdapter#calculate\n",
+    )
+    .unwrap();
+    let (_, include_report) = protect(
+        &apk,
+        &ProtectOptions {
+            config: &include_cfg,
+            r8_mapping: Some(&mapping),
+            signing_key: &key,
+            bridge_dex: Some(fixture_bridge_dex()),
+            native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
+            seed: Some(91),
+        },
+    )
+    .unwrap();
+    assert!(
+        include_report
+            .protected
+            .iter()
+            .any(|p| p.class_name == "a.b" && p.method_name == "add"),
+        "expected renamed method add (orig calculate) to be protected, got protected={:?} skipped={:?}",
+        include_report.protected,
+        include_report.skipped
+    );
+    assert!(!include_report
+        .skipped
+        .iter()
+        .any(|s| s.method_name == "add" && s.reason == SkipReason::ThirdPartyLibrary));
+    // With an explicit include under scope=all, non-matching methods are
+    // not selected at all, so twice is neither protected nor skipped.
+    assert!(!include_report
+        .protected
+        .iter()
+        .any(|p| p.method_name == "twice"));
+    assert!(!include_report
+        .skipped
+        .iter()
+        .any(|s| s.method_name == "twice"));
 }

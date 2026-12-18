@@ -2530,40 +2530,8 @@ pub fn select_methods_with_indexes(
 
             // Candidate name tuples: DEX names first, then original
             // names recovered through the R8 mapping.
-            let mut candidates: Vec<(String, String, String, String)> = vec![(
-                class_name.clone(),
-                method_name.to_string(),
-                params.clone(),
-                return_type.to_string(),
-            )];
-            if let (Some(mapping), Some(orig_class)) = (r8, &original_class) {
-                let dex_params_as_original = translate_params(&params, &|obf| {
-                    mapping.original_class(obf).map(str::to_string)
-                });
-                let dex_return_as_original = translate_params(return_type, &|obf| {
-                    mapping.original_class(obf).map(str::to_string)
-                });
-                for orig in mapping.original_methods(&class_name, method_name) {
-                    if orig.original_params == dex_params_as_original {
-                        candidates.push((
-                            orig_class.clone(),
-                            orig.original_name.clone(),
-                            orig.original_params.clone(),
-                            orig.original_return.clone(),
-                        ));
-                    }
-                }
-                // Class renamed but method not (or not in mapping):
-                // still allow original class name with DEX method name.
-                if candidates.len() == 1 {
-                    candidates.push((
-                        orig_class.clone(),
-                        method_name.to_string(),
-                        dex_params_as_original,
-                        dex_return_as_original,
-                    ));
-                }
-            }
+            let candidates =
+                method_match_candidates(&class_name, method_name, &params, return_type, r8);
 
             let mut any_include = false;
             for (idx, pattern) in rules.include.iter().enumerate() {
@@ -3166,29 +3134,76 @@ pub fn check_third_party_library_with_r8(
     Ok(())
 }
 
+/// Candidate `(class_name, method_name, params, return_type)` tuples for rule
+/// matching and R8-aware skip/bypass checks: the raw DEX tuple first, followed
+/// by original names recovered through `r8` (filtered by
+/// `orig.original_params == dex_params_as_original`). When the class is renamed
+/// but no matching method entry exists in `r8`, falls back to `orig_class` with
+/// the DEX method name and translated parameter/return descriptors.
+pub fn method_match_candidates(
+    class_descriptor: &str,
+    method_name: &str,
+    params: &str,
+    return_type: &str,
+    r8: Option<&R8Mapping>,
+) -> Vec<(String, String, String, String)> {
+    let class_name = normalize_class_name(class_descriptor);
+    let mut candidates = vec![(
+        class_name.clone(),
+        method_name.to_string(),
+        params.to_string(),
+        return_type.to_string(),
+    )];
+    let Some(mapping) = r8 else {
+        return candidates;
+    };
+    let Some(orig_class) = mapping.original_class(&class_name) else {
+        return candidates;
+    };
+    let dex_params_as_original = translate_params(params, &|obf| {
+        mapping.original_class(obf).map(str::to_string)
+    });
+    let dex_return_as_original = translate_params(return_type, &|obf| {
+        mapping.original_class(obf).map(str::to_string)
+    });
+    for orig in mapping.original_methods(&class_name, method_name) {
+        if orig.original_params == dex_params_as_original {
+            candidates.push((
+                orig_class.to_string(),
+                orig.original_name.clone(),
+                orig.original_params.clone(),
+                orig.original_return.clone(),
+            ));
+        }
+    }
+    // Class renamed but method not (or not in mapping):
+    // still allow original class name with DEX method name.
+    if candidates.len() == 1 {
+        candidates.push((
+            orig_class.to_string(),
+            method_name.to_string(),
+            dex_params_as_original,
+            dex_return_as_original,
+        ));
+    }
+    candidates
+}
+
 /// Same as [`check_hot_ui_method`], but also resolves R8-obfuscated class,
-/// method, and parameter descriptor names through `r8` when provided.
+/// method, and parameter descriptor names through `r8` when provided, with
+/// overload filtering consistent with [`method_match_candidates`].
 pub fn check_hot_ui_method_with_r8(
     class_descriptor: &str,
     method_name: &str,
     proto_or_params: &str,
     r8: Option<&R8Mapping>,
 ) -> Result<(), SkipReason> {
-    check_hot_ui_method(class_descriptor, method_name, proto_or_params)?;
-    let Some(r8) = r8 else {
-        return Ok(());
-    };
-    let orig_class = r8.original_class(class_descriptor).unwrap_or(class_descriptor);
-    let translated_params = translate_params(proto_or_params, &|obf| {
-        r8.original_class(obf).map(str::to_string)
-    });
-    check_hot_ui_method(orig_class, method_name, &translated_params)?;
-    for orig_method in r8.original_methods(class_descriptor, method_name) {
-        check_hot_ui_method(
-            &orig_method.original_class,
-            &orig_method.original_name,
-            &orig_method.original_params,
-        )?;
+    let params = proto_or_params
+        .find(')')
+        .map_or(proto_or_params, |end| &proto_or_params[..=end]);
+    for (cls, name, p, _) in method_match_candidates(class_descriptor, method_name, params, "", r8)
+    {
+        check_hot_ui_method(&cls, &name, &p)?;
     }
     Ok(())
 }
@@ -4319,6 +4334,71 @@ com.example.RiskEngine -> re1:
             check_hot_ui_method_with_r8("Lre1;", "s", "(I)", Some(&mapping)),
             Ok(())
         );
+    }
+
+    #[test]
+    fn check_hot_ui_method_with_r8_filters_by_overload_params() {
+        // Two overloads merged onto the same obfuscated name `d`: only the
+        // `(Canvas)` overload is a hot UI method; `(int)` must not be skipped.
+        let mapping = R8Mapping::parse(
+            "com.example.ChartView -> cv1:
+                 void onDraw(android.graphics.Canvas) -> d
+                 void helper(int) -> d
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            check_hot_ui_method_with_r8(
+                "Lcv1;",
+                "d",
+                "(Landroid/graphics/Canvas;)",
+                Some(&mapping)
+            ),
+            Err(SkipReason::HotUiMethod)
+        );
+        assert_eq!(
+            check_hot_ui_method_with_r8("Lcv1;", "d", "(I)", Some(&mapping)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn method_match_candidates_resolves_renamed_method_and_descriptors() {
+        let mapping = R8Mapping::parse(
+            "com.google.gson.TypeAdapter -> g1:
+                 com.google.gson.JsonElement write(com.google.gson.JsonObject) -> a
+com.google.gson.JsonObject -> g2:
+com.google.gson.JsonElement -> g3:
+",
+        )
+        .unwrap();
+
+        let candidates = method_match_candidates("Lg1;", "a", "(Lg2;)", "Lg3;", Some(&mapping));
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(
+            candidates[0],
+            (
+                "g1".to_string(),
+                "a".to_string(),
+                "(Lg2;)".to_string(),
+                "Lg3;".to_string()
+            )
+        );
+        assert_eq!(
+            candidates[1],
+            (
+                "com.google.gson.TypeAdapter".to_string(),
+                "write".to_string(),
+                "(Lcom/google/gson/JsonObject;)".to_string(),
+                "Lcom/google/gson/JsonElement;".to_string()
+            )
+        );
+
+        let pat = MethodPattern::parse("com.google.gson.TypeAdapter#write").unwrap();
+        assert!(candidates
+            .iter()
+            .any(|(c, m, p, r)| pat.matches(c, m, p, r)));
     }
 
     #[test]

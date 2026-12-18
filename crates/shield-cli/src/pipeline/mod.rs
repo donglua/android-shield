@@ -48,9 +48,9 @@ use shield_dex::remap::{
 use shield_dex::rules::{
     check_caller_classloader_sensitive, check_dex_features, check_eligibility,
     check_hot_ui_method_with_r8, check_invoke_super_interface, check_third_party_library_with_r8,
-    check_trivial_method, estimate_stub_additions_for_signatures, select_methods_with_indexes,
-    AutoExcludeIndex, FlutterExcludeIndex, HotPathExcludeIndex, IndexCapacity, R8Mapping,
-    SelectedMethod, SkipReason,
+    check_trivial_method, estimate_stub_additions_for_signatures, method_match_candidates,
+    select_methods_with_indexes, AutoExcludeIndex, FlutterExcludeIndex, HotPathExcludeIndex,
+    IndexCapacity, R8Mapping, SelectedMethod, SkipReason,
 };
 use shield_dex::shld_emit::emit_sections_with_dispatch;
 use shield_dex::stub::{generate_stub, StubSpec};

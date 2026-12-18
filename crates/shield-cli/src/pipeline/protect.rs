@@ -743,29 +743,19 @@ impl<'a> ProtectContext<'a> {
                                 })
                                 .and_then(|()| {
                                     if config.skip_third_party && !method.via_annotation {
+                                        let candidates = method_match_candidates(
+                                            &method.class_name,
+                                            &method.method_name,
+                                            &method.params,
+                                            &method.return_type,
+                                            options.r8_mapping,
+                                        );
                                         let explicitly_included =
                                             explicit_includes.iter().any(|pat| {
-                                                pat.matches(
-                                                    &method.class_name,
-                                                    &method.method_name,
-                                                    &method.params,
-                                                    &method.return_type,
-                                                )
+                                                candidates
+                                                    .iter()
+                                                    .any(|(c, m, p, r)| pat.matches(c, m, p, r))
                                             });
-                                        let explicitly_included = explicitly_included
-                                            || options
-                                                .r8_mapping
-                                                .and_then(|m| m.original_class(&method.class_name))
-                                                .is_some_and(|orig_class| {
-                                                    explicit_includes.iter().any(|pat| {
-                                                        pat.matches(
-                                                            orig_class,
-                                                            &method.method_name,
-                                                            &method.params,
-                                                            &method.return_type,
-                                                        )
-                                                    })
-                                                });
                                         if explicitly_included {
                                             Ok(())
                                         } else {
