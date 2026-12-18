@@ -98,16 +98,16 @@ flags 直接拒绝。
 Nonce 与密钥派生约定：
 
 - **防 Nonce 复用**：各 Section 严禁共用 `(Key, Nonce)`，统一按 `section_nonce = base_nonce XOR le_u96(section_index)` 为第 `section_index` 个 Section 派生唯一 96-bit Nonce。
-- **双模式密钥来源与威胁模型**：
-  - **快速模式（`mode: fast`）**：定位为本地联调与快速出包。由预编译通用 `libshield.so` 内置根密钥结合容器 `salt`（及可选 APK 签名证书摘要）派生每次打包的会话密钥，实现抗 `jadx` 静态反编译与 AEAD 防篡改；明确**不抗针对通用 `.so` 的离线通用脱壳**。
-  - **强加固模式（`mode: hardened`）**：定位为一包一壳的商用高对抗模式。每次打包生成独立主密钥并拆分为密钥碎片，直接混编嵌入现场编译的专属 `libshield.so` 控制流与常量逻辑中，与 OLLVM 混淆及定制 Opcode 分发深度耦合。
+- **密钥来源与威胁模型**：
+  - 每次 `protect` 在所有注入 ABI 的 `libshield.so` 均携带可回填密钥槽位（`SHLD_KSLOT_V1`）时，使用 CSPRNG 生成每包独立的 32 字节主密钥，拆分为随机份额槽位回填至各 ABI 的 `.so`（旧库无槽位时回退内置根密钥），并结合容器 `salt` 派生 ChaCha20-Poly1305 会话密钥。
+  - 可选的 `SHIELD_PRIVATE_PEPPER` 编译期发版因子将 `libshield.so` 与构建/CI 环境绑定（并通过 `SHLD_PFP_V1` 指纹标记校验，避免错配），提高离线提取门槛；仍明确**不抗针对 `.so` 的完整逆向与动态脱壳**。
 
-### 3.3 双模式后端（快速模式与强加固模式）
+### 3.3 原生运行时后端（外部注入 `libshield.so`）
 
-抽取层生成的 VMP 中间表示（IR）与最终 Stub / 运行时后端解耦，支持两种打包模式：
+抽取层生成的 VMP 中间表示（IR）与最终 Stub / 运行时后端解耦。当前 CLI 无 `mode` 开关，统一通过 `--native-lib-dir` 与 `--bridge-dex` 注入经 `scripts/build-native.sh` 与 `scripts/build-bridge-dex.sh` 预编译的产物（产物不入仓，不通过 `include_bytes!` 内嵌）：
 
-- **快速模式（`mode: fast`）**：使用预编译的通用双 ABI `libshield.so`（通过 `include_bytes!` 内嵌在 `shield-cli` 中）与 Java Stub 转发。每次打包生成随机 Opcode 置换表与 ChaCha20-Poly1305 会话密钥，打包机无需 NDK，耗时在秒级。
-- **强加固模式（`mode: hardened`，扩展模式）**：复用同一份 VMP IR，由 Rust 代码生成器输出本次打包专属的 C++ Opcode 分发逻辑（随机化 Computed Goto 表、复合指令与内嵌密文），调用本地 OLLVM Clang 现场编译专属 `libshield.so`，实现「一包一壳、一包一指令集」。
+- 每次打包生成随机 Opcode 置换表、每包独立主密钥（槽位回填）与 ChaCha20-Poly1305 会话密钥。
+- 如需进一步提高原生库逆向成本，可在构建 `libshield.so` 时通过 `SHIELD_CLANG_BIN` 与 `SHIELD_OLLVM_FLAGS` 传入 OLLVM 兼容 Clang 及混淆参数。
 
 ### 3.4 零 `Application` 侵入加载与 MultiDex / ABI 兼容
 
@@ -124,28 +124,11 @@ Nonce 与密钥派生约定：
 
 ### 3.6 DEX 加密抽取层（`dexEncrypt`，默认关）
 
-配置 `dexEncrypt.enabled: true` 或 CLI `--dex-encrypt` 开启。开启后
-`classes2.dex` 起次级 DEX 在虚拟化 Stub 改写与保守优化之后整包
-抽取，主 DEX（`classes.dex`）始终保留在 APK 中，定义启动类
-的次级 DEX 豁免抽取（见下「边界」）：
+配置 `dexEncrypt.enabled: true` 或 CLI `--dex-encrypt` 开启。默认入口模式为 `standalone-shell`（双入口独立壳，`dexEncrypt.entryMode: provider` 已弃用）：
 
-- **主机端**：每个抽取 DEX 以最终字节优先做 raw LZ4 block 压缩
-  （无体积收益时原文），写入 `SHLD` 容器 `0x0100` 段（每 DEX
-  一段，按原 DEX 序号升序，段 flags=2，原文为 0；flags=1
-  DEFLATE 保留向后兼容）；段明文为 `dex_index | raw_size |
-  compressed_size | crc32`（各 u32）加对应载荷流，与 VMP 段共用同一容器、会话密钥
-  与 AEAD。抽取的 DEX 条目随后从 APK 移除，桥接 DEX 追加为现有
-  最大 DEX 序号的下一位（无豁免时即 `classes2.dex`）。二进制 Manifest 结构化改写注入
-  `<provider android:name="com.shield.rt.ShieldProvider"
-  android:authorities="<manifest包名>.shield.provider"
-  android:exported="false" android:initOrder="2147483647">` 作为
-  `<application>` 首个子元素：缺失字符串追加进字符串池（清除
-  sorted 标志）、资源映射补齐框架属性 ID、无 Android 命名空间
-  声明时补声明；已声明同类 Provider 或 authority 冲突、缺
-  `<application>`、Manifest 无法解析时 protect 直接报错，不产出
-  Provider 装不上的 APK。开启抽取时 `--bridge-dex`（且其中必须
-  含 `ShieldProvider` 类）与 `--native-lib-dir` 为硬性要求；单
-  DEX 应用开启后只警告、不抽取、不注入 Provider。
+- **默认 `standalone-shell` 模式**：在虚拟化 Stub 改写与保守优化之后，将包含主 DEX（`classes.dex`）在内的全部 `classes*.dex` 整包抽取；桥接 DEX（须含 `StubAppComponentFactory` 与 `StubApplication`）成为 APK 中唯一的 `classes.dex`。二进制 Manifest 将 `appComponentFactory` 与 Application `name` 改写为壳入口、原值存入 meta-data：API 28+ 由 `StubAppComponentFactory` 挂载并委托原工厂/Application，API 24–27 由 `StubApplication` 降级挂载。
+- **已弃用 `provider` 模式**：保留 `classes.dex` 明文，仅抽取 `classes2.dex` 起次级 DEX（单 DEX 应用只警告不抽取），并注入最高 `initOrder` 的 `com.shield.rt.ShieldProvider` 作为 `<application>` 首个子元素（若已声明同类 Provider 或 authority 冲突、缺 `<application>` 或 Manifest 无法解析则报错）。
+- **主机端打包格式**：每个抽取 DEX 以最终字节优先做 raw LZ4 block 压缩（无体积收益时原文），写入 `SHLD` 容器 `0x0100` 段（每 DEX 一段，按原 DEX 序号升序，段 `flags=2` 为 LZ4，`flags=0` 为原文，`flags=1` DEFLATE 保留向后兼容）；段明文为 `dex_index | raw_size | compressed_size | crc32`（各 u32）加对应载荷流，与 VMP 段共用同一容器、会话密钥与 AEAD。开启抽取时 `--bridge-dex` 与 `--native-lib-dir` 为硬性要求。
 - **运行时**：`ShieldProvider` 以最高 `initOrder` 在其他 Provider
   与 `Application.onCreate` 之前安装：读 `assets/shield.dat`，
   Native 侧解密容器、逐段解压（LZ4/DEFLATE/原文）并校验序号单调、尺寸、CRC 与
@@ -292,7 +275,7 @@ Nonce 与密钥派生约定：
 | `vmp.rules.exclude` | 列表，默认空 | 排除范围，优先于一切选中与 `scope` |
 | `vmp.skipTrivial` | `true`（默认）/ `false` | `true` 时自动跳过 `ACC_SYNTHETIC`/`ACC_BRIDGE`、空 `return-void`、常量返回、简单字段 getter/setter 与单次调用转发等极小方法（记为 `TRIVIAL_METHOD`），避免无收益的 JNI 往返开销 |
 | `vmp.skipHotUi` | `true`（默认）/ `false` | `true` 时自动跳过 `onDraw`/`onMeasure`/`onLayout`/`onTouchEvent`/`onBindViewHolder`/`getView`/`onAnimationUpdate`/`doFrame`/`onDrawFrame` 等每帧高频 UI 回调（记为 `HOT_UI_METHOD`），避免全量 VMP 下列表滑动与图表绘制掉帧 |
-| `vmp.skipThirdParty` | `true`（默认）/ `false` | `true` 时在 `scope: all` 下默认跳过 `androidx.*`、`android.support.*`、`kotlin.*`、`kotlinx.*`、`com.google.android.material.*`、`com.google.gson.*`、`com.google.protobuf.*`、`okhttp3.*`、`okio.*`、`retrofit2.*`、`io.netty.*`、`org.jetbrains.*` 等常见开源三方库（记为 `THIRD_PARTY_LIBRARY`）；显式 `vmp.rules.include` 或注解仍可穿透入选 |
+| `vmp.skipThirdParty` | `true`（默认）/ `false` | `true` 时在 `scope: all` 下默认跳过 `androidx.*`、`android.support.*`、`kotlin.*`、`kotlinx.*`、`com.google.android.material.*`、`com.google.gson.*`、`com.google.protobuf.*`、`okhttp3.*`、`okio.*`、`retrofit2.*`、`io.netty.*`、`io.reactivex.*`、`org.conscrypt.*`、`com.google.common.*`、`org.jetbrains.*` 等常见开源三方库（记为 `THIRD_PARTY_LIBRARY`）；显式 `vmp.rules.include` 或注解仍可穿透入选 |
 | `vmp.skipUnsupported` | `true`（默认）/ `false` | `true` 时无法虚拟化的选中方法跳过、保留原字节码、原因写入 `report.json`；`false` 时字节码降级阶段失败整单报错（适合 CI 要求选中即保护），但资格校验跳过（构造器/clinit、native/abstract、寄存器超限、不支持指令等）与整 DEX 跳过（索引溢出、不支持的 DEX 特性）两种取值下都只跳过记录 |
 
 ```bash

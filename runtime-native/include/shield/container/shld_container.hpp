@@ -272,12 +272,13 @@ Status parse_and_decrypt_shld(
 
 Status load_vmp_program(const ShldContainer& container, VmpProgram& out) noexcept;
 
-// Inflate and verify every DEX_ENCRYPTED section in directory
+// Decompress and verify every DEX_ENCRYPTED section in directory
 // order. Section plaintext is `dex_index | raw_size |
-// compressed_size | crc32` (u32 each) followed by a raw DEFLATE
-// stream of the whole DEX file; flags must be 1. Indices must be
-// >= 2 and strictly increasing, sizes and CRC must match the
-// inflated bytes, and the DEX magic must be present. Any
+// compressed_size | crc32` (u32 each) followed by the DEX payload:
+// flags=0 uncompressed, flags=1 raw DEFLATE, flags=2 raw LZ4 block.
+// Indices must start at >= 1 and be strictly increasing, sizes and
+// CRC must match the decompressed bytes, and the DEX magic must be
+// present. Any
 // violation rejects the whole payload: installing a partial set
 // of extracted DEX files would fail later with missing classes.
 Status extract_encrypted_dexes(const ShldContainer& container,

@@ -176,7 +176,7 @@ impl<'a> ProtectContext<'a> {
                 }
                 let bridge_dex = options.bridge_dex.as_deref().ok_or_else(|| {
                     message(
-                        "dexEncrypt (standalone-shell) requires --bridge-dex (carrying                      StubAppComponentFactory and StubApplication)"
+                        "dexEncrypt (standalone-shell) requires --bridge-dex (carrying StubAppComponentFactory and StubApplication)"
                             .to_string(),
                     )
                 })?;
@@ -192,14 +192,14 @@ impl<'a> ProtectContext<'a> {
                 });
                 if !has_factory || !has_stub_app {
                     return Err(message(format!(
-                        "--bridge-dex does not declare both {} and {}; rebuild it with                      scripts/build-bridge-dex.sh",
+                        "--bridge-dex does not declare both {} and {}; rebuild it with scripts/build-bridge-dex.sh",
                         isa::bridge::STUB_FACTORY_CLASS_NAME,
                         isa::bridge::STUB_APPLICATION_CLASS_NAME,
                     )));
                 }
                 if options.native_libraries.is_empty() {
                     return Err(message(
-                        "dexEncrypt (standalone-shell) requires --native-lib-dir                      (libshield.so decrypts the extracted DEX at startup)"
+                        "dexEncrypt (standalone-shell) requires --native-lib-dir (libshield.so decrypts the extracted DEX at startup)"
                             .to_string(),
                     ));
                 }

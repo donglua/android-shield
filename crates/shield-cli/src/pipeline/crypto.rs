@@ -199,7 +199,7 @@ pub(super) fn verify_pepper_fingerprint(
     let expected = pepper_fingerprint(expected_pepper_digest);
     if actual != expected {
         return Err(message(format!(
-            "SHIELD_PRIVATE_PEPPER mismatch for lib/{abi}/libshield.so: the native library              was built with a different pepper (or unset vs set) than this CLI run"
+            "SHIELD_PRIVATE_PEPPER mismatch for lib/{abi}/libshield.so: the native library was built with a different pepper (or unset vs set) than this CLI run"
         )));
     }
     Ok(true)

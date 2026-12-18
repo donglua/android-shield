@@ -156,7 +156,7 @@ Dalvik 对 `const/4 vA, 0` 与 `if-eq`/`if-eqz` 不区分标量与引用，而 J
 - `0x50–0x59`（对象与数组）：`NEW_INSTANCE`、`NEW_OBJECT`、`CHECK_CAST`、`INSTANCE_OF`、`NEW_ARRAY`、`ARRAY_LEN`、`AGET`、`APUT`、`FILL_ARRAY`、`FILLED_NEW_ARRAY`；
 - `0x60–0x6B`（字段与调用）：`IGET`/`IPUT`/`SGET`/`SPUT`、`INVOKE_VIRTUAL`/`DIRECT`/`STATIC`/`INTERFACE`/`SUPER`、`MOVE_RESULT_32`/`64`/`OBJ`；
 - `0x70–0x71`（二期预留）：`MONITOR_ENTER` / `MONITOR_EXIT`；
-- `0x80–0xFF`（强加固预留）：`mode: hardened` 动态生成的复合融合指令与花指令空间。
+- `0x80–0xFF`（预留）：后续扩展的复合融合指令与花指令空间。
 
 ### 5.5 emit 与解释器逐指令对照清单（`validate_ir`）
 
@@ -271,7 +271,7 @@ return-object v0
 
 ### 7.1 `0x0001 SEC_VMP_ISA`（256 字节置换表）
 
-固定长度 256 字节，存储本次打包随机生成的双射逆置换表 `decode_table[256]`：主机端编码查正向表 `wire_op = encode_table[canonical_op]`；设备端取指以 $O(1)$ 查表还原 `canonical_op = decode_table[wire_op]`（`mode: hardened` 下直接内联进专属 Computed Goto 表）。
+固定长度 256 字节，存储本次打包随机生成的双射逆置换表 `decode_table[256]`：主机端编码查正向表 `wire_op = encode_table[canonical_op]`；设备端取指以 $O(1)$ 查表还原 `canonical_op = decode_table[wire_op]`（当前解释器查表还原；预留给定制编译时的内联 Computed Goto 表）。
 
 ### 7.2 `0x0002 SEC_VMP_POOLS`（全局常量与符号池）
 

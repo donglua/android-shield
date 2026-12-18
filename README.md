@@ -44,7 +44,7 @@ android-shield/
 
 ## 当前状态
 
-主机端流水线已打通：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换；DEX 解析、规则匹配与资格判定、CFG/类型推断、VMP IR 降级与 SHLD 发射、Stub 生成、索引重映射与 DEX 序列化；APK 工作区装载、确定性对齐重打包、PEM/JKS/PKCS#12 密钥库（含加密 PKCS#8）、v2/v3 签名与自检；`shield-cli protect` / `inspect` / `verify` 已串联并有构造夹具端到端测试。设备端运行时代码已就绪：C++17 VMP 解释器覆盖 Canonical ISA v1 全集并与主机参考执行器做同向量等价回归，根密钥载荷派生与 JNI 注册（`nativeInit` + 十个 `exec*` 入口）已接线，`VmpRuntime` Java 桥接源码与双 ABI / bridge DEX 构建脚本已入仓。`vmp-bridge.dex` 与双 ABI `libshield.so` 已可在开发机用 JDK + Android SDK/NDK 构建（产物不入仓，见下文构建步骤）。已验证：真实多 DEX 样本 APK 的 protect、安装与主流程运行，keytool 生成的真实 JKS/PKCS#12，`apksigner` 交叉校验。可选的 DEX 加密抽取层（`dexEncrypt`，默认关）已落地：次级 DEX 整包压缩加密进载荷并从 APK 移除，启动时由最高 `initOrder` 的 `ShieldProvider` 解密装载（见 `docs/architecture.md` §3.6）。尚未完成：Native 直读 `base.apk` 的载荷主通道（当前走 `ClassLoader` 资源回退）、真机矩阵（多 Android 版本与 16 KB 页大小设备，含抽取层的多版本实机验证）与真机等价 harness（主机侧对象语义等价回归已落地：参考执行器对象堆 + 真实工具夹具 + JVM 期望值），见 `docs/vmp-audit.md` 与 `docs/compatibility.md`。
+主机端流水线已打通：单源协议与纯 Rust 协议生成工具、`SHLD` TLV 容器、ChaCha20-Poly1305（AEAD + AAD + Section Nonce）、Opcode 置换；DEX 解析、规则匹配与资格判定、CFG/类型推断、VMP IR 降级与 SHLD 发射、Stub 生成、索引重映射与 DEX 序列化；APK 工作区装载、确定性对齐重打包、PEM/JKS/PKCS#12 密钥库（含加密 PKCS#8）、v2/v3 签名与自检；`shield-cli protect` / `inspect` / `verify` 已串联并有构造夹具端到端测试。设备端运行时代码已就绪：C++17 VMP 解释器覆盖 Canonical ISA v1 全集并与主机参考执行器做同向量等价回归，根密钥载荷派生与 JNI 注册（`nativeInit` + 十个 `exec*` 入口）已接线，`VmpRuntime` Java 桥接源码与双 ABI / bridge DEX 构建脚本已入仓。`vmp-bridge.dex` 与双 ABI `libshield.so` 已可在开发机用 JDK + Android SDK/NDK 构建（产物不入仓，见下文构建步骤）。已验证：真实多 DEX 样本 APK 的 protect、安装与主流程运行，keytool 生成的真实 JKS/PKCS#12，`apksigner` 交叉校验。可选的 DEX 加密抽取层（`dexEncrypt`，默认关）已落地：默认 `standalone-shell` 双入口独立壳将全部 `classes*.dex` 以 LZ4 优先压缩加密进载荷，桥接 DEX 作为唯一 `classes.dex`，API 28+ 由 `StubAppComponentFactory`、API 24–27 由 `StubApplication` 解密装载；旧版 `provider` 模式已弃用（见 `docs/architecture.md` §3.6）。尚未完成：Native 直读 `base.apk` 的载荷主通道（当前走 `ClassLoader` 资源回退）、真机矩阵（多 Android 版本与 16 KB 页大小设备，含抽取层的多版本实机验证）与真机等价 harness（主机侧对象语义等价回归已落地：参考执行器对象堆 + 真实工具夹具 + JVM 期望值），见 `docs/vmp-audit.md` 与 `docs/compatibility.md`。
 
 ## 本地构建检查
 
@@ -81,14 +81,15 @@ VMP 热点方法 Top-20 采样默认关闭（SHIELD_PROFILE_HOT，Release 默认
   保持明文 DEX；资源、assets 与原有 native 库等未改动条目原样
   复制压缩流，不重新压缩。
 - 开启 `dexEncrypt`（配置 `dexEncrypt.enabled: true` 或 CLI
-  `--dex-encrypt`）后，`classes2.dex` 起次级 DEX 在虚拟化改写后
-  整包 DEFLATE 压缩并加密进载荷的 `0x0100` 段（每 DEX 一段）
-  并从 APK 移除，桥接 DEX 顺延为 `classes2.dex`，二进制
-  Manifest 注入 `exported=false`、最高 `initOrder` 的
-  `com.shield.rt.ShieldProvider`；主 DEX 保留。开启时必须同时
-  提供 `--bridge-dex` 与 `--native-lib-dir`，缺失或桥接 DEX
-  不含 Provider 类时 protect 直接报错。单 DEX 应用开启后只
-  警告、不抽取。
+  `--dex-encrypt`）后，默认 `standalone-shell` 模式将含主 DEX
+  在内的全部 `classes*.dex` 在虚拟化改写后以 LZ4 优先压缩并加密
+  进载荷的 `0x0100` 段（无收益时原文，`flags=1` DEFLATE 仅作兼容）
+  并从 APK 移除，桥接 DEX 成为唯一 `classes.dex`；Manifest 改写
+  为 `StubAppComponentFactory`（API 28+）与 `StubApplication`
+  （API 24–27）双入口壳。开启时必须同时提供 `--bridge-dex` 与
+  `--native-lib-dir`（缺失或缺少壳类时直接报错）；旧版
+  `--dex-entry-mode provider` 已弃用（仅抽取次级 DEX 并注入
+  `ShieldProvider`）。
 - 全部 DEX 重写索引后重新对齐打包，并用提供的 keystore 重新签名
   （v2/v3）。已含 `assets/shield.dat` 的 APK 会被拒绝作为输入，
   避免二次加固。

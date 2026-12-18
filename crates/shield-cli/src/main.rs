@@ -203,7 +203,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "expect-cert-sha256",
 ];
 
-/// Parse `--name value` and boolean `--flag` options.
+/// Parse `--name value`, `--name=value`, and boolean `--flag` options.
 fn parse_options(args: &[String]) -> Result<Options, String> {
     const BOOLEAN: &[&str] = &[
         "strict-16kb",
@@ -218,18 +218,34 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        let Some(raw_name) = arg.strip_prefix("--") else {
+        let Some(raw) = arg.strip_prefix("--") else {
             return Err(format!("unexpected argument {arg:?}\n\n{USAGE}"));
+        };
+        let (raw_name, inline_value) = match raw.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (raw, None),
         };
         let name = canonical_option(raw_name);
         if !BOOLEAN.contains(&name) && !KNOWN_OPTIONS.contains(&name) {
             return Err(format!("unknown option --{raw_name}\n\n{USAGE}"));
         }
         if BOOLEAN.contains(&name) {
+            if inline_value.is_some() {
+                return Err(format!("--{raw_name} does not take a value"));
+            }
             options
                 .entry(name.to_string())
                 .or_default()
                 .push("true".to_string());
+            i += 1;
+        } else if let Some(value) = inline_value {
+            if value.is_empty() {
+                return Err(format!("--{name} requires a value"));
+            }
+            options
+                .entry(name.to_string())
+                .or_default()
+                .push(value.to_string());
             i += 1;
         } else {
             let value = args
@@ -653,13 +669,13 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
                 .unwrap_or(false);
         if needs_runtime_assets && bridge_dex.is_none() {
             return Err(
-                "dexEncrypt requires --bridge-dex (the bridge DEX carries the                  standalone shell that decrypts the extracted DEX)"
+                "dexEncrypt requires --bridge-dex (the bridge DEX carries the standalone shell that decrypts the extracted DEX)"
                     .to_string(),
             );
         }
         if needs_runtime_assets && native_libraries.is_empty() {
             return Err(
-                "dexEncrypt requires --native-lib-dir (libshield.so decrypts                  the extracted DEX at startup)"
+                "dexEncrypt requires --native-lib-dir (libshield.so decrypts the extracted DEX at startup)"
                     .to_string(),
             );
         }
@@ -1083,5 +1099,21 @@ mod tests {
         );
 
         assert!(crate::config::DexEntryMode::parse("invalid").is_err());
+    }
+
+    #[test]
+    fn equals_syntax_works_for_value_options_and_rejects_flags_or_unknown() {
+        let eq_opts = parse_options(&["--dex-entry-mode=provider".to_string()]).unwrap();
+        assert_eq!(eq_opts["dex-entry-mode"], vec!["provider"]);
+
+        let sp_opts =
+            parse_options(&["--dex-entry-mode".to_string(), "provider".to_string()]).unwrap();
+        assert_eq!(sp_opts["dex-entry-mode"], vec!["provider"]);
+
+        let err_unknown = parse_options(&["--unknown=x".to_string()]).unwrap_err();
+        assert!(err_unknown.contains("unknown option --unknown"));
+
+        let err_bool = parse_options(&["--dex-encrypt=true".to_string()]).unwrap_err();
+        assert!(err_bool.contains("--dex-encrypt does not take a value"));
     }
 }

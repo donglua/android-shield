@@ -29,3 +29,11 @@ jobs:
 
       - name: Run sample-matrix script self-test
         run: bash scripts/tests/sample-matrix-test.sh
+
+      - name: Run InMemoryDexLoaderHelper JVM test
+        run: |
+          mkdir -p /tmp/rt-test
+          javac -d /tmp/rt-test \
+            runtime-bridge/src/main/java/com/shield/rt/InMemoryDexLoaderHelper.java \
+            runtime-bridge/src/test/java/com/shield/rt/InMemoryDexLoaderHelperTest.java
+          java -cp /tmp/rt-test com.shield.rt.InMemoryDexLoaderHelperTest

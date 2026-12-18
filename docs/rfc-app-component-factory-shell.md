@@ -171,9 +171,8 @@ dex_encrypt:
     legacy_suffix: "-legacy-vmp"
 ```
 
-CLI 覆盖：`--dex-encrypt`、`--dex-entry-mode=app_component_factory`、
-`--legacy-sdk-policy=fail|split_apk|auto_degrade`、
-`--strict`（命中 `auto_degrade` 仍非零退出）。
+CLI 覆盖：`--dex-encrypt`、`--dex-entry-mode=standalone-shell|provider`（`provider` 已弃用，默认 `standalone-shell`）。
+（`--legacy-sdk-policy` 与 `--strict` 为 RFC 设计草案，当前 CLI 尚未实现。）
 
 `minSdk` 低于 28 时：
 

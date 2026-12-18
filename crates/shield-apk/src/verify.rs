@@ -5,9 +5,9 @@
 //! (with the EOCD Central Directory offset restored to its
 //! pre-signing-block value), checks digest/signature algorithm pairing,
 //! the v2 anti-rollback attribute, signer-vs-leaf-certificate public
-//! key consistency, and RSASSA-PKCS1-v1_5 signatures. RSA-PSS and
-//! ECDSA verification are not implemented yet and report
-//! [`ApkError::UnsupportedSignatureAlgorithm`] rather than passing.
+//! key consistency, RSASSA-PKCS1-v1_5 signatures, and ECDSA P-256
+//! with SHA-256 (`0x0201`) signatures. Other algorithms (such as RSA-PSS)
+//! report [`ApkError::UnsupportedSignatureAlgorithm`] rather than passing.
 
 use crate::align::{audit_alignment, AlignmentViolation};
 use crate::bigint::{big_cmp, big_from_bytes_be, big_modpow, big_to_bytes_be};

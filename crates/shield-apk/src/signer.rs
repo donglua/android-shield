@@ -1,10 +1,10 @@
 //! Private-key signing and end-to-end APK signing, per
 //! `docs/shield-apk.md` sections 4 and 5.
 //!
-//! RSASSA-PKCS1-v1_5 with SHA-256 (algorithm `0x0103`, the spec
-//! default) or SHA-512 (`0x0104`). Signing uses CRT recombination
-//! when the key carries prime factors. RSA-PSS and ECDSA signing
-//! are not implemented and are not offered as options.
+//! Supports RSASSA-PKCS1-v1_5 with SHA-256 (algorithm `0x0103`, the spec
+//! default) or SHA-512 (`0x0104`), using CRT recombination when the key
+//! carries prime factors, as well as ECDSA P-256 with SHA-256 (`0x0201`).
+//! RSA-PSS signing is not implemented and is not offered as an option.
 
 use crate::bigint::{
     big_add, big_cmp, big_from_bytes_be, big_mod, big_modpow, big_mul, big_sub_assign,
