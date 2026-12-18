@@ -49,6 +49,15 @@ alignas(8) const volatile std::uint8_t kPepperFpMarker[kPepperFpSize] = {
 #define SHIELD_HAS_PEPPER_FP_MARKER 0
 #endif
 
+// Volatile writes so the compiler cannot elide wiping key material
+// that is dead after this point (stack dumps / core files).
+void secure_wipe(void* ptr, std::size_t len) noexcept {
+    auto* p = static_cast<volatile std::uint8_t*>(ptr);
+    for (std::size_t i = 0; i < len; ++i) {
+        p[i] = 0;
+    }
+}
+
 std::uint8_t rotr8(std::uint8_t value, unsigned shift) noexcept {
     const unsigned s = shift & 7u;
     if (s == 0) return value;
@@ -122,9 +131,14 @@ std::array<std::uint8_t, 32> active_master_key() noexcept {
     }
 
     if (std::memcmp(buf, kKeySlotSentinel.data(), kKeySlotSentinel.size()) == 0) {
+        secure_wipe(buf, sizeof(buf));
         return kFastModeRootKey;
     }
-    return reconstruct_key_from_slot(buf, compile_time_pepper_digest());
+    auto pepper_digest = compile_time_pepper_digest();
+    const auto key = reconstruct_key_from_slot(buf, pepper_digest);
+    secure_wipe(buf, sizeof(buf));
+    secure_wipe(pepper_digest.data(), pepper_digest.size());
+    return key;
 }
 
 std::array<std::uint8_t, 8> pepper_fingerprint(
@@ -136,6 +150,7 @@ std::array<std::uint8_t, 8> pepper_fingerprint(
     std::memcpy(material, kTagPrefix, sizeof(kTagPrefix));
     std::memcpy(material + sizeof(kTagPrefix), pepper_digest.data(), 32);
     const auto digest = crypto::sha256(material, sizeof(material));
+    secure_wipe(material, sizeof(material));
     std::array<std::uint8_t, 8> out{};
     std::memcpy(out.data(), digest.data(), out.size());
     return out;
@@ -163,11 +178,14 @@ bool active_pepper_fingerprint(std::array<std::uint8_t, 8>& out) noexcept {
 
 std::array<std::uint8_t, 32> derive_payload_key(
     const std::array<std::uint8_t, 4>& salt) noexcept {
-    const auto master = active_master_key();
+    auto master = active_master_key();
     std::uint8_t material[36];
     std::memcpy(material, master.data(), master.size());
     std::memcpy(material + master.size(), salt.data(), salt.size());
-    return crypto::sha256(material, sizeof(material));
+    const auto key = crypto::sha256(material, sizeof(material));
+    secure_wipe(material, sizeof(material));
+    secure_wipe(master.data(), master.size());
+    return key;
 }
 
 }  // namespace shield

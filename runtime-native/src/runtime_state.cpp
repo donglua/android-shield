@@ -98,7 +98,7 @@ Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
     // Salt lives at header offset 24 (docs/architecture.md §3.2).
     std::array<std::uint8_t, 4> salt{};
     std::memcpy(salt.data(), data + 24, salt.size());
-    const auto key = derive_payload_key(salt);
+    auto key = derive_payload_key(salt);
     Status status = Status::kInvalidSection;
     {
         // Decryption and parsing transiently hold the encrypted
@@ -124,6 +124,12 @@ Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
             loaded_dexes_slot() = std::move(dexes);
             payload_loaded_slot().store(true, std::memory_order_release);
             payload_generation().fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+    {
+        auto* p = static_cast<volatile std::uint8_t*>(key.data());
+        for (std::size_t i = 0; i < key.size(); ++i) {
+            p[i] = 0;
         }
     }
 #if defined(__GLIBC__)
