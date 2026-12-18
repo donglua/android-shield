@@ -399,6 +399,12 @@ pub struct ExemptedDex {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DexEncryptReport {
     pub enabled: bool,
+    /// Effective `dexEncrypt` entry mode (`standalone-shell` | `provider`)
+    /// when enabled.
+    pub entry_mode: Option<String>,
+    /// Total number of original `classes*.dex` entries in the input APK
+    /// (including `classes.dex`).
+    pub total_dex_count: usize,
     pub extracted: Vec<ExtractedDex>,
     /// Secondary DEX files kept in the APK because they define
     /// startup classes (see [`ExemptedDex`]).

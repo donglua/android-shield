@@ -261,6 +261,13 @@ pub enum DexEntryMode {
 }
 
 impl DexEntryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DexEntryMode::StandaloneShell => "standalone-shell",
+            DexEntryMode::Provider => "provider",
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self, ()> {
         match value {
             "provider" => Ok(DexEntryMode::Provider),

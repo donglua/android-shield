@@ -2154,6 +2154,11 @@ fn dex_encrypt_startup_closure_is_transitive() {
         .path
         .contains("Lcom/example/App; -> Lcom/example/BaseApp; -> Lcom/example/Other;"));
     let json = report_json(&report);
+    assert!(json.contains("\"entry_mode\": \"provider\""), "{json}");
+    assert!(json.contains("\"total_dex_count\": 5"), "{json}");
+    assert!(json.contains("\"secondary_dex_count\": 4"), "{json}");
+    assert!(json.contains("\"extracted_dex_count\": 1"), "{json}");
+    assert!(json.contains("\"exempted_dex_count\": 3"), "{json}");
     assert!(
         json.contains("\"encryption_rate_percent\": 25.00"),
         "{json}"
@@ -2699,7 +2704,26 @@ fn standalone_shell_extracts_all_dexes_and_rewrites_manifest() {
             .collect::<Vec<_>>(),
         vec!["classes.dex", "classes2.dex"]
     );
+    assert_eq!(
+        report.dex_encrypt.entry_mode.as_deref(),
+        Some("standalone-shell")
+    );
+    assert_eq!(report.dex_encrypt.total_dex_count, 2);
     assert_eq!(report.bridge_dex_entry.as_deref(), Some("classes.dex"));
+
+    let json = report_json(&report);
+    assert!(
+        json.contains("\"entry_mode\": \"standalone-shell\""),
+        "{json}"
+    );
+    assert!(json.contains("\"total_dex_count\": 2"), "{json}");
+    assert!(json.contains("\"secondary_dex_count\": 1"), "{json}");
+    assert!(json.contains("\"extracted_dex_count\": 2"), "{json}");
+    assert!(json.contains("\"exempted_dex_count\": 0"), "{json}");
+    assert!(
+        json.contains("\"encryption_rate_percent\": 100.00"),
+        "{json}"
+    );
 
     let out_ws = ApkWorkspace::load(&signed).unwrap();
     assert_eq!(out_ws.dex_entry_names(), vec!["classes.dex".to_string()]);
@@ -2772,10 +2796,132 @@ fn standalone_shell_writes_skip_processes_metadata() {
         WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
     ])
     .unwrap();
-    let (signed, _) = protect(&apk, &options).unwrap();
+    let (signed, report) = protect(&apk, &options).unwrap();
+    let json = report_json(&report);
+    assert!(
+        json.contains("\"entry_mode\": \"standalone-shell\""),
+        "{json}"
+    );
+    assert!(json.contains("\"total_dex_count\": 1"), "{json}");
+    assert!(json.contains("\"secondary_dex_count\": 0"), "{json}");
+    assert!(json.contains("\"extracted_dex_count\": 1"), "{json}");
+    assert!(json.contains("\"exempted_dex_count\": 0"), "{json}");
+    assert!(
+        json.contains("\"encryption_rate_percent\": 100.00"),
+        "{json}"
+    );
     let out_ws = ApkWorkspace::load(&signed).unwrap();
     let manifest = out_ws.entry("AndroidManifest.xml").unwrap().data.clone();
     let manifest_text = String::from_utf8_lossy(&manifest);
     assert!(manifest_text.contains("com.shield.skip_processes"));
     assert!(manifest_text.contains(":push,:webview"));
+}
+
+#[test]
+fn report_json_dex_encrypt_metrics_zero_denominator_and_partial_exemption() {
+    let base_report = |dex_encrypt: DexEncryptReport| ProtectReport {
+        protected: Vec::new(),
+        skipped: Vec::new(),
+        bridge_dex_entry: None,
+        injected_native_libraries: Vec::new(),
+        payload_injected: false,
+        signer_certificate_sha256: String::new(),
+        rules_source: "default".to_string(),
+        scope: "core".to_string(),
+        include_rules: Vec::new(),
+        exclude_rules: Vec::new(),
+        annotation_rules: Vec::new(),
+        include_rule_hits: Vec::new(),
+        exclude_rule_hits: Vec::new(),
+        annotation_rule_hits: Vec::new(),
+        warnings: Vec::new(),
+        sizes: SizeBreakdown::default(),
+        coverage: CoverageReport::default(),
+        optimize: OptimizeReport {
+            level: "off".to_string(),
+            ..OptimizeReport::default()
+        },
+        dex_encrypt,
+    };
+
+    // Zero DEXes (zero denominator must produce 0.00, never NaN).
+    let empty = base_report(DexEncryptReport {
+        enabled: true,
+        entry_mode: Some("standalone-shell".to_string()),
+        total_dex_count: 0,
+        ..DexEncryptReport::default()
+    });
+    let empty_json = report_json(&empty);
+    assert!(
+        empty_json.contains("\"total_dex_count\": 0"),
+        "{empty_json}"
+    );
+    assert!(
+        empty_json.contains("\"secondary_dex_count\": 0"),
+        "{empty_json}"
+    );
+    assert!(
+        empty_json.contains("\"encryption_rate_percent\": 0.00"),
+        "{empty_json}"
+    );
+    assert!(!empty_json.contains("NaN"), "{empty_json}");
+
+    // Partial exemption: even if classes.dex appears in extracted,
+    // secondary_dex_count excludes it; provider rate excludes it from
+    // both numerator and denominator while standalone-shell rate uses
+    // extracted / total.
+    let partial_provider = base_report(DexEncryptReport {
+        enabled: true,
+        entry_mode: Some("provider".to_string()),
+        total_dex_count: 3,
+        extracted: vec![
+            ExtractedDex {
+                dex_entry: "classes.dex".to_string(),
+                method_count: 1,
+                raw_bytes: 10,
+                compressed_bytes: 8,
+            },
+            ExtractedDex {
+                dex_entry: "classes2.dex".to_string(),
+                method_count: 2,
+                raw_bytes: 20,
+                compressed_bytes: 16,
+            },
+        ],
+        exempted: vec![ExemptedDex {
+            dex_entry: "classes3.dex".to_string(),
+            reason: "startup".to_string(),
+            path: "App -> Helper (classes3.dex)".to_string(),
+        }],
+        ..DexEncryptReport::default()
+    });
+    let partial_provider_json = report_json(&partial_provider);
+    assert!(
+        partial_provider_json.contains("\"total_dex_count\": 3"),
+        "{partial_provider_json}"
+    );
+    assert!(
+        partial_provider_json.contains("\"secondary_dex_count\": 2"),
+        "{partial_provider_json}"
+    );
+    assert!(
+        partial_provider_json.contains("\"encryption_rate_percent\": 50.00"),
+        "{partial_provider_json}"
+    );
+
+    let mut partial_shell = partial_provider;
+    partial_shell.dex_encrypt.entry_mode = Some("standalone-shell".to_string());
+    let partial_shell_json = report_json(&partial_shell);
+    assert!(
+        partial_shell_json.contains("\"total_dex_count\": 3"),
+        "{partial_shell_json}"
+    );
+    assert!(
+        partial_shell_json.contains("\"secondary_dex_count\": 2"),
+        "{partial_shell_json}"
+    );
+    assert!(
+        partial_shell_json.contains("\"encryption_rate_percent\": 66.67"),
+        "{partial_shell_json}"
+    );
 }

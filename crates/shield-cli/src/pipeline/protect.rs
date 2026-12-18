@@ -403,6 +403,10 @@ impl<'a> ProtectContext<'a> {
             },
             dex_encrypt: DexEncryptReport {
                 enabled: config.dex_encrypt_enabled,
+                entry_mode: config
+                    .dex_encrypt_enabled
+                    .then(|| config.dex_entry_mode.as_str().to_string()),
+                total_dex_count: dex_names.len(),
                 exempted: dex_encrypt_exempted,
                 truncated_frontier: dex_encrypt_frontier,
                 ..DexEncryptReport::default()

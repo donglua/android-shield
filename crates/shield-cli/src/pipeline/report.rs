@@ -498,9 +498,11 @@ mod dto {
     #[derive(Serialize)]
     pub(super) struct DexEncrypt<'a> {
         pub enabled: bool,
+        pub entry_mode: Option<&'a str>,
         pub extracted: Vec<Extracted<'a>>,
         pub exempted: Vec<Exempted<'a>>,
         pub truncated_frontier: &'a [String],
+        pub total_dex_count: usize,
         pub secondary_dex_count: usize,
         pub extracted_dex_count: usize,
         pub exempted_dex_count: usize,
@@ -689,7 +691,25 @@ pub fn report_json(report: &ProtectReport) -> String {
     let cov = &report.coverage;
     let opt = &report.optimize;
     let dex = &report.dex_encrypt;
-    let secondary = dex.extracted.len() + dex.exempted.len();
+    let extracted_secondary = dex
+        .extracted
+        .iter()
+        .filter(|e| e.dex_entry != "classes.dex")
+        .count();
+    let exempted_secondary = dex
+        .exempted
+        .iter()
+        .filter(|e| e.dex_entry != "classes.dex")
+        .count();
+    let secondary_dex_count = extracted_secondary + exempted_secondary;
+    let total_dex_count = dex
+        .total_dex_count
+        .max(dex.extracted.len() + dex.exempted.len());
+    let encryption_rate_percent = if dex.entry_mode.as_deref() == Some("standalone-shell") {
+        percent(dex.extracted.len(), total_dex_count)
+    } else {
+        percent(extracted_secondary, secondary_dex_count)
+    };
     let dto = dto::Report {
         protected: report
             .protected
@@ -807,6 +827,7 @@ pub fn report_json(report: &ProtectReport) -> String {
         },
         dex_encrypt: dto::DexEncrypt {
             enabled: dex.enabled,
+            entry_mode: dex.entry_mode.as_deref(),
             extracted: dex
                 .extracted
                 .iter()
@@ -827,14 +848,11 @@ pub fn report_json(report: &ProtectReport) -> String {
                 })
                 .collect(),
             truncated_frontier: &dex.truncated_frontier,
-            secondary_dex_count: secondary,
+            total_dex_count,
+            secondary_dex_count,
             extracted_dex_count: dex.extracted.len(),
             exempted_dex_count: dex.exempted.len(),
-            encryption_rate_percent: if secondary == 0 {
-                0.0
-            } else {
-                dex.extracted.len() as f64 * 100.0 / secondary as f64
-            },
+            encryption_rate_percent,
             provider_authority: dex.provider_authority.as_deref(),
         },
         rules_source: &report.rules_source,

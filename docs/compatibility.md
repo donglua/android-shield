@@ -172,6 +172,18 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `auto_excluded_methods` | `scope: core` 下被跨 DEX UI 继承树或生成代码自动排除的方法数（`not_selected_methods` 的子集） |
 | `per_dex[]` | 按 DEX 条目拆分的同一组计数，定位某个 DEX 覆盖异常时看这个 |
 
+`report.json` 的 `dex_encrypt` 对象口径如下（保留全部既有字段，向后兼容）：
+
+| 字段 | 含义 |
+| :--- | :--- |
+| `enabled` | 是否启用 `dexEncrypt` |
+| `entry_mode` | 生效的入口模式：`standalone-shell`、`provider`，未启用时为 `null` |
+| `total_dex_count` | 输入 APK 中原始 `classes*.dex` 总数（含主 `classes.dex`） |
+| `secondary_dex_count` | `extracted` 与 `exempted` 中非主 DEX（`dex != "classes.dex"`）的数量；例如 `standalone-shell` 处理 `["classes.dex", "classes2.dex"]` 时为 `1`（`total_dex_count` 为 `2`） |
+| `extracted_dex_count` | `extracted[]` 条目数（`standalone-shell` 含主 `classes.dex`，`provider` 仅含次级 DEX） |
+| `exempted_dex_count` | `exempted[]` 条目数 |
+| `encryption_rate_percent` | `standalone-shell` 模式下为 `extracted_dex_count / total_dex_count * 100`（反映全部原始 DEX 的抽取加密比例）；`provider` 模式下为 `extracted_secondary / secondary_dex_count * 100`（反映次级 DEX 抽取比例，与 `dexEncrypt.minRatio` 语义一致，不混入主 `classes.dex`）；分母为 `0` 时固定为 `0.00` |
+
 判断顺序：先看三桶——框架排除多少、自有虚拟化占自有代码多少、自有明文还剩多少（`own_plaintext_methods`）；整包占比被框架体积灌水，不作保护面判据。`dexEncrypt` 开启后自有明文应只剩主 DEX 与豁免 DEX 的未虚拟化部分；偏低时看
 `selected_methods` 是否过小（规则太窄或 `auto_excluded_methods` 较多，可按需切 `--scope app`/`all`）还是 `skipped_methods` 过大（规则
 选到了不可虚拟化代码），再按 `skip_reasons` 的 Top 原因决定收窄规则、
