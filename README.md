@@ -4,6 +4,8 @@
 
 项目采用「主机端全 Rust + 设备端运行时 C/C++（直连 NDK / OLLVM Clang）」混合架构，兼顾工具链分发效率与 Native 层二进制防护强度。
 
+**主机端不用 Java**：DEX 解析与重写、VMP IR 降级、APK 对齐重打包、v2/v3 签名全部由纯 Rust 单二进制 `shield-cli` 完成，`protect` / `inspect` / `verify` 不依赖 JVM、JDK、Gradle 或 Android SDK，也不要求改目标工程的构建配置——给它成品 APK 和预构建的运行时产物即可加固。设备端只有极简 Java 桥接（预编译为 `vmp-bridge.dex`）与 C++ 运行时；仅从源码重编桥接 DEX 时才需要 JDK。
+
 ## 文档索引
 
 - [系统总体架构](docs/architecture.md)：总体分层设计、Pass 流水线、`SHLD` TLV 载荷协议、双端协作方式与工程约束。
