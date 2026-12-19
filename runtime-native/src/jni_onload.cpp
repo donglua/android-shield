@@ -16,8 +16,8 @@ namespace {
 
 // VmpRuntime.nativeInit(ClassLoader): cache the application loader
 // and load the payload through the bridge fallback channel
-// (ClassLoader resource stream). The native mmap channel that
-// locates base.apk directly is not implemented yet; when the
+// (ClassLoader resource stream). standalone-shell uses native_mount_dex
+// (MappedApk direct mmap with this fallback); when the
 // fallback yields no bytes the program stays unloaded and exec*
 // entry points throw with the recorded load status.
 void throw_runtime(JNIEnv* env, const std::string& message) {
