@@ -4,7 +4,7 @@ All notable changes to `android-shield` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to Semantic Versioning.
 
-## [0.1.0] - 2026-12-19 (Preview)
+## [0.1.0] - 2026-12-19
 
 ### Added
 - Dual licensing under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
@@ -23,9 +23,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Prevented signed integer overflow in `parse_tracer_pid` and kept an overlap tail across `/proc/self/maps` buffer boundaries during hook scanning.
 - Fail-closed check for missing pepper fingerprint marker in `shield-cli`.
 
-### Known Limitations (Preview Scope)
+### Known Limitations
 - Recommended for narrow-rule protection of low-frequency core methods; full-package default virtualization should wait for device-side equivalence testing.
 - Device-side `androidTest` equivalence matrix (multiple Android versions and 16 KB page-size devices) is not yet automated in CI.
 - `invoke-custom` / `invoke-polymorphic` methods are skipped and reported in `report.json`.
 - Pure VMP mode `nativeInit` still uses the `ClassLoader` resource stream fallback (`standalone-shell` `nativeMountDex` uses `apk_mmap` directly).
-- Desktop GUI and unified Rule IR migration are planned after the CLI preview release (see `docs/rules.md`).
+- Desktop GUI and unified Rule IR migration are planned after the CLI release (see `docs/rules.md`).
