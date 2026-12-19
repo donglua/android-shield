@@ -85,5 +85,6 @@ jobs:
       - name: Create draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "${GITHUB_REF_NAME}"             --draft             --verify-tag             --generate-notes             release-assets/*.tar.gz             release-assets/SHA256SUMS.txt
