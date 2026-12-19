@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod call_site;
 pub mod dispatch;
 pub mod extractor;
 pub mod header;
