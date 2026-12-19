@@ -742,11 +742,21 @@ pub const UI_ROOT_TYPES: &[&str] = &[
 /// plain across all subpackages.
 pub fn is_generated_class_name(class_name: &str) -> bool {
     let name = normalize_class_name(class_name);
-    if name.starts_with("databinding.") || name.contains(".databinding.") {
+    if name.starts_with("databinding.") || name.contains(".databinding.") || name.starts_with("j$.")
+    {
         return true;
     }
     let simple = name.rsplit('.').next().unwrap_or(&name);
-    if simple == "R" || simple.starts_with("R$") || simple == "BR" || simple == "BuildConfig" {
+    if simple == "R"
+        || simple.starts_with("R$")
+        || simple == "BR"
+        || simple == "BuildConfig"
+        || simple == "GeneratedOutlineSupport"
+        || simple.starts_with("GeneratedOutlineSupport$")
+        || simple.contains("$$ExternalSynthetic")
+        || simple.contains("$$LambdaGroup$")
+        || simple.contains("$SwitchMap$")
+    {
         return true;
     }
     if simple.ends_with("$serializer") {
@@ -759,6 +769,19 @@ pub fn is_generated_class_name(class_name: &str) -> bool {
             || part.ends_with("_MembersInjector")
             || part.contains("_HiltModules")
     })
+}
+
+/// True for compiler/R8/D8 synthetic method names whose bodies are typically
+/// desugared lambda glue, inner-class accessors, or switch-map helpers.
+///
+/// This is a read-only predicate complementing `ACC_SYNTHETIC` / `ACC_BRIDGE`
+/// and [`crate::call_site::CallSiteKind::Lambda`] (for un-desugared
+/// `invoke-custom` lambdas); it does not alter `report.json` `SkipReason`
+/// variants on its own.
+pub fn is_r8_synthetic_method_name(method_name: &str) -> bool {
+    method_name.starts_with("$r8$lambda$")
+        || method_name.starts_with("access$")
+        || method_name.contains("$SwitchMap$")
 }
 
 /// Parent map (superclass + direct interfaces) for every defined
@@ -4430,6 +4453,14 @@ com.google.gson.JsonElement -> g3:
             "com.acme.MainActivity_MembersInjector",
             "com.acme.NetModule_HiltModules$BindsModule",
             "com.acme.Order$serializer",
+            "j$.util.Optional",
+            "com.acme.Foo$$ExternalSyntheticLambda0",
+            "com.acme.Foo$$ExternalSyntheticOutline0",
+            "com.acme.Foo$$ExternalSyntheticBackport0",
+            "com.acme.Foo$$LambdaGroup$0",
+            "com.acme.GeneratedOutlineSupport",
+            "com.acme.GeneratedOutlineSupport$1",
+            "com.acme.Main$SwitchMap$com$acme$Mode",
         ] {
             assert!(is_generated_class_name(name), "expected generated: {name}");
         }
@@ -4441,6 +4472,26 @@ com.google.gson.JsonElement -> g3:
             "com.acme.MyDaggerHelper",
         ] {
             assert!(!is_generated_class_name(name), "unexpected hit: {name}");
+        }
+    }
+
+    #[test]
+    fn r8_synthetic_method_name_matches_known_patterns() {
+        for name in [
+            "$r8$lambda$abc123",
+            "access$000",
+            "$SwitchMap$com$acme$State",
+        ] {
+            assert!(
+                is_r8_synthetic_method_name(name),
+                "expected synthetic method: {name}"
+            );
+        }
+        for name in ["computeSignature", "accessToken", "lambdaHandler"] {
+            assert!(
+                !is_r8_synthetic_method_name(name),
+                "unexpected synthetic hit: {name}"
+            );
         }
     }
 
