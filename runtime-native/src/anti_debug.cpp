@@ -22,6 +22,16 @@ constexpr std::string_view kHookSignatures[] = {
     "substrate",
 };
 
+constexpr std::size_t max_hook_signature_len() noexcept {
+    std::size_t max_len = 0;
+    for (const auto sig : kHookSignatures) {
+        if (sig.size() > max_len) {
+            max_len = sig.size();
+        }
+    }
+    return max_len;
+}
+
 char ascii_lower(char c) noexcept {
     if (c >= 'A' && c <= 'Z') {
         return static_cast<char>(c - 'A' + 'a');
@@ -179,12 +189,25 @@ bool check_proc_self_maps() noexcept {
     if (f == nullptr) {
         return false;
     }
-    char line[1024];
+    constexpr std::size_t kMaxSig = max_hook_signature_len();
+    constexpr std::size_t kOverlap = kMaxSig > 0 ? kMaxSig - 1 : 0;
+    char buf[kOverlap + 1024];
+    std::size_t prefix = 0;
     bool hooked = false;
-    while (std::fgets(line, sizeof(line), f) != nullptr) {
-        if (scan_maps_for_hooks(line)) {
+    while (std::fgets(buf + prefix, static_cast<int>(sizeof(buf) - prefix), f) !=
+           nullptr) {
+        const std::size_t chunk_len = std::strlen(buf + prefix);
+        const std::size_t total_len = prefix + chunk_len;
+        if (scan_maps_for_hooks(std::string_view(buf, total_len))) {
             hooked = true;
             break;
+        }
+        if (chunk_len > 0 && buf[total_len - 1] != '\n') {
+            const std::size_t keep = total_len < kOverlap ? total_len : kOverlap;
+            std::memmove(buf, buf + total_len - keep, keep);
+            prefix = keep;
+        } else {
+            prefix = 0;
         }
     }
     std::fclose(f);
