@@ -65,7 +65,7 @@ void chacha20_block(const std::array<std::uint8_t, kKeySize>& key,
                     std::uint32_t counter,
                     const std::array<std::uint8_t, kNonceSize>& nonce,
                     std::array<std::uint8_t, 64>& out) noexcept {
-    const std::uint32_t initial[16] = {
+    std::uint32_t initial[16] = {
         0x61707865u,
         0x3320646eu,
         0x79622d32u,
@@ -102,6 +102,7 @@ void chacha20_block(const std::array<std::uint8_t, kKeySize>& key,
         write_u32_le(out.data() + i * 4, w[i] + initial[i]);
     }
     secure_zero(w, sizeof(w));
+    secure_zero(initial, sizeof(initial));
 }
 
 #if defined(__aarch64__)
@@ -146,7 +147,7 @@ void chacha20_xor_4blocks_neon(const std::array<std::uint8_t, kKeySize>& key,
     };
     const uint8x16_t rot8_tbl = vld1q_u8(kRot8Table);
 
-    const uint32x4_t init[16] = {
+    uint32x4_t init[16] = {
         vdupq_n_u32(0x61707865u),
         vdupq_n_u32(0x3320646eu),
         vdupq_n_u32(0x79622d32u),
@@ -213,6 +214,7 @@ void chacha20_xor_4blocks_neon(const std::array<std::uint8_t, kKeySize>& key,
     }
 
     secure_zero(w, sizeof(w));
+    secure_zero(init, sizeof(init));
 }
 
 #undef SHIELD_NEON_QR
@@ -285,6 +287,15 @@ public:
     }
 
     ~Poly1305() noexcept {
+        secure_zero(&r0_, sizeof(r0_));
+        secure_zero(&r1_, sizeof(r1_));
+        secure_zero(&r2_, sizeof(r2_));
+        secure_zero(&r3_, sizeof(r3_));
+        secure_zero(&r4_, sizeof(r4_));
+        secure_zero(&s1_, sizeof(s1_));
+        secure_zero(&s2_, sizeof(s2_));
+        secure_zero(&s3_, sizeof(s3_));
+        secure_zero(&s4_, sizeof(s4_));
         secure_zero(pad_, sizeof(pad_));
     }
 
