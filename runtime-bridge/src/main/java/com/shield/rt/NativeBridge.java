@@ -3,6 +3,7 @@ package com.shield.rt;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.os.Build;
+import android.os.Process;
 import dalvik.system.DexClassLoader;
 import dalvik.system.PathClassLoader;
 
@@ -164,7 +165,13 @@ final class NativeBridge {
                 ? apkPath
                 : (aInfo != null ? aInfo.sourceDir : null);
         if (sourceDir != null && !sourceDir.isEmpty()) {
-            for (String abi : Build.SUPPORTED_ABIS) {
+            String[] abis = Process.is64Bit()
+                    ? Build.SUPPORTED_64_BIT_ABIS
+                    : Build.SUPPORTED_32_BIT_ABIS;
+            if (abis == null || abis.length == 0) {
+                abis = Build.SUPPORTED_ABIS;
+            }
+            for (String abi : abis) {
                 if (abi != null && !abi.isEmpty()) {
                     dirs.add(sourceDir + "!/lib/" + abi);
                 }
