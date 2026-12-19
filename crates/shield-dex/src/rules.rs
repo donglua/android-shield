@@ -149,31 +149,38 @@ pub fn normalize_class_name(name: &str) -> String {
 /// characters match literally. Matching is over Unicode scalar
 /// values, not bytes.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    fn match_slice<T: Copy + PartialEq>(pat: &[T], txt: &[T], star_tok: T, q_tok: T) -> bool {
+        // Classic two-pointer glob with backtracking on the last `*`.
+        let (mut p, mut t) = (0usize, 0usize);
+        let (mut star, mut retry) = (usize::MAX, 0usize);
+        while t < txt.len() {
+            if p < pat.len() && (pat[p] == q_tok || pat[p] == txt[t]) {
+                p += 1;
+                t += 1;
+            } else if p < pat.len() && pat[p] == star_tok {
+                star = p;
+                retry = t;
+                p += 1;
+            } else if star != usize::MAX {
+                p = star + 1;
+                retry += 1;
+                t = retry;
+            } else {
+                return false;
+            }
+        }
+        while p < pat.len() && pat[p] == star_tok {
+            p += 1;
+        }
+        p == pat.len()
+    }
+
+    if pattern.is_ascii() && text.is_ascii() {
+        return match_slice(pattern.as_bytes(), text.as_bytes(), b'*', b'?');
+    }
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
-    // Classic two-pointer glob with backtracking on the last `*`.
-    let (mut p, mut t) = (0usize, 0usize);
-    let (mut star, mut retry) = (usize::MAX, 0usize);
-    while t < txt.len() {
-        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pat.len() && pat[p] == '*' {
-            star = p;
-            retry = t;
-            p += 1;
-        } else if star != usize::MAX {
-            p = star + 1;
-            retry += 1;
-            t = retry;
-        } else {
-            return false;
-        }
-    }
-    while p < pat.len() && pat[p] == '*' {
-        p += 1;
-    }
-    p == pat.len()
+    match_slice(&pat, &txt, '*', '?')
 }
 
 /// One include/exclude rule: `class#method(params)` (§4.1, config
