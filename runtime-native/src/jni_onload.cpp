@@ -37,6 +37,10 @@ void throw_runtime(JNIEnv* env, const std::string& message) {
     }
 }
 
+jint native_protocol_version(JNIEnv*, jclass) {
+    return static_cast<jint>(shld::SPEC_VERSION);
+}
+
 void native_init(JNIEnv* env, jclass clazz, jobject loader) {
     if (shield::runtime::payload_loaded() &&
         shield::runtime::app_class_loader() != nullptr) {
@@ -377,6 +381,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
         return JNI_ERR;
     }
     static const JNINativeMethod kMethods[] = {
+        {"nativeProtocolVersion", "()I",
+         reinterpret_cast<void*>(&native_protocol_version)},
         {"nativeInit", "(Ljava/lang/ClassLoader;)V",
          reinterpret_cast<void*>(&native_init)},
         {"exec0V", "(ILjava/lang/Object;)V",

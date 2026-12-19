@@ -34,13 +34,27 @@ import java.io.InputStream;
  */
 public final class VmpRuntime {
 
+    /**
+     * Must match {@code spec_version} in {@code protocol/shld_spec.toml}
+     * (exposed by native {@code libshield.so} via {@link #nativeProtocolVersion()}).
+     */
+    static final int BRIDGE_PROTOCOL_VERSION = 1;
+
     static {
         System.loadLibrary("shield");
+        int nativeVersion = nativeProtocolVersion();
+        if (nativeVersion != BRIDGE_PROTOCOL_VERSION) {
+            throw new IllegalStateException(
+                    "shield: bridge protocol version mismatch (bridge="
+                            + BRIDGE_PROTOCOL_VERSION + ", native=" + nativeVersion + ")");
+        }
         nativeInit(VmpRuntime.class.getClassLoader());
     }
 
     private VmpRuntime() {
     }
+
+    private static native int nativeProtocolVersion();
 
     private static native void nativeInit(ClassLoader appClassLoader);
 
