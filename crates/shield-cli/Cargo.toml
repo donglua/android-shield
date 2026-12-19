@@ -3,6 +3,7 @@ name = "shield-cli"
 description = "Command-line entry point for the android-shield protection pipeline"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "shield-cli"

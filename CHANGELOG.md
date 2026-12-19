@@ -4,11 +4,10 @@ All notable changes to `android-shield` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to Semantic Versioning.
 
-## [0.1.0] - Unreleased (Preview)
-
-Current baseline: `cf1a093be1eb96901fedb3957b90da730f08bcc2bf7cfed6a34c4bd7db2e0c7d`.
+## [0.1.0] - 2026-12-19 (Preview)
 
 ### Added
+- Dual licensing under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
 - Standalone Rust workspace (`shield-core`, `shield-dex`, `shield-apk`, `shield-optimize`, `shield-cli`) requiring no target Gradle integration.
 - Single-source binary protocol (`protocol/`) and cross-language verification script (`scripts/verify-cross-lang.sh`).
 - `SHLD` TLV container with ChaCha20-Poly1305 AEAD, opcode permutation, and per-APK randomized master key slot patching.

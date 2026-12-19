@@ -188,3 +188,12 @@ bridge/native/report/mapping，覆盖已有文件与自动探测项均有标注�
 `--no-native-lib-dir` 关闭预编译产物自动探测。非终端（CI/管道）
 不提示，缺参直接报错；`--no-interactive` 可显式关闭提示。显式
 参数始终优先，交互只补缺失项。
+
+## 许可证
+
+android-shield 采用 **MIT OR Apache-2.0** 双许可，你可以任选其一使用本项目：
+
+- [MIT License](LICENSE-MIT)
+- [Apache License 2.0](LICENSE-APACHE)
+
+除非你另行明确声明，你有意提交并纳入本项目的任何贡献，均按上述双许可授权，不附加额外条款。

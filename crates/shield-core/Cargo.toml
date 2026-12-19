@@ -3,6 +3,7 @@ name = "shield-core"
 description = "Shared protocol, configuration, and reporting types for android-shield"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [lib]
 path = "src/lib.rs"
