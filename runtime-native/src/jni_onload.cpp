@@ -14,12 +14,92 @@
 
 namespace {
 
-// VmpRuntime.nativeInit(ClassLoader): cache the application loader
-// and load the payload through the bridge fallback channel
-// (ClassLoader resource stream). standalone-shell uses native_mount_dex
-// (MappedApk direct mmap with this fallback); when the
-// fallback yields no bytes the program stays unloaded and exec*
-// entry points throw with the recorded load status.
+// Shared helper for both VmpRuntime.nativeInit (pure VMP mode) and
+// NativeBridge.nativeMountDex (standalone-shell mode): mmap `apk_path`,
+// locate STORED assets/shield.dat, and decrypt/load it.
+// Distinguishes channel unavailability (safe to fall back to the
+// ClassLoader resource stream) from integrity/container failures
+// (fail-closed: callers MUST NOT fall back to bypass verification).
+shield::container::ApkLoadOutcome try_load_payload_from_apk_mmap(
+    const char* apk_path,
+    shield::Status& out_status,
+    const char*& out_reason) noexcept {
+    out_status = shield::Status::kInvalidSection;
+    out_reason = "missing_path";
+    if (apk_path == nullptr || apk_path[0] == '\0') {
+        return shield::container::ApkLoadOutcome::kUnavailable;
+    }
+    shield::container::MappedApk apk;
+    if (!apk.open(apk_path)) {
+        out_reason = "open_or_mmap_failed";
+        return shield::container::ApkLoadOutcome::kUnavailable;
+    }
+    const std::uint8_t* slice = nullptr;
+    std::size_t slice_size = 0;
+    const bool found =
+        apk.find_stored_entry(shld::bridge::PAYLOAD_PATH, slice, slice_size);
+    if (!found) {
+        out_reason = "entry_not_found_or_not_stored";
+        apk.close();
+        return shield::container::ApkLoadOutcome::kUnavailable;
+    }
+    out_status = shield::runtime::load_payload(slice, slice_size);
+    // Deterministic munmap on scope exit.
+    apk.close();
+    const auto outcome =
+        shield::container::classify_apk_payload_load(found, out_status);
+    out_reason = outcome == shield::container::ApkLoadOutcome::kLoaded
+                     ? "ok"
+                     : shield::status_to_string(out_status);
+    return outcome;
+}
+
+void load_payload_from_classloader_fallback(JNIEnv* env, jclass vmp_cls) {
+    jmethodID fallback =
+        env->GetStaticMethodID(vmp_cls, "readPayloadFallback", "()[B");
+    if (fallback == nullptr) {
+        env->ExceptionClear();
+        SHIELD_LOGW("payload fallback: readPayloadFallback method unavailable");
+        return;
+    }
+    auto bytes = static_cast<jbyteArray>(
+        env->CallStaticObjectMethodA(vmp_cls, fallback, nullptr));
+    if (env->ExceptionCheck() == JNI_TRUE) {
+        env->ExceptionClear();
+        if (bytes != nullptr) env->DeleteLocalRef(bytes);
+        SHIELD_LOGW("payload fallback: readPayloadFallback threw");
+        return;
+    }
+    if (bytes == nullptr) {
+        SHIELD_LOGW("payload fallback: resource stream returned null");
+        return;
+    }
+    const jsize length = env->GetArrayLength(bytes);
+    if (length > 0) {
+        std::vector<std::uint8_t> payload(static_cast<std::size_t>(length));
+        env->GetByteArrayRegion(bytes, 0, length,
+                                reinterpret_cast<jbyte*>(payload.data()));
+        if (env->ExceptionCheck() != JNI_TRUE) {
+            const shield::Status status =
+                shield::runtime::load_payload(payload.data(), payload.size());
+            if (status == shield::Status::kOk) {
+                SHIELD_LOGI("payload loaded via ClassLoader fallback");
+            } else {
+                SHIELD_LOGE("payload fallback load failed: %s",
+                            shield::status_to_string(status));
+            }
+        } else {
+            env->ExceptionClear();
+        }
+    }
+    env->DeleteLocalRef(bytes);
+}
+
+// VmpRuntime.nativeInit(ClassLoader): cache the application loader and
+// load the payload via the direct apk_mmap primary channel (locating
+// base.apk from /proc/self/maps). Falls back to the ClassLoader resource
+// stream ONLY when apk_mmap is unavailable; integrity/auth failures fail
+// closed and leave the program unloaded so exec* throws the recorded status.
 void throw_runtime(JNIEnv* env, const std::string& message) {
     const shield::runtime::ResolutionHandle cached =
         shield::runtime::resolve_class_cached(env, "java/lang/RuntimeException");
@@ -54,40 +134,40 @@ void native_init(JNIEnv* env, jclass clazz, jobject loader) {
     if (shield::runtime::payload_loaded()) {
         return;
     }
-    jmethodID fallback =
-        env->GetStaticMethodID(clazz, "readPayloadFallback", "()[B");
-    if (fallback == nullptr) {
-        env->ExceptionClear();
-        return;
-    }
-    auto bytes = static_cast<jbyteArray>(
-        env->CallStaticObjectMethodA(clazz, fallback, nullptr));
-    if (env->ExceptionCheck() == JNI_TRUE) {
-        env->ExceptionClear();
-        if (bytes != nullptr) env->DeleteLocalRef(bytes);
-        return;
-    }
-    if (bytes == nullptr) {
-        return;
-    }
-    const jsize length = env->GetArrayLength(bytes);
-    if (length > 0) {
-        std::vector<std::uint8_t> payload(static_cast<std::size_t>(length));
-        env->GetByteArrayRegion(bytes, 0, length,
-                                reinterpret_cast<jbyte*>(payload.data()));
-        if (env->ExceptionCheck() != JNI_TRUE) {
-            shield::runtime::load_payload(payload.data(), payload.size());
-        } else {
-            env->ExceptionClear();
+
+    std::string apk_path;
+    if (shield::container::find_base_apk_from_proc_maps(apk_path)) {
+        shield::Status status = shield::Status::kInvalidSection;
+        const char* reason = "unknown";
+        const auto outcome =
+            try_load_payload_from_apk_mmap(apk_path.c_str(), status, reason);
+        if (outcome == shield::container::ApkLoadOutcome::kLoaded) {
+            SHIELD_LOGI("nativeInit: payload loaded via apk_mmap");
+            return;
         }
+        if (outcome == shield::container::ApkLoadOutcome::kIntegrityFailure) {
+            SHIELD_LOGE(
+                "nativeInit: apk_mmap integrity failure (%s); failing closed",
+                reason);
+            return;
+        }
+        SHIELD_LOGW(
+            "nativeInit: apk_mmap unavailable (%s); using ClassLoader fallback",
+            reason);
+    } else {
+        SHIELD_LOGW(
+            "nativeInit: apk path not found in /proc/self/maps; using "
+            "ClassLoader fallback");
     }
-    env->DeleteLocalRef(bytes);
+
+    load_payload_from_classloader_fallback(env, clazz);
 }
 
 // NativeBridge.nativeMountDex(String apkPath, ClassLoader): mmap base.apk
 // to locate STORED assets/shield.dat (falling back to VmpRuntime's
-// ClassLoader stream when apkPath is unavailable), decrypt all extracted
-// DEXes, and return them as DirectByteBuffer[] without extra Java copies.
+// ClassLoader stream only when apk_mmap is unavailable; integrity failures
+// fail closed), decrypt all extracted DEXes, and return them as
+// DirectByteBuffer[] without extra Java copies.
 void native_set_app_class_loader(JNIEnv* env, jclass, jobject loader) {
     if (loader != nullptr) {
         shield::runtime::set_app_class_loader(env, loader);
@@ -98,31 +178,45 @@ jobjectArray native_mount_dex(JNIEnv* env, jclass, jstring apk_path,
                               jobject loader) {
     shield::runtime::set_app_class_loader(env, loader);
     if (!shield::runtime::payload_loaded()) {
-        bool loaded_from_mmap = false;
+        bool allow_fallback = true;
         if (apk_path != nullptr) {
             const char* raw_path = env->GetStringUTFChars(apk_path, nullptr);
             if (raw_path != nullptr) {
-                shield::container::MappedApk apk;
-                const std::uint8_t* slice = nullptr;
-                std::size_t slice_size = 0;
-                if (apk.open(raw_path) &&
-                    apk.find_stored_entry(shld::bridge::PAYLOAD_PATH, slice,
-                                          slice_size)) {
-                    loaded_from_mmap =
-                        shield::runtime::load_payload(slice, slice_size) ==
-                        shield::Status::kOk;
-                }
-                // Deterministic munmap on scope exit.
-                apk.close();
+                shield::Status status = shield::Status::kInvalidSection;
+                const char* reason = "unknown";
+                const auto outcome =
+                    try_load_payload_from_apk_mmap(raw_path, status, reason);
                 env->ReleaseStringUTFChars(apk_path, raw_path);
+                if (outcome == shield::container::ApkLoadOutcome::kLoaded) {
+                    SHIELD_LOGI("nativeMountDex: payload loaded via apk_mmap");
+                    allow_fallback = false;
+                } else if (outcome ==
+                           shield::container::ApkLoadOutcome::kIntegrityFailure) {
+                    SHIELD_LOGE(
+                        "nativeMountDex: apk_mmap integrity failure (%s); "
+                        "failing closed",
+                        reason);
+                    allow_fallback = false;
+                } else {
+                    SHIELD_LOGW(
+                        "nativeMountDex: apk_mmap unavailable (%s); using "
+                        "ClassLoader fallback",
+                        reason);
+                }
             } else {
                 env->ExceptionClear();
+                SHIELD_LOGW(
+                    "nativeMountDex: failed to read apkPath; using ClassLoader "
+                    "fallback");
             }
+        } else {
+            SHIELD_LOGW(
+                "nativeMountDex: apkPath is null; using ClassLoader fallback");
         }
-        if (!loaded_from_mmap && !shield::runtime::payload_loaded()) {
+        if (allow_fallback && !shield::runtime::payload_loaded()) {
             jclass vmp_cls = env->FindClass("com/shield/rt/VmpRuntime");
             if (vmp_cls != nullptr) {
-                native_init(env, vmp_cls, loader);
+                load_payload_from_classloader_fallback(env, vmp_cls);
                 env->DeleteLocalRef(vmp_cls);
             } else {
                 env->ExceptionClear();
