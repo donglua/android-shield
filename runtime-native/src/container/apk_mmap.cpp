@@ -1,7 +1,9 @@
 #include <shield/apk_mmap.hpp>
 
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -27,6 +29,49 @@ inline bool checked_range(std::size_t offset,
     return offset <= total && len <= total - offset;
 }
 
+inline bool ends_with(std::string_view text, std::string_view suffix) noexcept {
+    return text.size() >= suffix.size() &&
+           text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+inline bool has_control_char(std::string_view text) noexcept {
+    for (unsigned char c : text) {
+        if (c < 0x20 || c == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Extract the pathname field (6th whitespace-separated column, preserving
+// spaces in path) from one `/proc/self/maps` line.
+std::string_view extract_maps_pathname(std::string_view line) noexcept {
+    std::size_t pos = 0;
+    for (int col = 0; col < 5; ++col) {
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            ++pos;
+        }
+        if (pos >= line.size()) {
+            return {};
+        }
+        while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') {
+            ++pos;
+        }
+    }
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+        ++pos;
+    }
+    if (pos >= line.size()) {
+        return {};
+    }
+    std::string_view path = line.substr(pos);
+    while (!path.empty() && (path.back() == '\r' || path.back() == ' ' ||
+                             path.back() == '\t')) {
+        path.remove_suffix(1);
+    }
+    return path;
+}
+
 constexpr std::uint32_t kEocdSig = 0x06054b50u;
 constexpr std::uint32_t kCdSig = 0x02014b50u;
 constexpr std::uint32_t kLfhSig = 0x04034b50u;
@@ -34,8 +79,89 @@ constexpr std::size_t kEocdMinSize = 22;
 constexpr std::size_t kMaxCommentLen = 65535;
 constexpr std::size_t kCdHeaderSize = 46;
 constexpr std::size_t kLfhHeaderSize = 30;
+constexpr std::size_t kMaxMapsReadBytes = 8u * 1024u * 1024u;
 
 }  // namespace
+
+ApkLoadOutcome classify_apk_payload_load(bool entry_found,
+                                         Status load_status) noexcept {
+    if (!entry_found) {
+        return ApkLoadOutcome::kUnavailable;
+    }
+    return load_status == Status::kOk ? ApkLoadOutcome::kLoaded
+                                      : ApkLoadOutcome::kIntegrityFailure;
+}
+
+bool find_base_apk_from_maps_text(std::string_view maps_text,
+                                  std::string& out_path) noexcept {
+    out_path.clear();
+    std::string_view fallback_apk;
+
+    std::size_t start = 0;
+    while (start < maps_text.size()) {
+        std::size_t end = maps_text.find('\n', start);
+        if (end == std::string_view::npos) {
+            end = maps_text.size();
+        }
+        const std::string_view line = maps_text.substr(start, end - start);
+        start = end + 1;
+
+        const std::string_view path = extract_maps_pathname(line);
+        if (path.empty() || path.front() != '/' || has_control_char(path)) {
+            continue;
+        }
+        if (ends_with(path, " (deleted)")) {
+            continue;
+        }
+        if (!ends_with(path, ".apk")) {
+            continue;
+        }
+        if (ends_with(path, "/base.apk")) {
+            out_path.assign(path.data(), path.size());
+            return true;
+        }
+        if (fallback_apk.empty()) {
+            fallback_apk = path;
+        }
+    }
+
+    if (!fallback_apk.empty()) {
+        out_path.assign(fallback_apk.data(), fallback_apk.size());
+        return true;
+    }
+    return false;
+}
+
+bool find_base_apk_from_proc_maps(std::string& out_path) noexcept {
+    out_path.clear();
+    const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+
+    std::string contents;
+    contents.reserve(16384);
+    char buf[4096];
+    while (contents.size() < kMaxMapsReadBytes) {
+        const std::size_t remaining = kMaxMapsReadBytes - contents.size();
+        const std::size_t to_read =
+            remaining < sizeof(buf) ? remaining : sizeof(buf);
+        const ssize_t n = ::read(fd, buf, to_read);
+        if (n > 0) {
+            contents.append(buf, static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    ::close(fd);
+    if (contents.empty()) {
+        return false;
+    }
+    return find_base_apk_from_maps_text(contents, out_path);
+}
 
 MappedApk::~MappedApk() noexcept {
     close();
@@ -71,7 +197,9 @@ bool MappedApk::open(const char* path) noexcept {
         return false;
     }
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0 ||
+        static_cast<std::uintmax_t>(st.st_size) >
+            std::numeric_limits<std::size_t>::max()) {
         ::close(fd);
         return false;
     }

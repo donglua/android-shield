@@ -130,7 +130,7 @@ void test_rejects_deflated_entry() {
     std::remove(path.c_str());
 }
 
-void test_rejects_truncated_zip() {
+void test_rejects_truncated_and_empty_files() {
     const std::vector<std::uint8_t> garbage = {0x50, 0x4b, 0x03, 0x04, 0x00};
     const std::string path = write_temp_file(garbage);
 
@@ -141,6 +141,54 @@ void test_rejects_truncated_zip() {
     assert(!apk.find_stored_entry("assets/shield.dat", ptr, size));
     apk.close();
     std::remove(path.c_str());
+
+    const std::string empty_path = write_temp_file({});
+    assert(!apk.open(empty_path.c_str()));
+    assert(!apk.is_open());
+    std::remove(empty_path.c_str());
+}
+
+void test_classify_apk_payload_load_fail_closed() {
+    using shield::Status;
+    using shield::container::ApkLoadOutcome;
+    using shield::container::classify_apk_payload_load;
+
+    assert(classify_apk_payload_load(false, Status::kOk) ==
+           ApkLoadOutcome::kUnavailable);
+    assert(classify_apk_payload_load(true, Status::kOk) ==
+           ApkLoadOutcome::kLoaded);
+    assert(classify_apk_payload_load(true, Status::kAuthFailed) ==
+           ApkLoadOutcome::kIntegrityFailure);
+    assert(classify_apk_payload_load(true, Status::kInvalidMagic) ==
+           ApkLoadOutcome::kIntegrityFailure);
+    assert(classify_apk_payload_load(true, Status::kTruncatedInput) ==
+           ApkLoadOutcome::kIntegrityFailure);
+}
+
+void test_find_base_apk_from_maps_text() {
+    using shield::container::find_base_apk_from_maps_text;
+
+    std::string out;
+    const char* sample =
+        "70000000-70010000 r--p 00000000 103:00 123 /data/app/pkg/base.apk (deleted)\n"
+        "70020000-70030000 r--p 00000000 103:00 124 /data/app/pkg/split_config.arm64_v8a.apk\n"
+        "70040000-70050000 r--p 00000000 103:00 125 relative/base.apk\n"
+        "70060000-70070000 r--p 00000000 103:00 126 /data/app/~~abc/pkg/base.apk\n";
+    assert(find_base_apk_from_maps_text(sample, out));
+    assert(out == "/data/app/~~abc/pkg/base.apk");
+
+    // Falls back to non-deleted split APK when no base.apk mapping exists.
+    const char* split_only =
+        "70020000-70030000 r--p 00000000 103:00 124 /data/app/pkg/split_config.arm64_v8a.apk\n";
+    assert(find_base_apk_from_maps_text(split_only, out));
+    assert(out == "/data/app/pkg/split_config.arm64_v8a.apk");
+
+    // Rejects deleted / non-apk / empty maps.
+    const char* none =
+        "70000000-70010000 r--p 00000000 103:00 123 /system/lib64/libc.so\n"
+        "70010000-70020000 r--p 00000000 103:00 124 /data/app/pkg/base.apk (deleted)\n";
+    assert(!find_base_apk_from_maps_text(none, out));
+    assert(out.empty());
 }
 
 }  // namespace
@@ -148,6 +196,8 @@ void test_rejects_truncated_zip() {
 int main() {
     test_finds_stored_entry_with_extra_padding();
     test_rejects_deflated_entry();
-    test_rejects_truncated_zip();
+    test_rejects_truncated_and_empty_files();
+    test_classify_apk_payload_load_fail_closed();
+    test_find_base_apk_from_maps_text();
     return 0;
 }

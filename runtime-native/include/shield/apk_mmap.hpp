@@ -2,9 +2,35 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
+#include <shield/status.hpp>
+
 namespace shield::container {
+
+// Outcome of attempting to load the payload from an APK via direct mmap.
+// Callers MUST distinguish channel unavailability (safe to fall back to the
+// ClassLoader resource stream) from integrity/auth/container failures
+// (fail-closed: never fall back to bypass verification).
+enum class ApkLoadOutcome : std::uint8_t {
+    kLoaded = 0,
+    kUnavailable = 1,
+    kIntegrityFailure = 2,
+};
+
+// Pure classification helper for the fail-closed fallback policy.
+ApkLoadOutcome classify_apk_payload_load(bool entry_found,
+                                         Status load_status) noexcept;
+
+// Parse `/proc/self/maps` text to locate an installed APK path.
+// Prefers an entry ending with `/base.apk` over split APKs, ignores
+// ` (deleted)` mappings, and requires an absolute path ending with `.apk`.
+bool find_base_apk_from_maps_text(std::string_view maps_text,
+                                  std::string& out_path) noexcept;
+
+// Read `/proc/self/maps` (bounded read, no exceptions) and locate the APK path.
+bool find_base_apk_from_proc_maps(std::string& out_path) noexcept;
 
 // Read-only mmap wrapper over an APK (ZIP archive) that locates a
 // STORED entry by path without copying or decompressing the archive.
