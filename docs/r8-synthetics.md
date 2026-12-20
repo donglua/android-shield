@@ -5,7 +5,7 @@
 ## 1. 现状核查（代码证据）
 
 - **方法级 `ACC_SYNTHETIC` / `ACC_BRIDGE`**：
-  - `crates/shield-dex/src/rules.rs:3000-3003` 的 `check_trivial_method` 在 `vmp.skipTrivial` 为 `true`（默认，`crates/shield-cli/src/config.rs:297`）时，直接以 `SkipReason::TrivialMethod`（`TRIVIAL_METHOD`）跳过全部带 `ACC_SYNTHETIC` 或 `ACC_BRIDGE` 的方法。
+  - `crates/shield-dex/src/rules.rs:3000-3003` 的 `check_trivial_method` 在 `vmp.skipTrivial` 为 `true`（默认，`crates/shield-runner/src/config.rs:297`）时，直接以 `SkipReason::TrivialMethod`（`TRIVIAL_METHOD`）跳过全部带 `ACC_SYNTHETIC` 或 `ACC_BRIDGE` 的方法。
   - `crates/shield-dex/src/rules.rs:2128` 对命中热路径特征的 `ACC_BRIDGE` 转发方法额外追踪并排除真实目标方法。
   - `crates/shield-optimize/src/lib.rs:656-657` 保护所有带 `ACC_SYNTHETIC | ACC_BRIDGE` 的 `private` 方法，不做死代码消除。
 - **类级 `is_generated_class_name`（`crates/shield-dex/src/rules.rs:743-762`）**：

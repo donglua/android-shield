@@ -2039,3 +2039,50 @@ fn r8_explicit_include_bypasses_third_party_skip_for_renamed_method() {
         .iter()
         .any(|s| s.method_name == "twice"));
 }
+
+#[test]
+fn protect_observer_reports_stages_and_cancels_between_them() {
+    let config =
+        Config::parse("version: 1\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n")
+            .unwrap();
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let options = ProtectOptions {
+        config: &config,
+        r8_mapping: None,
+        signing_key: &key,
+        bridge_dex: None,
+        native_libraries: Vec::new(),
+        seed: Some(42),
+    };
+    let mut steps = Vec::new();
+    protect_with_observer(&fixture_apk(), &options, &mut |step| {
+        steps.push(step);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        steps,
+        [
+            crate::PipelineStep::Parse,
+            crate::PipelineStep::Virtualize,
+            crate::PipelineStep::EncryptDex,
+            crate::PipelineStep::Repackage,
+            crate::PipelineStep::Sign,
+        ]
+    );
+
+    let mut seen = Vec::new();
+    let result = protect_with_observer(&fixture_apk(), &options, &mut |step| {
+        seen.push(step);
+        if step == crate::PipelineStep::Virtualize {
+            Err(PipelineError::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(result, Err(PipelineError::Cancelled)));
+    assert_eq!(
+        seen,
+        [crate::PipelineStep::Parse, crate::PipelineStep::Virtualize]
+    );
+}

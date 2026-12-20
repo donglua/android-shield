@@ -8,7 +8,10 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 "${ROOT}/scripts/gen-protocol.sh" --check
-cargo test --manifest-path "${ROOT}/Cargo.toml" --workspace
+# shield-gui is excluded: it needs a desktop GPUI toolchain and
+# is verified separately (docs/rfc-gui.md); default-members
+# already keeps it out of plain `cargo test`.
+cargo test --manifest-path "${ROOT}/Cargo.toml" --workspace --exclude shield-gui
 
 cmake -S "${ROOT}/runtime-native" -B "${BUILD_DIR}"
 cmake --build "${BUILD_DIR}"

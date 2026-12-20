@@ -8,8 +8,6 @@
 
 #![forbid(unsafe_code)]
 
-mod config;
-mod pipeline;
 mod prompt;
 
 use std::collections::HashMap;
@@ -23,11 +21,11 @@ use shield_apk::pkcs12::parse_pkcs12;
 use shield_apk::ApkWorkspace;
 use shield_dex::rules::R8Mapping;
 
-use config::{generated_config, Config, Scope, EXAMPLE_CONFIG};
-use pipeline::{
-    coverage_summary, inspect, mapping_text, optimize_summary, protect, report_json, rules_summary,
-    size_summary, verify, ProtectOptions,
+use shield_runner::config::{generated_config, Config, Scope, EXAMPLE_CONFIG};
+use shield_runner::pipeline::{
+    coverage_summary, inspect, optimize_summary, rules_summary, size_summary, verify,
 };
+use shield_runner::{run_protect_with_input, CancelToken, ProtectRequest};
 
 const USAGE: &str = "\
 shield-cli <command> [options]
@@ -269,10 +267,6 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 
 fn read_text(path: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))
-}
-
-fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))
 }
 
 fn resolve_password(spec: &str, what: &str) -> Result<Vec<u8>, String> {
@@ -706,22 +700,26 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         }
     }
 
-    let (signed, report) = protect(
+    // CLI and GUI share the runner execution layer; the CLI
+    // ignores stage events and prints its summary below.
+    let request = ProtectRequest {
+        input_apk: input_path.into(),
+        output_apk: output_path.clone().into(),
+        report_path: Some(report_path.into()),
+        mapping_path: Some(mapping_path.into()),
+        config,
+        r8_mapping,
+        bridge_dex,
+        native_libraries,
+    };
+    let report = run_protect_with_input(
+        &request,
         &input,
-        &ProtectOptions {
-            config: &config,
-            r8_mapping: r8_mapping.as_ref(),
-            signing_key: &signing_key,
-            bridge_dex,
-            native_libraries,
-            seed: None,
-        },
+        &signing_key,
+        &CancelToken::default(),
+        &mut |_| {},
     )
     .map_err(|e| e.to_string())?;
-
-    write_file(&output_path, &signed)?;
-    write_file(&report_path, report_json(&report).as_bytes())?;
-    write_file(&mapping_path, mapping_text(&report).as_bytes())?;
 
     let mut out = String::new();
     out.push_str(&rules_summary(&report));
@@ -731,7 +729,10 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
         out.push_str(&format!("warning: {warning}\n"));
     }
     out.push_str(&size_summary(&report));
-    out.push_str(&format!("wrote {output_path} ({} bytes)\n", signed.len()));
+    out.push_str(&format!(
+        "wrote {output_path} ({} bytes)\n",
+        report.sizes.output_bytes
+    ));
     Ok(out)
 }
 

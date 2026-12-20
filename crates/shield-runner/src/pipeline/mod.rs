@@ -64,7 +64,7 @@ mod report;
 mod tests;
 
 pub use inspect::{inspect, verify};
-pub use protect::protect;
+pub use protect::{protect, protect_with_observer};
 pub use report::{
     coverage_summary, mapping_text, optimize_summary, report_json, rules_summary, size_summary,
 };
@@ -82,6 +82,9 @@ pub(super) const NATIVE_ABI_MARKER: &[u8] = b"shield-native-abi-10";
 pub enum PipelineError {
     Apk(ApkError),
     Message(String),
+    /// Cooperative cancellation requested by the caller between
+    /// pipeline stages; no output artifact was produced.
+    Cancelled,
 }
 
 impl fmt::Display for PipelineError {
@@ -89,6 +92,7 @@ impl fmt::Display for PipelineError {
         match self {
             PipelineError::Apk(e) => write!(f, "{e}"),
             PipelineError::Message(m) => write!(f, "{m}"),
+            PipelineError::Cancelled => write!(f, "cancelled"),
         }
     }
 }

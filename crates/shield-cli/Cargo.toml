@@ -11,8 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 shield-apk = { path = "../shield-apk" }
-shield-core = { path = "../shield-core" }
 shield-dex = { path = "../shield-dex" }
 shield-optimize = { path = "../shield-optimize" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+shield-runner = { path = "../shield-runner" }

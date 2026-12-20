@@ -5,8 +5,11 @@ members = [
     "crates/shield-apk",
     "crates/shield-cli",
     "crates/shield-optimize",
+    "crates/shield-runner",
+    "crates/shield-gui",
 ]
 resolver = "2"
+default-members = ["crates/shield-core", "crates/shield-dex", "crates/shield-apk", "crates/shield-cli", "crates/shield-optimize", "crates/shield-runner"]
 
 [workspace.package]
 version = "0.1.0"

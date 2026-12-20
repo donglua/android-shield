@@ -1,0 +1,9 @@
+[package]
+name = "shield-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shield-runner = { path = "../shield-runner" }
+gpui-kit = "~1.0"

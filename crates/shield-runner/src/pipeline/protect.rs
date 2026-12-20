@@ -1293,6 +1293,7 @@ impl<'a> ProtectContext<'a> {
     fn repack_sign_verify(
         &mut self,
         input: &[u8],
+        observer: &mut dyn FnMut(crate::PipelineStep) -> Result<(), PipelineError>,
     ) -> Result<(Vec<u8>, ProtectReport), PipelineError> {
         let options = self.options;
         let input_archive = self
@@ -1318,6 +1319,7 @@ impl<'a> ProtectContext<'a> {
             .take()
             .ok_or_else(|| message("protect stage order: report not created".to_string()))?;
         let unsigned = workspace.repack()?;
+        observer(crate::PipelineStep::Sign)?;
         let signed = sign_apk(&unsigned, options.signing_key, &SignOptions::default())?;
         // Self-verify before handing the artifact back.
         let verification = verify_apk(&signed, Some(&report.signer_certificate_sha256))?;
@@ -1366,11 +1368,29 @@ pub fn protect(
     input: &[u8],
     options: &ProtectOptions,
 ) -> Result<(Vec<u8>, ProtectReport), PipelineError> {
+    protect_with_observer(input, options, &mut |_| Ok(()))
+}
+
+/// [`protect`] with a stage observer: called before each stage
+/// (parse, virtualize, dex-encrypt/inject, repack, then sign
+/// inside the repack stage). Returning an error aborts the run
+/// before that stage starts; the runner maps its cancel token
+/// to [`PipelineError::Cancelled`] here, so cancellation is
+/// cooperative between stages, never mid-stage.
+pub fn protect_with_observer(
+    input: &[u8],
+    options: &ProtectOptions,
+    observer: &mut dyn FnMut(crate::PipelineStep) -> Result<(), PipelineError>,
+) -> Result<(Vec<u8>, ProtectReport), PipelineError> {
     let mut ctx = ProtectContext::new(options);
+    observer(crate::PipelineStep::Parse)?;
     ctx.load_and_gate(input)?;
+    observer(crate::PipelineStep::Virtualize)?;
     ctx.select_and_lower()?;
+    observer(crate::PipelineStep::EncryptDex)?;
     ctx.emit_and_inject()?;
-    ctx.repack_sign_verify(input)
+    observer(crate::PipelineStep::Repackage)?;
+    ctx.repack_sign_verify(input, observer)
 }
 
 pub(super) fn top_dex_packages(dex_files: &[DexFile]) -> Vec<String> {
