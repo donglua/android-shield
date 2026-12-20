@@ -63,7 +63,7 @@ pub enum ApkError {
     /// missing entry, unsupported compression, size overflow).
     BadWorkspace { reason: String },
     /// Binary `AndroidManifest.xml` cannot be parsed or rewritten
-    /// (provider injection for DEX extraction).
+    /// (manifest rewriting for DEX extraction).
     BadManifest { reason: String },
 }
 

@@ -35,8 +35,6 @@ fn generated_constants_match_golden() {
         ("BRIDGE.CLASS_DESCRIPTOR", isa::bridge::CLASS_DESCRIPTOR.to_string()),
         ("BRIDGE.NATIVE_LIBRARY", isa::bridge::NATIVE_LIBRARY.to_string()),
         ("BRIDGE.PAYLOAD_PATH", isa::bridge::PAYLOAD_PATH.to_string()),
-        ("BRIDGE.PROVIDER_CLASS_NAME", isa::bridge::PROVIDER_CLASS_NAME.to_string()),
-        ("BRIDGE.PROVIDER_CLASS_DESCRIPTOR", isa::bridge::PROVIDER_CLASS_DESCRIPTOR.to_string()),
         ("BRIDGE.STUB_APPLICATION_CLASS_NAME", isa::bridge::STUB_APPLICATION_CLASS_NAME.to_string()),
         ("BRIDGE.STUB_APPLICATION_CLASS_DESCRIPTOR", isa::bridge::STUB_APPLICATION_CLASS_DESCRIPTOR.to_string()),
         ("BRIDGE.STUB_FACTORY_CLASS_NAME", isa::bridge::STUB_FACTORY_CLASS_NAME.to_string()),

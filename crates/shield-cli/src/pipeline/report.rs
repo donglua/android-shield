@@ -46,11 +46,6 @@ pub(super) fn build_coverage(counts: &DexCounts<'_>, report: &ProtectReport) -> 
                 .extracted
                 .iter()
                 .any(|extracted| &extracted.dex_entry == name),
-            exempted_dex: report
-                .dex_encrypt
-                .exempted
-                .iter()
-                .any(|exempted| &exempted.dex_entry == name),
             extracted_methods: 0,
             plaintext_methods: 0,
             framework_methods: counts.framework.get(i).copied().unwrap_or(0),
@@ -406,7 +401,6 @@ mod dto {
         pub hotpath_excluded_methods: usize,
         pub auto_excluded_methods: usize,
         pub extracted_dex: bool,
-        pub exempted_dex: bool,
         pub extracted_methods: usize,
         pub plaintext_methods: usize,
         pub framework_methods: usize,
@@ -488,26 +482,13 @@ mod dto {
     }
 
     #[derive(Serialize)]
-    pub(super) struct Exempted<'a> {
-        #[serde(rename = "dex")]
-        pub dex_entry: &'a str,
-        pub reason: &'a str,
-        pub path: &'a str,
-    }
-
-    #[derive(Serialize)]
     pub(super) struct DexEncrypt<'a> {
         pub enabled: bool,
-        pub entry_mode: Option<&'a str>,
         pub extracted: Vec<Extracted<'a>>,
-        pub exempted: Vec<Exempted<'a>>,
-        pub truncated_frontier: &'a [String],
         pub total_dex_count: usize,
         pub secondary_dex_count: usize,
         pub extracted_dex_count: usize,
-        pub exempted_dex_count: usize,
         pub encryption_rate_percent: f64,
-        pub provider_authority: Option<&'a str>,
     }
 
     #[derive(Serialize)]
@@ -691,25 +672,13 @@ pub fn report_json(report: &ProtectReport) -> String {
     let cov = &report.coverage;
     let opt = &report.optimize;
     let dex = &report.dex_encrypt;
-    let extracted_secondary = dex
+    let secondary_dex_count = dex
         .extracted
         .iter()
         .filter(|e| e.dex_entry != "classes.dex")
         .count();
-    let exempted_secondary = dex
-        .exempted
-        .iter()
-        .filter(|e| e.dex_entry != "classes.dex")
-        .count();
-    let secondary_dex_count = extracted_secondary + exempted_secondary;
-    let total_dex_count = dex
-        .total_dex_count
-        .max(dex.extracted.len() + dex.exempted.len());
-    let encryption_rate_percent = if dex.entry_mode.as_deref() == Some("standalone-shell") {
-        percent(dex.extracted.len(), total_dex_count)
-    } else {
-        percent(extracted_secondary, secondary_dex_count)
-    };
+    let total_dex_count = dex.total_dex_count.max(dex.extracted.len());
+    let encryption_rate_percent = percent(dex.extracted.len(), total_dex_count);
     let dto = dto::Report {
         protected: report
             .protected
@@ -785,7 +754,6 @@ pub fn report_json(report: &ProtectReport) -> String {
                     hotpath_excluded_methods: d.hotpath_excluded_methods,
                     auto_excluded_methods: d.auto_excluded_methods,
                     extracted_dex: d.extracted_dex,
-                    exempted_dex: d.exempted_dex,
                     extracted_methods: d.extracted_methods,
                     plaintext_methods: d.plaintext_methods,
                     framework_methods: d.framework_methods,
@@ -827,7 +795,6 @@ pub fn report_json(report: &ProtectReport) -> String {
         },
         dex_encrypt: dto::DexEncrypt {
             enabled: dex.enabled,
-            entry_mode: dex.entry_mode.as_deref(),
             extracted: dex
                 .extracted
                 .iter()
@@ -838,22 +805,10 @@ pub fn report_json(report: &ProtectReport) -> String {
                     compressed_bytes: e.compressed_bytes,
                 })
                 .collect(),
-            exempted: dex
-                .exempted
-                .iter()
-                .map(|e| dto::Exempted {
-                    dex_entry: &e.dex_entry,
-                    reason: &e.reason,
-                    path: &e.path,
-                })
-                .collect(),
-            truncated_frontier: &dex.truncated_frontier,
             total_dex_count,
             secondary_dex_count,
             extracted_dex_count: dex.extracted.len(),
-            exempted_dex_count: dex.exempted.len(),
             encryption_rate_percent,
-            provider_authority: dex.provider_authority.as_deref(),
         },
         rules_source: &report.rules_source,
         scope: &report.scope,

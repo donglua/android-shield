@@ -45,7 +45,7 @@ vmp:
       # - com.example.app.player.*
   skipUnsupported: true
 
-# DEX 加密抽取（默认关）：默认使用双入口独立壳（standalone-shell），将含主
+# DEX 加密抽取（默认关）：使用双入口独立壳，将含主
 # DEX 在内的全部 classes*.dex 压缩加密进 assets/shield.dat 并从 APK 移除，
 # 桥接 DEX 作为唯一 classes.dex，启动时由 StubAppComponentFactory（API 28+）
 # 或 StubApplication（API 24-27）解密装载。开启时必须同时提供 --bridge-dex

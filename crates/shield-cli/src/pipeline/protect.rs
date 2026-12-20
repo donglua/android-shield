@@ -1,10 +1,8 @@
 use super::crypto::{
     derive_payload_key, derive_payload_key_with_root, has_patchable_key_slot,
     patch_libshield_key_slot, private_pepper_digest, random_bytes, random_u64, splitmix,
-    verify_pepper_fingerprint,
-    vmp_section,
+    verify_pepper_fingerprint, vmp_section,
 };
-use super::dex_encrypt::check_dex_encrypt_startup_classes;
 use super::report::{build_coverage, render_rule, size_breakdown, DexCounts};
 use super::*;
 use crate::config::EffectiveRules;
@@ -20,7 +18,6 @@ struct ProtectContext<'a> {
     workspace: Option<ApkWorkspace>,
     manifest: Option<ManifestInfo>,
     dex_names: Vec<String>,
-    secondary_dex_names: Vec<String>,
     effective: Option<EffectiveRules>,
     report: Option<ProtectReport>,
     dex_files: Vec<DexFile>,
@@ -46,7 +43,6 @@ impl<'a> ProtectContext<'a> {
             workspace: None,
             manifest: None,
             dex_names: Vec::new(),
-            secondary_dex_names: Vec::new(),
             effective: None,
             report: None,
             dex_files: Vec::new(),
@@ -66,7 +62,7 @@ impl<'a> ProtectContext<'a> {
     }
 
     /// Stage 1: input-form gate, workspace load, dexEncrypt
-    /// startup exemption, effective rules, report skeleton.
+    /// prerequisites, effective rules, report skeleton.
     fn load_and_gate(&mut self, input: &[u8]) -> Result<(), PipelineError> {
         let options = self.options;
         let config = options.config;
@@ -150,215 +146,49 @@ impl<'a> ProtectContext<'a> {
             }
         }
         let dex_names = workspace.dex_entry_names();
-        let secondary_dex_names: Vec<String> = dex_names
-            .iter()
-            .filter(|name| dex_index(name).is_some_and(|index| index >= 2))
-            .cloned()
-            .collect();
-        let mut dex_encrypt_exempted: Vec<ExemptedDex> = Vec::new();
-        let mut dex_encrypt_frontier: Vec<String> = Vec::new();
         if config.dex_encrypt_enabled {
-            if config.dex_entry_mode == DexEntryMode::StandaloneShell {
-                if !dex_names.iter().any(|name| dex_index(name) == Some(1)) {
-                    return Err(message(
-                        "dexEncrypt (standalone-shell) requires a primary classes.dex".to_string(),
-                    ));
-                }
-                if manifest
-                    .package
-                    .as_deref()
-                    .is_none_or(|package| package.trim().is_empty())
-                {
-                    return Err(message(
-                        "dexEncrypt (standalone-shell) requires a readable manifest package"
-                            .to_string(),
-                    ));
-                }
-                let bridge_dex = options.bridge_dex.as_deref().ok_or_else(|| {
-                    message(
-                        "dexEncrypt (standalone-shell) requires --bridge-dex (carrying StubAppComponentFactory and StubApplication)"
-                            .to_string(),
-                    )
-                })?;
-                let bridge = DexFile::parse(bridge_dex)
-                    .map_err(|e| message(format!("--bridge-dex is not a parseable DEX: {e}")))?;
-                let has_factory = bridge.class_defs.iter().any(|class_def| {
-                    bridge.type_descriptor(class_def.class_idx)
-                        == Some(isa::bridge::STUB_FACTORY_CLASS_DESCRIPTOR)
-                });
-                let has_stub_app = bridge.class_defs.iter().any(|class_def| {
-                    bridge.type_descriptor(class_def.class_idx)
-                        == Some(isa::bridge::STUB_APPLICATION_CLASS_DESCRIPTOR)
-                });
-                if !has_factory || !has_stub_app {
-                    return Err(message(format!(
-                        "--bridge-dex does not declare both {} and {}; rebuild it with scripts/build-bridge-dex.sh",
-                        isa::bridge::STUB_FACTORY_CLASS_NAME,
-                        isa::bridge::STUB_APPLICATION_CLASS_NAME,
-                    )));
-                }
-                if options.native_libraries.is_empty() {
-                    return Err(message(
-                        "dexEncrypt (standalone-shell) requires --native-lib-dir (libshield.so decrypts the extracted DEX at startup)"
-                            .to_string(),
-                    ));
-                }
-            } else if secondary_dex_names.is_empty() {
+            if !dex_names.iter().any(|name| dex_index(name) == Some(1)) {
                 return Err(message(
-                    "dexEncrypt is enabled but the APK has no secondary DEX \
-                 (classes2.dex or higher); nothing can be encrypted without \
-                 an AppComponentFactory primary-DEX shell—disable dexEncrypt \
-                 or split code into secondary DEX files"
+                    "dexEncrypt requires a primary classes.dex".to_string(),
+                ));
+            }
+            if manifest
+                .package
+                .as_deref()
+                .is_none_or(|package| package.trim().is_empty())
+            {
+                return Err(message(
+                    "dexEncrypt requires a readable manifest package".to_string(),
+                ));
+            }
+            let bridge_dex = options.bridge_dex.as_deref().ok_or_else(|| {
+                message(
+                    "dexEncrypt requires --bridge-dex (carrying StubAppComponentFactory and StubApplication)"
+                        .to_string(),
+                )
+            })?;
+            let bridge = DexFile::parse(bridge_dex)
+                .map_err(|e| message(format!("--bridge-dex is not a parseable DEX: {e}")))?;
+            let has_factory = bridge.class_defs.iter().any(|class_def| {
+                bridge.type_descriptor(class_def.class_idx)
+                    == Some(isa::bridge::STUB_FACTORY_CLASS_DESCRIPTOR)
+            });
+            let has_stub_app = bridge.class_defs.iter().any(|class_def| {
+                bridge.type_descriptor(class_def.class_idx)
+                    == Some(isa::bridge::STUB_APPLICATION_CLASS_DESCRIPTOR)
+            });
+            if !has_factory || !has_stub_app {
+                return Err(message(format!(
+                    "--bridge-dex does not declare both {} and {}; rebuild it with scripts/build-bridge-dex.sh",
+                    isa::bridge::STUB_FACTORY_CLASS_NAME,
+                    isa::bridge::STUB_APPLICATION_CLASS_NAME,
+                )));
+            }
+            if options.native_libraries.is_empty() {
+                return Err(message(
+                    "dexEncrypt requires --native-lib-dir (libshield.so decrypts the extracted DEX at startup)"
                         .to_string(),
                 ));
-            } else {
-                // Extraction removes code from the APK, so the pieces
-                // that bring it back at startup are hard requirements,
-                // not the usual warn-and-continue runtime injection.
-                if !dex_names.iter().any(|name| dex_index(name) == Some(1)) {
-                    return Err(message(
-                        "dexEncrypt requires a primary classes.dex; the APK \
-                     only carries secondary DEX entries"
-                            .to_string(),
-                    ));
-                }
-                if manifest
-                    .package
-                    .as_deref()
-                    .is_none_or(|package| package.trim().is_empty())
-                {
-                    return Err(message(
-                        "dexEncrypt requires a readable manifest package \
-                     (provider authority is derived from it)"
-                            .to_string(),
-                    ));
-                }
-                let bridge_dex = options.bridge_dex.as_deref().ok_or_else(|| {
-                    message(
-                        "dexEncrypt requires --bridge-dex (the bridge DEX \
-                     carries the provider that decrypts the extracted DEX)"
-                            .to_string(),
-                    )
-                })?;
-                let bridge = DexFile::parse(bridge_dex)
-                    .map_err(|e| message(format!("--bridge-dex is not a parseable DEX: {e}")))?;
-                let has_provider = bridge.class_defs.iter().any(|class_def| {
-                    bridge.type_descriptor(class_def.class_idx)
-                        == Some(isa::bridge::PROVIDER_CLASS_DESCRIPTOR)
-                });
-                if !has_provider {
-                    return Err(message(format!(
-                        "--bridge-dex does not declare {}; rebuild it with \
-                     scripts/build-bridge-dex.sh",
-                        isa::bridge::PROVIDER_CLASS_NAME
-                    )));
-                }
-                if options.native_libraries.is_empty() {
-                    return Err(message(
-                        "dexEncrypt requires --native-lib-dir (libshield.so \
-                     decrypts the extracted DEX at startup)"
-                            .to_string(),
-                    ));
-                }
-                let (exempted, frontier) = check_dex_encrypt_startup_classes(
-                    &manifest,
-                    &workspace,
-                    &dex_names,
-                    &mut input_warnings,
-                )?;
-                dex_encrypt_exempted = exempted;
-                dex_encrypt_frontier = frontier;
-                // Zero-encryption guard: every secondary DEX exempted
-                // means dexEncrypt would ship all-plaintext while
-                // looking enabled. Refuse instead of faking it.
-                if secondary_dex_names.iter().all(|name| {
-                    dex_encrypt_exempted
-                        .iter()
-                        .any(|exempted| &exempted.dex_entry == name)
-                }) {
-                    // Audit before refusing: warnings only reach the
-                    // report on success, so without this the user
-                    // gets a bare error and cannot tell which causal
-                    // path exempted which DEX.
-                    let mut audit = String::from(
-                        "dexEncrypt: every secondary DEX defines startup \
-                     classes and would be exempted, so no DEX would \
-                     be encrypted; disable dexEncrypt or move startup \
-                     classes out of the secondary DEX files\n\
-                     dexEncrypt audit (encryption_rate_percent: 0.00):",
-                    );
-                    for warning in input_warnings
-                        .iter()
-                        .filter(|warning| warning.starts_with("dexEncrypt:"))
-                    {
-                        audit.push_str(&format!("\n  {warning}"));
-                    }
-                    for exempted in &dex_encrypt_exempted {
-                        audit.push_str(&format!(
-                            "\n  exempted {} path: {}",
-                            exempted.dex_entry, exempted.path
-                        ));
-                    }
-                    audit.push_str(&format!(
-                        "\n  truncated_frontier: [{}]",
-                        dex_encrypt_frontier.join(", ")
-                    ));
-                    return Err(message(audit));
-                }
-                // Extraction ratio gate: fail instead of silently shipping
-                // mostly plaintext secondary DEXes when startup closure
-                // exemptions eat up too much of the payload.
-                let mut total_secondary_bytes: u64 = 0;
-                let mut extracted_secondary_bytes: u64 = 0;
-                for name in &secondary_dex_names {
-                    let size = workspace
-                        .entry(name)
-                        .map(|entry| entry.data.len() as u64)
-                        .unwrap_or(0);
-                    total_secondary_bytes += size;
-                    let is_exempted = dex_encrypt_exempted
-                        .iter()
-                        .any(|exempted| &exempted.dex_entry == name);
-                    if !is_exempted {
-                        extracted_secondary_bytes += size;
-                    }
-                }
-                let extraction_ratio = if total_secondary_bytes == 0 {
-                    0.0
-                } else {
-                    extracted_secondary_bytes as f64 / total_secondary_bytes as f64
-                };
-                if extraction_ratio + 1e-9 < config.dex_encrypt_min_ratio {
-                    let mut audit = format!(
-                        "dexEncrypt: secondary DEX extraction ratio {:.1}% ({} / {} bytes) \
-                         is below required threshold {:.1}% (dexEncrypt.minRatio); \
-                         move startup classes out of secondary DEX files or lower \
-                         dexEncrypt.minRatio\n\
-                         dexEncrypt audit (encryption_rate_percent: {:.2}):",
-                        extraction_ratio * 100.0,
-                        extracted_secondary_bytes,
-                        total_secondary_bytes,
-                        config.dex_encrypt_min_ratio * 100.0,
-                        extraction_ratio * 100.0,
-                    );
-                    for warning in input_warnings
-                        .iter()
-                        .filter(|warning| warning.starts_with("dexEncrypt:"))
-                    {
-                        audit.push_str(&format!("\n  {warning}"));
-                    }
-                    for exempted in &dex_encrypt_exempted {
-                        audit.push_str(&format!(
-                            "\n  exempted {} path: {}",
-                            exempted.dex_entry, exempted.path
-                        ));
-                    }
-                    audit.push_str(&format!(
-                        "\n  truncated_frontier: [{}]",
-                        dex_encrypt_frontier.join(", ")
-                    ));
-                    return Err(message(audit));
-                }
             }
         }
         let effective = config.resolve_effective_rules(manifest.package.as_deref());
@@ -403,12 +233,7 @@ impl<'a> ProtectContext<'a> {
             },
             dex_encrypt: DexEncryptReport {
                 enabled: config.dex_encrypt_enabled,
-                entry_mode: config
-                    .dex_encrypt_enabled
-                    .then(|| config.dex_entry_mode.as_str().to_string()),
                 total_dex_count: dex_names.len(),
-                exempted: dex_encrypt_exempted,
-                truncated_frontier: dex_encrypt_frontier,
                 ..DexEncryptReport::default()
             },
         };
@@ -426,7 +251,6 @@ impl<'a> ProtectContext<'a> {
         self.workspace = Some(workspace);
         self.manifest = Some(manifest);
         self.dex_names = dex_names;
-        self.secondary_dex_names = secondary_dex_names;
         self.effective = Some(effective);
         self.report = Some(report);
         Ok(())
@@ -1039,7 +863,7 @@ impl<'a> ProtectContext<'a> {
     fn emit_and_inject(&mut self) -> Result<(), PipelineError> {
         let options = self.options;
         let config = options.config;
-        let manifest = self
+        let _manifest = self
             .manifest
             .as_ref()
             .ok_or_else(|| message("protect stage order: manifest not loaded".to_string()))?;
@@ -1047,7 +871,6 @@ impl<'a> ProtectContext<'a> {
         let dex_files = &self.dex_files;
         let optimized_dex_bytes = &self.optimized_dex_bytes;
         let dex_totals = &self.dex_totals;
-        let secondary_dex_names: &[String] = &self.secondary_dex_names;
         let pending = &self.pending;
         let remap_outcomes = &mut self.remap_outcomes;
         let workspace = self
@@ -1162,29 +985,14 @@ impl<'a> ProtectContext<'a> {
             }
         }
 
-        // DEX extraction (`dexEncrypt`): secondary DEX files, in
-        // their final stub-rewritten form, are compressed into
-        // encrypted SHLD sections and removed from the archive; the
-        // bridge DEX appended below then lands in the freed
-        // `classes2.dex` slot and the injected provider decrypts the
-        // sections back into the class loader at startup. The
-        // primary DEX always stays in place.
+        // DEX extraction (`dexEncrypt`): every DEX file, in its
+        // final stub-rewritten form, is compressed into an
+        // encrypted SHLD section and removed from the archive;
+        // the bridge DEX appended below then becomes the only
+        // `classes.dex` and the standalone shell decrypts the
+        // sections back into the class loader at startup.
         let extracted_names: Vec<String> = if config.dex_encrypt_enabled {
-            if config.dex_entry_mode == DexEntryMode::StandaloneShell {
-                dex_names.to_vec()
-            } else {
-                secondary_dex_names
-                    .iter()
-                    .filter(|name| {
-                        !report
-                            .dex_encrypt
-                            .exempted
-                            .iter()
-                            .any(|e| &e.dex_entry == *name)
-                    })
-                    .cloned()
-                    .collect()
-            }
+            dex_names.to_vec()
         } else {
             Vec::new()
         };
@@ -1193,7 +1001,7 @@ impl<'a> ProtectContext<'a> {
             .map(|name| {
                 let bytes = workspace
                     .entry(name)
-                    .ok_or_else(|| message(format!("{name}: missing secondary DEX in workspace")))?
+                    .ok_or_else(|| message(format!("{name}: missing DEX in workspace")))?
                     .data
                     .clone();
                 Ok((name.clone(), dex_index(name).unwrap_or(0), bytes))
@@ -1333,7 +1141,7 @@ impl<'a> ProtectContext<'a> {
                 .ok_or_else(|| message("missing AndroidManifest.xml in workspace"))?
                 .data
                 .clone();
-            if config.dex_entry_mode == DexEntryMode::StandaloneShell {
+            {
                 let skip_joined = config.dex_skip_processes.join(",");
                 let extra_meta: Vec<(&str, &str)> = if skip_joined.is_empty() {
                     Vec::new()
@@ -1350,34 +1158,9 @@ impl<'a> ProtectContext<'a> {
                 )
                 .map_err(|e| message(format!("standalone shell manifest rewrite failed: {e}")))?;
                 workspace.replace_entry("AndroidManifest.xml", rewritten)?;
-            } else {
-                let package = manifest.package.as_deref().unwrap_or_default();
-                let authority = format!("{package}.shield.provider");
-                let rewritten = inject_content_provider(
-                    &manifest_bytes,
-                    isa::bridge::PROVIDER_CLASS_NAME,
-                    &authority,
-                )
-                .map_err(|e| message(format!("dexEncrypt provider injection failed: {e}")))?;
-                workspace.replace_entry("AndroidManifest.xml", rewritten)?;
-                report.dex_encrypt.provider_authority = Some(authority);
             }
-            // Renumber retained DEX entries contiguously: exempting
-            // classes3.dex while extracting classes2.dex must not
-            // leave a numbering gap (native multidex loading stops
-            // at the first missing index). Order is preserved; the
-            // bridge DEX appended below then takes the next slot.
-            // Extracted DEX files are already out of the archive and
-            // out of the payload list above, so nothing is mounted
-            // twice.
-            for (position, name) in workspace.dex_entry_names().iter().enumerate() {
-                let target = if position == 0 {
-                    "classes.dex".to_string()
-                } else {
-                    format!("classes{}.dex", position + 1)
-                };
-                workspace.rename_entry(name, &target)?;
-            }
+            // All original DEX entries were extracted above, so
+            // the bridge DEX appended below becomes classes.dex.
         }
 
         // Runtime injection points. Absent pieces are reported, never

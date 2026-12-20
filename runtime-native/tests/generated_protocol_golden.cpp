@@ -47,8 +47,6 @@ int main() {
         {"BRIDGE.CLASS_DESCRIPTOR", std::string(shld::bridge::CLASS_DESCRIPTOR)},
         {"BRIDGE.NATIVE_LIBRARY", std::string(shld::bridge::NATIVE_LIBRARY)},
         {"BRIDGE.PAYLOAD_PATH", std::string(shld::bridge::PAYLOAD_PATH)},
-        {"BRIDGE.PROVIDER_CLASS_NAME", std::string(shld::bridge::PROVIDER_CLASS_NAME)},
-        {"BRIDGE.PROVIDER_CLASS_DESCRIPTOR", std::string(shld::bridge::PROVIDER_CLASS_DESCRIPTOR)},
         {"BRIDGE.STUB_APPLICATION_CLASS_NAME", std::string(shld::bridge::STUB_APPLICATION_CLASS_NAME)},
         {"BRIDGE.STUB_APPLICATION_CLASS_DESCRIPTOR", std::string(shld::bridge::STUB_APPLICATION_CLASS_DESCRIPTOR)},
         {"BRIDGE.STUB_FACTORY_CLASS_NAME", std::string(shld::bridge::STUB_FACTORY_CLASS_NAME)},

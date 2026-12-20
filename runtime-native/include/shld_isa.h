@@ -38,8 +38,6 @@ inline constexpr std::string_view CLASS_NAME{"com.shield.rt.VmpRuntime"};
 inline constexpr std::string_view CLASS_DESCRIPTOR{"Lcom/shield/rt/VmpRuntime;"};
 inline constexpr std::string_view NATIVE_LIBRARY{"shield"};
 inline constexpr std::string_view PAYLOAD_PATH{"assets/shield.dat"};
-inline constexpr std::string_view PROVIDER_CLASS_NAME{"com.shield.rt.ShieldProvider"};
-inline constexpr std::string_view PROVIDER_CLASS_DESCRIPTOR{"Lcom/shield/rt/ShieldProvider;"};
 inline constexpr std::string_view STUB_APPLICATION_CLASS_NAME{"com.shield.rt.StubApplication"};
 inline constexpr std::string_view STUB_APPLICATION_CLASS_DESCRIPTOR{"Lcom/shield/rt/StubApplication;"};
 inline constexpr std::string_view STUB_FACTORY_CLASS_NAME{"com.shield.rt.StubAppComponentFactory"};

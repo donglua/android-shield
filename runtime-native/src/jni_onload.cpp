@@ -44,7 +44,7 @@ jint native_protocol_version(JNIEnv*, jclass) {
 void native_init(JNIEnv* env, jclass clazz, jobject loader) {
     if (shield::runtime::payload_loaded() &&
         shield::runtime::app_class_loader() != nullptr) {
-        // StubAppComponentFactory / StubApplication / ShieldProvider
+        // StubAppComponentFactory / StubApplication
         // already mounted the payload and published the real app
         // ClassLoader (e.g. InMemoryDexClassLoader on API 29+); do not
         // overwrite it with VmpRuntime's parent PathClassLoader.
@@ -82,76 +82,6 @@ void native_init(JNIEnv* env, jclass clazz, jobject loader) {
         }
     }
     env->DeleteLocalRef(bytes);
-}
-
-// ShieldProvider.nativeInstallDex(byte[], ClassLoader): decrypt
-// the payload, publish the VMP program, and return the extracted
-// DEX files as byte[][] for the Java side to merge into the
-// application class loader. Every failure throws with the load
-// status: starting without the extracted code would surface
-// later as missing classes far from the cause.
-jobjectArray native_install_dex(JNIEnv* env, jclass, jbyteArray payload,
-                                jobject loader) {
-    shield::runtime::set_app_class_loader(env, loader);
-    if (payload == nullptr) {
-        throw_runtime(env, "shield: dex extraction payload is missing");
-        return nullptr;
-    }
-    const jsize length = env->GetArrayLength(payload);
-    std::vector<std::uint8_t> bytes(
-        static_cast<std::size_t>(length > 0 ? length : 0));
-    if (length > 0) {
-        env->GetByteArrayRegion(payload, 0, length,
-                                reinterpret_cast<jbyte*>(bytes.data()));
-        if (env->ExceptionCheck() == JNI_TRUE) {
-            return nullptr;
-        }
-    }
-    shield::rasp::anti_debug_initial_check(env);
-    const shield::Status status =
-        shield::runtime::load_payload(bytes.data(), bytes.size());
-    if (status != shield::Status::kOk) {
-        throw_runtime(env,
-                      std::string("shield: failed to decrypt extracted dex: ") +
-                          shield::status_to_string(status));
-        return nullptr;
-    }
-    std::vector<shield::container::EncryptedDex> dexes =
-        shield::runtime::take_loaded_dexes();
-    if (dexes.empty()) {
-        throw_runtime(env,
-                      "shield: payload contains no encrypted dex sections");
-        return nullptr;
-    }
-    jclass byte_array_class = env->FindClass("[B");
-    if (byte_array_class == nullptr) {
-        return nullptr;
-    }
-    jobjectArray result = env->NewObjectArray(
-        static_cast<jsize>(dexes.size()), byte_array_class, nullptr);
-    env->DeleteLocalRef(byte_array_class);
-    if (result == nullptr) {
-        return nullptr;
-    }
-    for (std::size_t i = 0; i < dexes.size(); ++i) {
-        const std::vector<std::uint8_t>& dex = dexes[i].dex_bytes;
-        jbyteArray entry =
-            env->NewByteArray(static_cast<jsize>(dex.size()));
-        if (entry == nullptr) {
-            env->DeleteLocalRef(result);
-            return nullptr;
-        }
-        env->SetByteArrayRegion(
-            entry, 0, static_cast<jsize>(dex.size()),
-            reinterpret_cast<const jbyte*>(dex.data()));
-        env->SetObjectArrayElement(result, static_cast<jsize>(i), entry);
-        env->DeleteLocalRef(entry);
-        if (env->ExceptionCheck() == JNI_TRUE) {
-            env->DeleteLocalRef(result);
-            return nullptr;
-        }
-    }
-    return result;
 }
 
 // NativeBridge.nativeMountDex(String apkPath, ClassLoader): mmap base.apk
@@ -417,28 +347,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
         env->ExceptionClear();
         return JNI_ERR;
     }
-    // ShieldProvider ships in the same bridge DEX. When an older
-    // bridge DEX without it is paired with this library, DEX
-    // extraction is off by construction (protect refuses that
-    // combination), so a missing class is not fatal here; the
-    // provider entry point would fail explicitly if ever called.
-    jclass provider = env->FindClass("com/shield/rt/ShieldProvider");
-    if (provider == nullptr) {
-        env->ExceptionClear();
-        return JNI_VERSION_1_6;
-    }
-    static const JNINativeMethod kProviderMethods[] = {
-        {"nativeInstallDex", "([BLjava/lang/ClassLoader;)[[B",
-         reinterpret_cast<void*>(&native_install_dex)},
-    };
-    if (env->RegisterNatives(
-            provider, kProviderMethods,
-            static_cast<jint>(sizeof(kProviderMethods) /
-                              sizeof(kProviderMethods[0]))) != JNI_OK) {
-        env->ExceptionClear();
-    }
-    env->DeleteLocalRef(provider);
-
     jclass native_bridge = env->FindClass("com/shield/rt/NativeBridge");
     if (native_bridge == nullptr) {
         env->ExceptionClear();

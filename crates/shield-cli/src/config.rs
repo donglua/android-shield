@@ -103,7 +103,7 @@ vmp:
       # - com.example.app.player.*
   skipUnsupported: true
 
-# DEX 加密抽取（默认关）：默认使用双入口独立壳（standalone-shell），将含主
+# DEX 加密抽取（默认关）：使用双入口独立壳，将含主
 # DEX 在内的全部 classes*.dex 压缩加密进 assets/shield.dat 并从 APK 移除，
 # 桥接 DEX 作为唯一 classes.dex，启动时由 StubAppComponentFactory（API 28+）
 # 或 StubApplication（API 24-27）解密装载。开启时必须同时提供 --bridge-dex
@@ -228,62 +228,15 @@ pub struct Config {
     pub skip_third_party: bool,
     /// Pre-virtualization optimization level (default `Off`).
     pub optimize: OptimizeLevel,
-    /// Extract secondary DEX files (`classes2.dex` and up) into
-    /// encrypted SHLD sections and remove them from the APK.
-    /// Default off; the primary DEX always stays in place.
+    /// Extract all DEX files (`classes*.dex`, including the
+    /// primary) into encrypted SHLD sections and remove them
+    /// from the APK; the bridge DEX becomes the only
+    /// `classes.dex` (dual-entry standalone shell). Default off.
     pub dex_encrypt_enabled: bool,
-    /// Minimum fraction (`0.0..=1.0`) of secondary DEX bytes
-    /// (`classes2.dex` and up) that must be extracted & encrypted
-    /// when `dexEncrypt` is enabled (default `0.5`).
-    pub dex_encrypt_min_ratio: f64,
-    /// Entry-point strategy when `dexEncrypt` is enabled
-    /// (`StandaloneShell` by default for dual-entry
-    /// `StubAppComponentFactory` + `StubApplication` full-DEX extraction,
-    /// or deprecated `Provider` for legacy `ShieldProvider` mode).
-    pub dex_entry_mode: DexEntryMode,
     /// Process names or `:suffix` entries that skip `shield.dat` DEX
     /// mounting at startup (in addition to isolated processes).
     pub dex_skip_processes: Vec<String>,
 }
-
-/// Entry-point strategy for `dexEncrypt`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DexEntryMode {
-    /// Dual-entry standalone shell (`StubAppComponentFactory` for API 28+
-    /// and `StubApplication` fallback for API 24-27): extracts ALL
-    /// `classes*.dex` (including `classes.dex`) into the encrypted payload.
-    #[default]
-    StandaloneShell,
-    /// Deprecated legacy `ContentProvider` (`ShieldProvider`): primary
-    /// `classes.dex` remains in plaintext and secondary DEXes with startup
-    /// classes are exempted.
-    Provider,
-}
-
-impl DexEntryMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DexEntryMode::StandaloneShell => "standalone-shell",
-            DexEntryMode::Provider => "provider",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self, ()> {
-        match value {
-            "provider" => Ok(DexEntryMode::Provider),
-            "standalone-shell"
-            | "standalone_shell"
-            | "app-component-factory"
-            | "app_component_factory"
-            | "dual-entry"
-            | "dual_entry" => Ok(DexEntryMode::StandaloneShell),
-            _ => Err(()),
-        }
-    }
-}
-
-/// Default minimum secondary-DEX byte extraction ratio for `dexEncrypt`.
-pub const DEFAULT_DEX_ENCRYPT_MIN_RATIO: f64 = 0.5;
 
 impl Default for Config {
     fn default() -> Self {
@@ -299,8 +252,6 @@ impl Default for Config {
             skip_third_party: true,
             optimize: OptimizeLevel::Off,
             dex_encrypt_enabled: false,
-            dex_encrypt_min_ratio: DEFAULT_DEX_ENCRYPT_MIN_RATIO,
-            dex_entry_mode: DexEntryMode::StandaloneShell,
             dex_skip_processes: Vec::new(),
         }
     }
@@ -556,17 +507,6 @@ fn as_bool(node: &Node, line: usize, what: &str) -> Result<bool, ConfigError> {
     }
 }
 
-fn as_f64(node: &Node, line: usize, what: &str) -> Result<f64, ConfigError> {
-    let raw = as_scalar(node, line, what)?;
-    let value: f64 = raw
-        .parse()
-        .map_err(|_| err(line, format!("`{what}` must be a number, got {raw:?}")))?;
-    if !value.is_finite() {
-        return Err(err(line, format!("`{what}` must be finite, got {raw:?}")));
-    }
-    Ok(value)
-}
-
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let lines = lex(text)?;
@@ -620,29 +560,6 @@ impl Config {
                             "enabled" => {
                                 config.dex_encrypt_enabled =
                                     as_bool(dex_node, *dex_line, "dexEncrypt.enabled")?;
-                            }
-                            "minRatio" => {
-                                let ratio = as_f64(dex_node, *dex_line, "dexEncrypt.minRatio")?;
-                                if !(0.0..=1.0).contains(&ratio) {
-                                    return Err(err(
-                                        *dex_line,
-                                        format!(
-                                            "`dexEncrypt.minRatio` must be between 0.0 and 1.0, got {ratio}"
-                                        ),
-                                    ));
-                                }
-                                config.dex_encrypt_min_ratio = ratio;
-                            }
-                            "entryMode" => {
-                                let raw = as_scalar(dex_node, *dex_line, "dexEncrypt.entryMode")?;
-                                config.dex_entry_mode = DexEntryMode::parse(raw).map_err(|_| {
-                                    err(
-                                        *dex_line,
-                                        format!(
-                                            "`dexEncrypt.entryMode` must be provider or standalone-shell, got {raw:?}"
-                                        ),
-                                    )
-                                })?;
                             }
                             "skipProcesses" => {
                                 let entries =
@@ -1065,21 +982,6 @@ vmp:
         assert!(Config::parse("dexEncrypt:\n  enabled: yes\n").is_err());
         assert!(Config::parse("dexEncrypt: true\n").is_err());
         assert!(Config::parse("dexEncrypt:\n  enabled: true\n  enabled: false\n").is_err());
-        assert!(
-            (Config::default().dex_encrypt_min_ratio - DEFAULT_DEX_ENCRYPT_MIN_RATIO).abs() < 1e-9
-        );
-        let custom = Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 0.75\n").unwrap();
-        assert!((custom.dex_encrypt_min_ratio - 0.75).abs() < 1e-9);
-        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 0\n").is_ok());
-        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 1\n").is_ok());
-        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: -0.1\n").is_err());
-        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 1.5\n").is_err());
-        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: NaN\n").is_err());
-        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: abc\n").is_err());
-        assert_eq!(
-            Config::default().dex_entry_mode,
-            DexEntryMode::StandaloneShell
-        );
         assert!(Config::default().skip_trivial);
         let no_trivial_cfg = Config::parse("vmp:\n  skipTrivial: false\n").unwrap();
         assert!(!no_trivial_cfg.skip_trivial);
@@ -1089,17 +991,8 @@ vmp:
         assert!(Config::default().skip_third_party);
         let no_third_party_cfg = Config::parse("vmp:\n  skipThirdParty: false\n").unwrap();
         assert!(!no_third_party_cfg.skip_third_party);
-        let provider_cfg =
-            Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: provider\n").unwrap();
-        assert_eq!(provider_cfg.dex_entry_mode, DexEntryMode::Provider);
-        let shell_cfg =
-            Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: standalone-shell\n").unwrap();
-        assert_eq!(shell_cfg.dex_entry_mode, DexEntryMode::StandaloneShell);
-        let acf_cfg =
-            Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: app-component-factory\n")
-                .unwrap();
-        assert_eq!(acf_cfg.dex_entry_mode, DexEntryMode::StandaloneShell);
-        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: invalid\n").is_err());
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  entryMode: provider\n").is_err());
+        assert!(Config::parse("dexEncrypt:\n  enabled: true\n  minRatio: 0.5\n").is_err());
         let skip_cfg = Config::parse(
             "dexEncrypt:\n  enabled: true\n  skipProcesses:\n    - :push\n    - :webview\n",
         )

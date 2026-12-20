@@ -1,5 +1,4 @@
 use super::crypto::{derive_payload_key, vmp_section};
-use super::dex_encrypt::check_dex_encrypt_startup_classes;
 use super::*;
 use shield_apk::keystore::load_pem;
 use shield_apk::zip_writer::{write_zip, WriteEntry};
@@ -200,186 +199,6 @@ fn fixture_dex_with_superclass(descriptor: &str, superclass: Option<&str>) -> Ve
     let checksum = shield_dex::header::adler32(&out[12..]);
     out[8..12].copy_from_slice(&checksum.to_le_bytes());
     out
-}
-
-/// Minimal DEX: one class whose methods each body is
-/// `const-class` referencing a given type, then
-/// return-void. Strings and type_ids are explicitly
-/// sorted with indices resolved by lookup, so arbitrary
-/// descriptor/method combinations stay legal DEX.
-fn fixture_dex_with_method_refs(
-    descriptor: &str,
-    methods: &[(&str, &str)],
-    direct: bool,
-) -> Vec<u8> {
-    let mut strings: Vec<&str> = vec![descriptor, "V"];
-    for (name, reference) in methods {
-        strings.push(name);
-        strings.push(reference);
-    }
-    strings.sort_unstable();
-    strings.dedup();
-    let string_idx = |value: &str| strings.iter().position(|s| *s == value).unwrap() as u32;
-    let mut types: Vec<&str> = vec![descriptor, "V"];
-    for (_, reference) in methods {
-        types.push(reference);
-    }
-    types.sort_unstable();
-    types.dedup();
-    let type_idx = |value: &str| types.iter().position(|t| *t == value).unwrap() as u32;
-    // method_ids sorted by name (same class and proto).
-    let mut sorted_methods: Vec<(&str, &str)> = methods.to_vec();
-    sorted_methods.sort_unstable();
-
-    let header_size = 0x70usize;
-    let string_ids_off = header_size;
-    let type_ids_off = string_ids_off + strings.len() * 4;
-    let proto_ids_off = type_ids_off + types.len() * 4;
-    let method_ids_off = proto_ids_off + 12;
-    let class_defs_off = method_ids_off + sorted_methods.len() * 8;
-    let data_off = class_defs_off + 32;
-    let mut data: Vec<u8> = Vec::new();
-    let mut string_data_offsets = Vec::new();
-    for value in &strings {
-        string_data_offsets.push(data_off + data.len());
-        uleb(&mut data, value.len() as u32);
-        data.extend_from_slice(value.as_bytes());
-        data.push(0);
-    }
-    let mut code_offsets = Vec::new();
-    for (_, reference) in &sorted_methods {
-        while !(data_off + data.len()).is_multiple_of(4) {
-            data.push(0);
-        }
-        code_offsets.push(data_off + data.len());
-        // code_item: registers=1, ins=0, outs=0, tries=0,
-        // debug=0, insns: const-class v0, ref ; return-void
-        for unit in [1u16, 0, 0, 0] {
-            data.extend_from_slice(&unit.to_le_bytes());
-        }
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&3u32.to_le_bytes());
-        for unit in [0x001cu16, type_idx(reference) as u16, 0x000e] {
-            data.extend_from_slice(&unit.to_le_bytes());
-        }
-    }
-    let class_data_off = data_off + data.len();
-    uleb(&mut data, 0);
-    uleb(&mut data, 0);
-    uleb(
-        &mut data,
-        if direct {
-            sorted_methods.len() as u32
-        } else {
-            0
-        },
-    );
-    uleb(
-        &mut data,
-        if direct {
-            0
-        } else {
-            sorted_methods.len() as u32
-        },
-    );
-    let mut previous = 0u32;
-    for (index, code_off) in code_offsets.iter().enumerate() {
-        uleb(&mut data, index as u32 - previous);
-        previous = index as u32;
-        // Direct fixtures are <clinit>: public static
-        // constructor; virtual fixtures are public.
-        uleb(&mut data, if direct { 0x10009 } else { 0x1 });
-        uleb(&mut data, *code_off as u32);
-    }
-    while !(data_off + data.len()).is_multiple_of(4) {
-        data.push(0);
-    }
-    let map_off = data_off + data.len();
-    let map_entries: [(u16, u32, u32); 7] = [
-        (0x0000, 1, 0),
-        (0x0001, strings.len() as u32, string_ids_off as u32),
-        (0x0002, types.len() as u32, type_ids_off as u32),
-        (0x0003, 1, proto_ids_off as u32),
-        (0x0005, sorted_methods.len() as u32, method_ids_off as u32),
-        (0x0006, 1, class_defs_off as u32),
-        (0x2002, strings.len() as u32, string_data_offsets[0] as u32),
-    ];
-    data.extend_from_slice(&(map_entries.len() as u32).to_le_bytes());
-    for (type_code, size, offset) in map_entries {
-        data.extend_from_slice(&type_code.to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&size.to_le_bytes());
-        data.extend_from_slice(&offset.to_le_bytes());
-    }
-    let file_size = data_off + data.len();
-    let mut out = vec![0u8; header_size];
-    out[..8].copy_from_slice(b"dex\n035\0");
-    let put_u32 = |out: &mut Vec<u8>, offset: usize, value: u32| {
-        out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    };
-    put_u32(&mut out, 32, file_size as u32);
-    put_u32(&mut out, 36, header_size as u32);
-    put_u32(&mut out, 40, 0x1234_5678);
-    put_u32(&mut out, 52, map_off as u32);
-    put_u32(&mut out, 56, strings.len() as u32);
-    put_u32(&mut out, 60, string_ids_off as u32);
-    put_u32(&mut out, 64, types.len() as u32);
-    put_u32(&mut out, 68, type_ids_off as u32);
-    put_u32(&mut out, 72, 1);
-    put_u32(&mut out, 76, proto_ids_off as u32);
-    put_u32(&mut out, 88, sorted_methods.len() as u32);
-    put_u32(&mut out, 92, method_ids_off as u32);
-    put_u32(&mut out, 96, 1);
-    put_u32(&mut out, 100, class_defs_off as u32);
-    put_u32(&mut out, 104, data.len() as u32);
-    put_u32(&mut out, 108, data_off as u32);
-    for offset in &string_data_offsets {
-        out.extend_from_slice(&(*offset as u32).to_le_bytes());
-    }
-    for ty in &types {
-        out.extend_from_slice(&string_idx(ty).to_le_bytes());
-    }
-    // proto ()V: shorty string, return type, no params.
-    out.extend_from_slice(&string_idx("V").to_le_bytes());
-    out.extend_from_slice(&type_idx("V").to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    for (name, _) in &sorted_methods {
-        out.extend_from_slice(&(type_idx(descriptor) as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&string_idx(name).to_le_bytes());
-    }
-    // class_def: public, no superclass.
-    out.extend_from_slice(&type_idx(descriptor).to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(class_data_off as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&data);
-    assert_eq!(out.len(), file_size);
-    let signature = shield_dex::header::sha1(&out[32..]);
-    out[12..32].copy_from_slice(&signature);
-    let checksum = shield_dex::header::adler32(&out[12..]);
-    out[8..12].copy_from_slice(&checksum.to_le_bytes());
-    out
-}
-
-fn fixture_dex_with_startup_ref(method_name: &str) -> Vec<u8> {
-    fixture_dex_with_method_refs(
-        "Lcom/example/App;",
-        &[(method_name, "Lcom/example/Feature;")],
-        false,
-    )
-}
-
-fn fixture_dex_parent_clinit_ref() -> Vec<u8> {
-    fixture_dex_with_method_refs(
-        "Lcom/example/BaseApp;",
-        &[("<clinit>", "Lcom/example/Util;")],
-        true,
-    )
 }
 
 fn fixture_apk() -> Vec<u8> {
@@ -1475,8 +1294,8 @@ fn split_params_handles_references_and_arrays() {
 }
 
 /// Binary manifest for `com.example` with an `<application>`
-/// element and an Android namespace declaration, so provider
-/// injection has somewhere to anchor.
+/// element and an Android namespace declaration, so manifest
+/// rewriting has somewhere to anchor.
 fn fixture_manifest_with_application() -> Vec<u8> {
     fixture_manifest_with_application_name(None)
 }
@@ -1590,10 +1409,10 @@ fn fixture_manifest_with_application_name(application_name: Option<&str>) -> Vec
     out
 }
 
-/// Minimal DEX declaring only `com.shield.rt.ShieldProvider`
+/// Minimal DEX declaring only `com.shield.rt.VmpRuntime`
 /// (no methods), standing in for the precompiled bridge DEX.
 fn fixture_bridge_dex() -> Vec<u8> {
-    let descriptor = "Lcom/shield/rt/ShieldProvider;";
+    let descriptor = "Lcom/shield/rt/VmpRuntime;";
     let header_size = 0x70usize;
     let string_ids_off = header_size;
     let type_ids_off = string_ids_off + 4;
@@ -1622,7 +1441,7 @@ fn fixture_bridge_dex() -> Vec<u8> {
     put_u32(&mut out, 108, data_off as u32);
     out.extend_from_slice(&(data_off as u32).to_le_bytes()); // string id
     out.extend_from_slice(&0u32.to_le_bytes()); // type id -> string 0
-                                                // class_def: ShieldProvider, public, no superclass/data.
+                                                // class_def: VmpRuntime, public, no superclass/data.
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
@@ -1686,124 +1505,15 @@ fn fixture_multi_dex_apk() -> Vec<u8> {
 
 fn dex_encrypt_config() -> Config {
     Config::parse(
-            "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: provider\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
+            "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
         )
         .unwrap()
-}
-
-fn dex_encrypt_config_with_min_ratio(min_ratio: f64) -> Config {
-    Config::parse(&format!(
-        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: provider\n  minRatio: {min_ratio}\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
-    ))
-    .unwrap()
-}
-
-#[test]
-fn dex_encrypt_extracts_secondary_dex_and_injects_provider() {
-    let config = dex_encrypt_config();
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let bridge = fixture_bridge_dex();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: Some(bridge.clone()),
-        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
-        seed: Some(0x5eed),
-    };
-    let (signed, report) = protect(&fixture_multi_dex_apk(), &options).unwrap();
-
-    // Entry layout: primary DEX stays, extracted entries are
-    // gone, the bridge DEX takes the freed classes2 slot.
-    let workspace = ApkWorkspace::load(&signed).unwrap();
-    assert!(workspace.entry("classes.dex").is_some());
-    assert_eq!(workspace.entry("classes2.dex").unwrap().data, bridge);
-    assert!(workspace.entry("classes3.dex").is_none());
-    assert!(workspace.entry("assets/shield.dat").is_some());
-    assert_eq!(report.bridge_dex_entry.as_deref(), Some("classes2.dex"));
-
-    // Manifest: provider declared with derived authority.
-    let manifest = &workspace.entry("AndroidManifest.xml").unwrap().data;
-    assert_eq!(
-        shield_apk::axml::manifest_package_name(manifest).as_deref(),
-        Some("com.example")
-    );
-    let manifest_text = String::from_utf8_lossy(manifest);
-    assert!(manifest_text.contains("com.shield.rt.ShieldProvider"));
-    assert!(manifest_text.contains("com.example.shield.provider"));
-    assert_eq!(
-        report.dex_encrypt.provider_authority.as_deref(),
-        Some("com.example.shield.provider")
-    );
-    assert_eq!(report.dex_encrypt.extracted.len(), 2);
-    assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes2.dex");
-    assert_eq!(report.dex_encrypt.extracted[1].dex_entry, "classes3.dex");
-
-    // Coverage partition: 6 total = 4 virtualized (Calc in
-    // classes/classes2) + 2 extracted (Other in classes3)
-    // + 0 plaintext.
-    let cov = &report.coverage;
-    assert_eq!(cov.total_methods, 6);
-    assert_eq!(cov.protected_methods, 4);
-    assert_eq!(cov.extracted_methods, 2);
-    assert_eq!(cov.plaintext_methods, 0);
-    assert_eq!(cov.per_dex.len(), 3);
-    assert!(!cov.per_dex[0].extracted_dex);
-    assert!(cov.per_dex[1].extracted_dex);
-    assert_eq!(cov.per_dex[1].extracted_methods, 0);
-    assert!(cov.per_dex[2].extracted_dex);
-    assert_eq!(cov.per_dex[2].extracted_methods, 2);
-    assert!(coverage_summary(&report).contains("extracted 2 (33.3%)"));
-    let json = report_json(&report);
-    assert!(json.contains("\"dex_encrypt\": {\"enabled\": true"));
-    assert!(json.contains("\"extracted_methods\": 2"));
-    assert!(report.sizes.extracted_payload_bytes > 0);
-    assert!(report.sizes.extracted_payload_bytes <= report.sizes.payload_bytes);
-    assert!(inspect(&signed)
-        .unwrap()
-        .contains("encrypted dex section(s): 2"));
-
-    // Payload: two DEX_ENCRYPTED sections in index order,
-    // each inflating to a parseable DEX with matching CRC.
-    let payload = &workspace.entry("assets/shield.dat").unwrap().data;
-    let salt: [u8; 4] = payload[24..28].try_into().unwrap();
-    let decoded = shield_core::shld::container::decode_and_decrypt_container(
-        payload,
-        &derive_payload_key(&salt),
-    )
-    .unwrap();
-    let dex_sections: Vec<_> = decoded
-        .sections
-        .iter()
-        .filter(|s| s.section_type == isa::section::DEX_ENCRYPTED)
-        .collect();
-    assert_eq!(dex_sections.len(), 2);
-    for (section, expect_index) in dex_sections.iter().zip([2u32, 3]) {
-        assert!(matches!(section.flags, 0 | 1 | 2));
-        let plain = &section.plaintext;
-        let read_u32 = |at: usize| u32::from_le_bytes(plain[at..at + 4].try_into().unwrap());
-        assert_eq!(read_u32(0), expect_index);
-        let raw_size = read_u32(4) as usize;
-        let compressed_size = read_u32(8) as usize;
-        assert_eq!(compressed_size, plain.len() - 16);
-        let restored = match section.flags {
-            0 => plain[16..].to_vec(),
-            1 => shield_apk::deflate::inflate(&plain[16..], raw_size).unwrap(),
-            2 => shield_apk::lz4::decompress(&plain[16..], raw_size).unwrap(),
-            other => unreachable!("unexpected DEX_ENCRYPTED flags {other}"),
-        };
-        assert_eq!(restored.len(), raw_size);
-        assert_eq!(crc32(&restored), read_u32(12));
-        DexFile::parse(&restored).unwrap();
-    }
-    // VMP sections coexist with the DEX sections.
-    assert!(decoded.find_section(isa::section::VMP_METHODS).is_some());
 }
 
 #[test]
 fn dex_encrypt_without_virtualization_still_extracts() {
     let config = Config::parse(
-        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: provider\nvmp:\n  enabled: false\n",
+        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\nvmp:\n  enabled: false\n",
     )
     .unwrap();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
@@ -1811,18 +1521,19 @@ fn dex_encrypt_without_virtualization_still_extracts() {
         config: &config,
         r8_mapping: None,
         signing_key: &key,
-        bridge_dex: Some(fixture_bridge_dex()),
+        bridge_dex: Some(fixture_standalone_bridge_dex()),
         native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
         seed: Some(7),
     };
     let (signed, report) = protect(&fixture_multi_dex_apk(), &options).unwrap();
     assert!(report.protected.is_empty());
     assert!(report.payload_injected);
-    assert_eq!(report.dex_encrypt.extracted.len(), 2);
-    // 6 total = 0 virtualized + 4 extracted + 2 plaintext.
-    assert_eq!(report.coverage.extracted_methods, 4);
-    assert_eq!(report.coverage.plaintext_methods, 2);
+    assert_eq!(report.dex_encrypt.extracted.len(), 3);
+    // 6 total = 0 virtualized + 6 extracted + 0 plaintext.
+    assert_eq!(report.coverage.extracted_methods, 6);
+    assert_eq!(report.coverage.plaintext_methods, 0);
     let workspace = ApkWorkspace::load(&signed).unwrap();
+    assert!(workspace.entry("classes2.dex").is_none());
     assert!(workspace.entry("classes3.dex").is_none());
     let payload = &workspace.entry("assets/shield.dat").unwrap().data;
     let salt: [u8; 4] = payload[24..28].try_into().unwrap();
@@ -1831,7 +1542,7 @@ fn dex_encrypt_without_virtualization_still_extracts() {
         &derive_payload_key(&salt),
     )
     .unwrap();
-    assert_eq!(decoded.sections.len(), 2);
+    assert_eq!(decoded.sections.len(), 3);
     assert!(decoded
         .sections
         .iter()
@@ -1879,7 +1590,7 @@ fn unseeded_protect_runs_emit_distinct_isa_permutations() {
 }
 
 #[test]
-fn dex_encrypt_requires_bridge_provider_and_native() {
+fn dex_encrypt_requires_bridge_and_native() {
     let config = dex_encrypt_config();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let base = |bridge_dex: Option<Vec<u8>>, native: Vec<(String, Vec<u8>)>| ProtectOptions {
@@ -1893,7 +1604,7 @@ fn dex_encrypt_requires_bridge_provider_and_native() {
     let apk = fixture_multi_dex_apk();
     let error = protect(&apk, &base(None, vec![])).unwrap_err();
     assert!(error.to_string().contains("--bridge-dex"), "{error}");
-    // Bridge DEX without the provider class: stale prebuilt.
+    // Bridge DEX without the stub classes: stale prebuilt.
     let error = protect(
         &apk,
         &base(
@@ -1902,656 +1613,12 @@ fn dex_encrypt_requires_bridge_provider_and_native() {
         ),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("ShieldProvider"), "{error}");
-    let error = protect(&apk, &base(Some(fixture_bridge_dex()), vec![])).unwrap_err();
+    assert!(
+        error.to_string().contains("StubAppComponentFactory"),
+        "{error}"
+    );
+    let error = protect(&apk, &base(Some(fixture_standalone_bridge_dex()), vec![])).unwrap_err();
     assert!(error.to_string().contains("--native-lib-dir"), "{error}");
-}
-
-#[test]
-fn dex_encrypt_exempts_startup_dex_and_extracts_the_rest() {
-    let config = dex_encrypt_config_with_min_ratio(0.2);
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: Some(fixture_bridge_dex()),
-        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
-        seed: Some(11),
-    };
-    // Application class only in classes2.dex: that DEX is
-    // exempted (stays in the APK in plaintext) while
-    // classes3.dex is still extracted and encrypted.
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some(".App")),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes2.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/App;"),
-        ),
-        WriteEntry::new("classes3.dex", CompressionMethod::Deflated, fixture_dex()),
-    ])
-    .unwrap();
-    let (signed, report) = protect(&apk, &options).unwrap();
-    assert_eq!(report.dex_encrypt.exempted.len(), 1);
-    assert_eq!(report.dex_encrypt.exempted[0].dex_entry, "classes2.dex");
-    assert!(report.dex_encrypt.exempted[0]
-        .reason
-        .contains("Application"));
-    assert_eq!(report.dex_encrypt.extracted.len(), 1);
-    assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes3.dex");
-    assert!(report
-        .warnings
-        .iter()
-        .any(|w| w.contains("classes2.dex") && w.contains("exempted")));
-    let workspace = ApkWorkspace::load(&signed).unwrap();
-    assert!(workspace.entry("classes2.dex").is_some());
-    assert!(workspace.entry("classes3.dex").is_some()); // bridge DEX
-    assert_eq!(report.bridge_dex_entry.as_deref(), Some("classes3.dex"));
-    assert!(report.coverage.per_dex[1].exempted_dex);
-    assert!(!report.coverage.per_dex[1].extracted_dex);
-    assert!(report.coverage.per_dex[2].extracted_dex);
-    let json = report_json(&report);
-    assert!(json.contains("\"exempted\": [{\"dex\": \"classes2.dex\""));
-    assert!(json.contains("\"exempted_dex\": true"));
-
-    // Application class in classes.dex: every secondary DEX
-    // is extracted, nothing exempted.
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some("com.example.App")),
-        ),
-        WriteEntry::new(
-            "classes.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/App;"),
-        ),
-        WriteEntry::new("classes2.dex", CompressionMethod::Deflated, fixture_dex()),
-    ])
-    .unwrap();
-    let (_signed, report) = protect(&apk, &options).unwrap();
-    assert!(report.dex_encrypt.exempted.is_empty());
-    assert_eq!(report.dex_encrypt.extracted.len(), 1);
-
-    // Application class defined nowhere: still a hard error,
-    // with no misleading main-dex keep advice.
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some(".Missing")),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new("classes2.dex", CompressionMethod::Deflated, fixture_dex()),
-    ])
-    .unwrap();
-    let error = protect(&apk, &options).unwrap_err();
-    assert!(error.to_string().contains("not defined"), "{error}");
-    assert!(
-        !error.to_string().contains("multiDexKeepProguard"),
-        "{error}"
-    );
-}
-
-#[test]
-fn dex_encrypt_exempts_parent_chain_and_renumbers_contiguously() {
-    let config = dex_encrypt_config_with_min_ratio(0.2);
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: Some(fixture_bridge_dex()),
-        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
-        seed: Some(12),
-    };
-    // App in classes3 with superclass in classes2; classes4
-    // extracted. Exempting classes3 while extracting
-    // classes2 must renumber retained DEX contiguously
-    // (classes, classes2=exempt, classes3=bridge), and the
-    // payload must not contain the exempt DEX.
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some(".App")),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes2.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/BaseApp;"),
-        ),
-        WriteEntry::new(
-            "classes3.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_superclass("Lcom/example/App;", Some("Lcom/example/BaseApp;")),
-        ),
-        WriteEntry::new(
-            "classes4.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Other;"),
-        ),
-    ])
-    .unwrap();
-    let (signed, report) = protect(&apk, &options).unwrap();
-    let exempted: Vec<&str> = report
-        .dex_encrypt
-        .exempted
-        .iter()
-        .map(|e| e.dex_entry.as_str())
-        .collect();
-    assert_eq!(exempted, ["classes2.dex", "classes3.dex"]);
-    assert_eq!(report.dex_encrypt.extracted.len(), 1);
-    assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes4.dex");
-    let workspace = ApkWorkspace::load(&signed).unwrap();
-    assert_eq!(
-        workspace.dex_entry_names(),
-        [
-            "classes.dex",
-            "classes2.dex",
-            "classes3.dex",
-            "classes4.dex"
-        ]
-    );
-    assert_eq!(report.bridge_dex_entry.as_deref(), Some("classes4.dex"));
-
-    // App in classes3 only (no parent in classes2): classes2
-    // extracted, exempt classes3 renumbered to classes2.
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some(".App")),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new("classes2.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes3.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/App;"),
-        ),
-    ])
-    .unwrap();
-    let (signed, report) = protect(&apk, &options).unwrap();
-    assert_eq!(report.dex_encrypt.exempted[0].dex_entry, "classes3.dex");
-    assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes2.dex");
-    let workspace = ApkWorkspace::load(&signed).unwrap();
-    assert_eq!(
-        workspace.dex_entry_names(),
-        ["classes.dex", "classes2.dex", "classes3.dex"]
-    );
-    assert_eq!(report.bridge_dex_entry.as_deref(), Some("classes3.dex"));
-}
-
-#[test]
-fn dex_encrypt_startup_closure_is_transitive() {
-    // App (classes2) -> BaseApp (classes3) -> Other
-    // (classes4): the whole closure is exempt, classes5 is
-    // extracted. Regression for launch-time
-    // NoClassDefFoundError on referenced startup types.
-    let config = dex_encrypt_config_with_min_ratio(0.2);
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: Some(fixture_bridge_dex()),
-        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
-        seed: Some(14),
-    };
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some(".App")),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes2.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_superclass("Lcom/example/App;", Some("Lcom/example/BaseApp;")),
-        ),
-        WriteEntry::new(
-            "classes3.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_superclass("Lcom/example/BaseApp;", Some("Lcom/example/Other;")),
-        ),
-        WriteEntry::new(
-            "classes4.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Other;"),
-        ),
-        WriteEntry::new(
-            "classes5.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Feature;"),
-        ),
-    ])
-    .unwrap();
-    let (_signed, report) = protect(&apk, &options).unwrap();
-    let exempted: Vec<&str> = report
-        .dex_encrypt
-        .exempted
-        .iter()
-        .map(|e| e.dex_entry.as_str())
-        .collect();
-    assert_eq!(exempted, ["classes2.dex", "classes3.dex", "classes4.dex"]);
-    assert_eq!(report.dex_encrypt.extracted.len(), 1);
-    assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes5.dex");
-    assert!(report
-        .warnings
-        .iter()
-        .any(|w| w.contains("startup reference closure")));
-    assert!(report.dex_encrypt.exempted[2]
-        .path
-        .contains("Lcom/example/App; -> Lcom/example/BaseApp; -> Lcom/example/Other;"));
-    let json = report_json(&report);
-    assert!(json.contains("\"entry_mode\": \"provider\""), "{json}");
-    assert!(json.contains("\"total_dex_count\": 5"), "{json}");
-    assert!(json.contains("\"secondary_dex_count\": 4"), "{json}");
-    assert!(json.contains("\"extracted_dex_count\": 1"), "{json}");
-    assert!(json.contains("\"exempted_dex_count\": 3"), "{json}");
-    assert!(
-        json.contains("\"encryption_rate_percent\": 25.00"),
-        "{json}"
-    );
-    assert!(json.contains("\"truncated_frontier\": []"), "{json}");
-    assert!(json.contains("\"path\":"), "{json}");
-}
-
-#[test]
-fn dex_encrypt_parent_clinit_refs_exempt() {
-    // App (classes2) extends BaseApp (classes3), whose
-    // <clinit> references Util (classes4). Initializing
-    // App initializes its superclass chain first, so
-    // BaseApp.<clinit> runs before the decrypting
-    // provider: Util's DEX must be exempt, while an
-    // unrelated DEX (classes5) is still extracted.
-    let config = dex_encrypt_config_with_min_ratio(0.2);
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: Some(fixture_bridge_dex()),
-        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
-        seed: Some(16),
-    };
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some(".App")),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes2.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_superclass("Lcom/example/App;", Some("Lcom/example/BaseApp;")),
-        ),
-        WriteEntry::new(
-            "classes3.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_parent_clinit_ref(),
-        ),
-        WriteEntry::new(
-            "classes4.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Util;"),
-        ),
-        WriteEntry::new(
-            "classes5.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Feature;"),
-        ),
-    ])
-    .unwrap();
-    let (_signed, report) = protect(&apk, &options).unwrap();
-    let exempted: Vec<&str> = report
-        .dex_encrypt
-        .exempted
-        .iter()
-        .map(|e| e.dex_entry.as_str())
-        .collect();
-    assert_eq!(exempted, ["classes2.dex", "classes3.dex", "classes4.dex"]);
-    assert_eq!(report.dex_encrypt.extracted.len(), 1);
-    assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes5.dex");
-    assert!(report.dex_encrypt.exempted[2]
-        .path
-        .contains("Lcom/example/App; -> Lcom/example/BaseApp; -> Lcom/example/Util;"));
-}
-
-#[test]
-fn dex_encrypt_all_exempted_is_hard_error() {
-    let config = dex_encrypt_config();
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: Some(fixture_bridge_dex()),
-        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
-        seed: Some(13),
-    };
-    // Only secondary DEX defines the Application: exempting
-    // it would encrypt nothing while looking enabled.
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some(".App")),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes2.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/App;"),
-        ),
-    ])
-    .unwrap();
-    let error = protect(&apk, &options).unwrap_err();
-    assert!(
-        error.to_string().contains("no DEX would be encrypted"),
-        "{error}"
-    );
-    // The refusal carries the audit: closure size, exempted
-    // DEX causal path, frontier and encryption rate.
-    let text = error.to_string();
-    assert!(text.contains("startup reference closure"), "{text}");
-    assert!(text.contains("exempted classes2.dex path:"), "{text}");
-    assert!(text.contains("Lcom/example/App;"), "{text}");
-    assert!(text.contains("truncated_frontier:"), "{text}");
-    assert!(text.contains("encryption_rate_percent: 0.00"), "{text}");
-}
-
-#[test]
-fn dex_encrypt_on_create_refs_do_not_exempt() {
-    // Application.onCreate runs after content providers are
-    // installed, so types only referenced from onCreate must
-    // not exempt their DEX; attachBaseContext references
-    // still do. Regression for closure diffusion exempting
-    // every secondary DEX on real apps.
-    let config = dex_encrypt_config_with_min_ratio(0.2);
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: Some(fixture_bridge_dex()),
-        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
-        seed: Some(15),
-    };
-    let apk_with = |method: &str| {
-        write_zip(&[
-            WriteEntry::new(
-                "AndroidManifest.xml",
-                CompressionMethod::Deflated,
-                fixture_manifest_with_application_name(Some(".App")),
-            ),
-            WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-            WriteEntry::new(
-                "classes2.dex",
-                CompressionMethod::Deflated,
-                fixture_dex_with_startup_ref(method),
-            ),
-            WriteEntry::new(
-                "classes3.dex",
-                CompressionMethod::Deflated,
-                fixture_dex_with_descriptor("Lcom/example/Feature;"),
-            ),
-            WriteEntry::new(
-                "classes4.dex",
-                CompressionMethod::Deflated,
-                fixture_dex_with_descriptor("Lcom/example/Other;"),
-            ),
-        ])
-        .unwrap()
-    };
-    let (_signed, report) = protect(&apk_with("onCreate"), &options).unwrap();
-    let exempted: Vec<&str> = report
-        .dex_encrypt
-        .exempted
-        .iter()
-        .map(|e| e.dex_entry.as_str())
-        .collect();
-    assert_eq!(exempted, ["classes2.dex"]);
-    assert_eq!(report.dex_encrypt.extracted.len(), 2);
-
-    let (_signed, report) = protect(&apk_with("attachBaseContext"), &options).unwrap();
-    let exempted: Vec<&str> = report
-        .dex_encrypt
-        .exempted
-        .iter()
-        .map(|e| e.dex_entry.as_str())
-        .collect();
-    assert_eq!(exempted, ["classes2.dex", "classes3.dex"]);
-    assert_eq!(report.dex_encrypt.extracted.len(), 1);
-}
-
-#[test]
-fn dex_encrypt_provider_init_order_tie_exempts() {
-    // Provider declaring initOrder == i32::MAX ties with the
-    // decryptor: its DEX is exempted. A lower initOrder only
-    // warns.
-    let apk = write_zip(&[
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes2.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Early;"),
-        ),
-        WriteEntry::new(
-            "classes3.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Late;"),
-        ),
-    ])
-    .unwrap();
-    let workspace = ApkWorkspace::load(&apk).unwrap();
-    let manifest = shield_apk::axml::ManifestInfo {
-        package: Some("com.example".to_string()),
-        providers: vec![
-            shield_apk::axml::ProviderInfo {
-                name: ".Early".to_string(),
-                init_order: Some(i32::MAX),
-            },
-            shield_apk::axml::ProviderInfo {
-                name: ".Late".to_string(),
-                init_order: Some(100),
-            },
-        ],
-        ..Default::default()
-    };
-    let mut warnings = Vec::new();
-    let (exempted, _frontier) = check_dex_encrypt_startup_classes(
-        &manifest,
-        &workspace,
-        &workspace.dex_entry_names(),
-        &mut warnings,
-    )
-    .unwrap();
-    assert_eq!(exempted.len(), 1);
-    assert_eq!(exempted[0].dex_entry, "classes2.dex");
-    assert!(warnings.iter().any(|w| w.contains("Late")));
-}
-
-#[test]
-fn dex_encrypt_tied_provider_on_create_and_attach_info_refs_exempt() {
-    // A provider tying the decryptor at initOrder ==
-    // i32::MAX may be installed before it, so its
-    // attachInfo/onCreate run before extracted DEX files
-    // are restored: types they reference must be exempt.
-    // (Application.onCreate is different: it runs after
-    // providers, and stays excluded.)
-    let apk = write_zip(&[
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes2.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_method_refs(
-                "Lcom/example/Early;",
-                &[
-                    ("onCreate", "Lcom/example/Feature;"),
-                    ("attachInfo", "Lcom/example/Other;"),
-                ],
-                false,
-            ),
-        ),
-        WriteEntry::new(
-            "classes3.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Feature;"),
-        ),
-        WriteEntry::new(
-            "classes4.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Other;"),
-        ),
-        WriteEntry::new(
-            "classes5.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/Late;"),
-        ),
-    ])
-    .unwrap();
-    let workspace = ApkWorkspace::load(&apk).unwrap();
-    let manifest = shield_apk::axml::ManifestInfo {
-        package: Some("com.example".to_string()),
-        providers: vec![
-            shield_apk::axml::ProviderInfo {
-                name: ".Early".to_string(),
-                init_order: Some(i32::MAX),
-            },
-            shield_apk::axml::ProviderInfo {
-                name: ".Late".to_string(),
-                init_order: Some(100),
-            },
-        ],
-        ..Default::default()
-    };
-    let mut warnings = Vec::new();
-    let (exempted, _frontier) = check_dex_encrypt_startup_classes(
-        &manifest,
-        &workspace,
-        &workspace.dex_entry_names(),
-        &mut warnings,
-    )
-    .unwrap();
-    let exempted: Vec<&str> = exempted.iter().map(|e| e.dex_entry.as_str()).collect();
-    assert_eq!(exempted, ["classes2.dex", "classes3.dex", "classes4.dex"]);
-}
-
-#[test]
-fn dex_encrypt_single_dex_fails_with_clear_error() {
-    let config = dex_encrypt_config();
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application(),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-    ])
-    .unwrap();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: None,
-        native_libraries: Vec::new(),
-        seed: Some(3),
-    };
-    let err = protect(&apk, &options).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("no secondary DEX"),
-        "expected single-DEX gate error, got: {msg}"
-    );
-}
-
-#[test]
-fn dex_encrypt_low_extraction_ratio_fails_with_audit() {
-    let config = dex_encrypt_config_with_min_ratio(0.8);
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: Some(fixture_bridge_dex()),
-        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
-        seed: Some(21),
-    };
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some(".App")),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes2.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/App;"),
-        ),
-        WriteEntry::new("classes3.dex", CompressionMethod::Deflated, fixture_dex()),
-    ])
-    .unwrap();
-    let err = protect(&apk, &options).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("below required threshold 80.0%"),
-        "expected ratio gate error, got: {msg}"
-    );
-    assert!(
-        msg.contains("exempted classes2.dex path:"),
-        "expected exempted path in audit, got: {msg}"
-    );
-    assert!(
-        msg.contains("truncated_frontier:"),
-        "expected truncated_frontier in audit, got: {msg}"
-    );
-}
-
-#[test]
-fn dex_encrypt_passes_when_ratio_meets_threshold() {
-    let config = dex_encrypt_config_with_min_ratio(0.4);
-    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-    let options = ProtectOptions {
-        config: &config,
-        r8_mapping: None,
-        signing_key: &key,
-        bridge_dex: Some(fixture_bridge_dex()),
-        native_libraries: vec![("arm64-v8a".to_string(), fixture_native_lib())],
-        seed: Some(22),
-    };
-    let apk = write_zip(&[
-        WriteEntry::new(
-            "AndroidManifest.xml",
-            CompressionMethod::Deflated,
-            fixture_manifest_with_application_name(Some(".App")),
-        ),
-        WriteEntry::new("classes.dex", CompressionMethod::Deflated, fixture_dex()),
-        WriteEntry::new(
-            "classes2.dex",
-            CompressionMethod::Deflated,
-            fixture_dex_with_descriptor("Lcom/example/App;"),
-        ),
-        WriteEntry::new("classes3.dex", CompressionMethod::Deflated, fixture_dex()),
-    ])
-    .unwrap();
-    let (_signed, report) = protect(&apk, &options).unwrap();
-    assert!(report.dex_encrypt.enabled);
-    assert_eq!(report.dex_encrypt.extracted.len(), 1);
-    assert_eq!(report.dex_encrypt.extracted[0].dex_entry, "classes3.dex");
 }
 
 #[test]
@@ -2664,10 +1731,6 @@ fn standalone_shell_extracts_all_dexes_and_rewrites_manifest() {
         "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\nvmp:\n  rules:\n    include:\n      - com.example.Calc#*\n",
     )
     .unwrap();
-    assert_eq!(
-        config.dex_entry_mode,
-        crate::config::DexEntryMode::StandaloneShell
-    );
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let shell_bridge = fixture_standalone_bridge_dex();
     let options = ProtectOptions {
@@ -2694,7 +1757,6 @@ fn standalone_shell_extracts_all_dexes_and_rewrites_manifest() {
     .unwrap();
     let (signed, report) = protect(&apk, &options).unwrap();
     assert!(report.dex_encrypt.enabled);
-    assert!(report.dex_encrypt.provider_authority.is_none());
     assert_eq!(
         report
             .dex_encrypt
@@ -2704,22 +1766,13 @@ fn standalone_shell_extracts_all_dexes_and_rewrites_manifest() {
             .collect::<Vec<_>>(),
         vec!["classes.dex", "classes2.dex"]
     );
-    assert_eq!(
-        report.dex_encrypt.entry_mode.as_deref(),
-        Some("standalone-shell")
-    );
     assert_eq!(report.dex_encrypt.total_dex_count, 2);
     assert_eq!(report.bridge_dex_entry.as_deref(), Some("classes.dex"));
 
     let json = report_json(&report);
-    assert!(
-        json.contains("\"entry_mode\": \"standalone-shell\""),
-        "{json}"
-    );
     assert!(json.contains("\"total_dex_count\": 2"), "{json}");
     assert!(json.contains("\"secondary_dex_count\": 1"), "{json}");
     assert!(json.contains("\"extracted_dex_count\": 2"), "{json}");
-    assert!(json.contains("\"exempted_dex_count\": 0"), "{json}");
     assert!(
         json.contains("\"encryption_rate_percent\": 100.00"),
         "{json}"
@@ -2746,10 +1799,8 @@ fn standalone_shell_extracts_all_dexes_and_rewrites_manifest() {
 
 #[test]
 fn standalone_shell_rejects_bridge_without_stub_classes() {
-    let config = Config::parse(
-        "version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n  entryMode: standalone-shell\n",
-    )
-    .unwrap();
+    let config =
+        Config::parse("version: 1\nabiFilter: arm64-only\ndexEncrypt:\n  enabled: true\n").unwrap();
     let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
     let options = ProtectOptions {
         config: &config,
@@ -2798,14 +1849,9 @@ fn standalone_shell_writes_skip_processes_metadata() {
     .unwrap();
     let (signed, report) = protect(&apk, &options).unwrap();
     let json = report_json(&report);
-    assert!(
-        json.contains("\"entry_mode\": \"standalone-shell\""),
-        "{json}"
-    );
     assert!(json.contains("\"total_dex_count\": 1"), "{json}");
     assert!(json.contains("\"secondary_dex_count\": 0"), "{json}");
     assert!(json.contains("\"extracted_dex_count\": 1"), "{json}");
-    assert!(json.contains("\"exempted_dex_count\": 0"), "{json}");
     assert!(
         json.contains("\"encryption_rate_percent\": 100.00"),
         "{json}"
@@ -2818,7 +1864,7 @@ fn standalone_shell_writes_skip_processes_metadata() {
 }
 
 #[test]
-fn report_json_dex_encrypt_metrics_zero_denominator_and_partial_exemption() {
+fn report_json_dex_encrypt_metrics_zero_denominator_and_partial() {
     let base_report = |dex_encrypt: DexEncryptReport| ProtectReport {
         protected: Vec::new(),
         skipped: Vec::new(),
@@ -2847,7 +1893,6 @@ fn report_json_dex_encrypt_metrics_zero_denominator_and_partial_exemption() {
     // Zero DEXes (zero denominator must produce 0.00, never NaN).
     let empty = base_report(DexEncryptReport {
         enabled: true,
-        entry_mode: Some("standalone-shell".to_string()),
         total_dex_count: 0,
         ..DexEncryptReport::default()
     });
@@ -2866,13 +1911,10 @@ fn report_json_dex_encrypt_metrics_zero_denominator_and_partial_exemption() {
     );
     assert!(!empty_json.contains("NaN"), "{empty_json}");
 
-    // Partial exemption: even if classes.dex appears in extracted,
-    // secondary_dex_count excludes it; provider rate excludes it from
-    // both numerator and denominator while standalone-shell rate uses
-    // extracted / total.
-    let partial_provider = base_report(DexEncryptReport {
+    // Partial extraction: secondary_dex_count counts extracted
+    // secondary DEXes only; the rate is extracted / total.
+    let partial = base_report(DexEncryptReport {
         enabled: true,
-        entry_mode: Some("provider".to_string()),
         total_dex_count: 3,
         extracted: vec![
             ExtractedDex {
@@ -2888,41 +1930,19 @@ fn report_json_dex_encrypt_metrics_zero_denominator_and_partial_exemption() {
                 compressed_bytes: 16,
             },
         ],
-        exempted: vec![ExemptedDex {
-            dex_entry: "classes3.dex".to_string(),
-            reason: "startup".to_string(),
-            path: "App -> Helper (classes3.dex)".to_string(),
-        }],
-        ..DexEncryptReport::default()
     });
-    let partial_provider_json = report_json(&partial_provider);
+    let partial_json = report_json(&partial);
     assert!(
-        partial_provider_json.contains("\"total_dex_count\": 3"),
-        "{partial_provider_json}"
+        partial_json.contains("\"total_dex_count\": 3"),
+        "{partial_json}"
     );
     assert!(
-        partial_provider_json.contains("\"secondary_dex_count\": 2"),
-        "{partial_provider_json}"
+        partial_json.contains("\"secondary_dex_count\": 1"),
+        "{partial_json}"
     );
     assert!(
-        partial_provider_json.contains("\"encryption_rate_percent\": 50.00"),
-        "{partial_provider_json}"
-    );
-
-    let mut partial_shell = partial_provider;
-    partial_shell.dex_encrypt.entry_mode = Some("standalone-shell".to_string());
-    let partial_shell_json = report_json(&partial_shell);
-    assert!(
-        partial_shell_json.contains("\"total_dex_count\": 3"),
-        "{partial_shell_json}"
-    );
-    assert!(
-        partial_shell_json.contains("\"secondary_dex_count\": 2"),
-        "{partial_shell_json}"
-    );
-    assert!(
-        partial_shell_json.contains("\"encryption_rate_percent\": 66.67"),
-        "{partial_shell_json}"
+        partial_json.contains("\"encryption_rate_percent\": 66.67"),
+        "{partial_json}"
     );
 }
 

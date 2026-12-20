@@ -149,7 +149,6 @@ if [[ "$check_only" == 1 ]]; then
         "$classes_dir/com/shield/rt/NativeBridge.class" \
         "$classes_dir/com/shield/rt/ProcessFilter.class" \
         "$classes_dir/com/shield/rt/ShieldLog.class" \
-        "$classes_dir/com/shield/rt/ShieldProvider.class" \
         "$classes_dir/com/shield/rt/StubAppComponentFactory.class" \
         "$classes_dir/com/shield/rt/StubApplication.class" \
         "$classes_dir/com/shield/rt/VmpRuntime.class"

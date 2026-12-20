@@ -1,6 +1,6 @@
 # RFC: AppComponentFactory 独立壳 DEX 加密架构
 
-- 状态：Phase 1 已实现（双入口独立壳，`dexEncrypt.entryMode: standalone-shell`）；真机启动矩阵待验证，后续阶段仍为规划
+- 状态：Phase 1 已实现（双入口独立壳）；真机启动矩阵待验证，后续阶段仍为规划
 - 适用范围：`dex_encrypt` 模块（API 28 及以上独立壳加载，`minSdk` 低于 28 的双轨降级策略）
 - 关联文档：`docs/rules.md`
 
@@ -96,7 +96,6 @@
 | `application@android:name` | `0x01010003` | 一期保持不变 | 避免三方 SDK 对 `className` 的异常判断 |
 | `uses-sdk@android:minSdkVersion` | `0x0101020c` | 仅 `split_apk` 高版本产物抬升为 28 | 保留 target/compile SDK |
 | `manifest@android:versionCode` | `0x0101021b` | 仅 `split_apk` 按策略生成 | 高版本包严格大于低版本包 |
-| 旧解密 `provider` 节点 | — | 移除旧壳注入声明 | 业务自身 Provider 不修改 |
 
 打包期静态审计写入 `report.json`：
 
@@ -160,7 +159,6 @@ DexEntry（48 字节，按原 DEX 顺序）：
 ```yaml
 dex_encrypt:
   enabled: true
-  entry_mode: "standalone-shell"
   payload_asset_path: "assets/shield_dex.bin"
   compress: "lz4"            # none | lz4
   legacy_sdk_policy: "fail"  # fail | split_apk | auto_degrade
@@ -171,7 +169,7 @@ dex_encrypt:
     legacy_suffix: "-legacy-vmp"
 ```
 
-CLI 覆盖：`--dex-encrypt`、`--dex-entry-mode=standalone-shell|provider`（`provider` 已弃用，默认 `standalone-shell`）。
+CLI 覆盖：`--dex-encrypt`。
 （`--legacy-sdk-policy` 与 `--strict` 为 RFC 设计草案，当前 CLI 尚未实现。）
 
 `minSdk` 低于 28 时：
@@ -198,7 +196,6 @@ versionCode 上限为 2100000000，`orig * multiplier + 2`（默认
 {
   "dex_encrypt": {
     "requested": true,
-    "entry_mode": "standalone-shell",
     "input_min_sdk": 24,
     "legacy_sdk_policy": "split_apk",
     "policy_triggered": true,

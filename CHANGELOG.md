@@ -4,6 +4,11 @@ All notable changes to `android-shield` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Removed
+- The deprecated `provider` DEX-extraction entry mode, together with the `dexEncrypt.entryMode` / `dexEncrypt.minRatio` config keys, the `--dex-entry-mode` CLI flag, the `ShieldProvider` bridge class, and the `entry_mode` / `exempted` / `provider_authority` report fields. `dexEncrypt` always uses the dual-entry standalone shell; configs still carrying the removed keys fail with an unknown-key error.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
@@ -13,7 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `SHLD` TLV container with ChaCha20-Poly1305 AEAD, opcode permutation, and per-APK randomized master key slot patching.
 - Pure Rust DEX v35–v40 parsing, rule-based eligibility filtering, VMP IR lowering, stub generation, index remapping, and serialization.
 - Pure Rust deterministic 4 B / 16 KB aligned APK repackaging with PEM/JKS/PKCS#12 keystore loading and APK Signature Scheme v2/v3 signing and verification.
-- Optional DEX extraction layer (`dexEncrypt`, default `standalone-shell` mode) with LZ4-first compression and dual-entry stubs (`StubAppComponentFactory` for API 28+, `StubApplication` for API 24–27).
+- Optional DEX extraction layer (`dexEncrypt`) with LZ4-first compression and dual-entry stubs (`StubAppComponentFactory` for API 28+, `StubApplication` for API 24–27).
 - C++17 native runtime (`runtime-native/`) covering Canonical ISA v1, `MappedApk` direct `base.apk` payload loading in `nativeMountDex`, per-thread resolution cache, and optional RASP anti-debug checks (`SHIELD_ANTI_DEBUG`).
 - Build scripts for dual-ABI `libshield.so` (`scripts/build-native.sh`) and `vmp-bridge.dex` (`scripts/build-bridge-dex.sh`), plus batch evaluation (`scripts/sample-matrix.sh`).
 
@@ -27,5 +32,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Recommended for narrow-rule protection of low-frequency core methods; full-package default virtualization should wait for device-side equivalence testing.
 - Device-side `androidTest` equivalence matrix (multiple Android versions and 16 KB page-size devices) is not yet automated in CI.
 - `invoke-custom` / `invoke-polymorphic` methods are skipped and reported in `report.json`.
-- Pure VMP mode `nativeInit` still uses the `ClassLoader` resource stream fallback (`standalone-shell` `nativeMountDex` uses `apk_mmap` directly).
+- Pure VMP mode `nativeInit` still uses the `ClassLoader` resource stream fallback (standalone-shell `nativeMountDex` uses `apk_mmap` directly).
 - Desktop GUI and unified Rule IR migration are planned after the CLI release (see `docs/rules.md`).

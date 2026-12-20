@@ -30,8 +30,6 @@ pub mod bridge {
     pub const CLASS_DESCRIPTOR: &str = "Lcom/shield/rt/VmpRuntime;";
     pub const NATIVE_LIBRARY: &str = "shield";
     pub const PAYLOAD_PATH: &str = "assets/shield.dat";
-    pub const PROVIDER_CLASS_NAME: &str = "com.shield.rt.ShieldProvider";
-    pub const PROVIDER_CLASS_DESCRIPTOR: &str = "Lcom/shield/rt/ShieldProvider;";
     pub const STUB_APPLICATION_CLASS_NAME: &str = "com.shield.rt.StubApplication";
     pub const STUB_APPLICATION_CLASS_DESCRIPTOR: &str = "Lcom/shield/rt/StubApplication;";
     pub const STUB_FACTORY_CLASS_NAME: &str = "com.shield.rt.StubAppComponentFactory";

@@ -63,10 +63,6 @@ protect options:
                            and remove them from the APK (default
                            off; requires --bridge-dex and
                            --native-lib-dir)
-  --dex-entry-mode <mode>  standalone-shell (default: dual-entry
-                           shell, extracts all classes*.dex) |
-                           provider (deprecated ShieldProvider,
-                           secondary DEX only)
   --r8-mapping <txt>       R8 mapping.txt for original-name rule matching
   --keystore <path>        JKS or PKCS#12 keystore (detected by content)
   --ks-pass <source>       Keystore password: env:VAR | file:PATH | pass:VALUE
@@ -196,7 +192,6 @@ const KNOWN_OPTIONS: &[&str] = &[
     "cert",
     "key",
     "bridge-dex",
-    "dex-entry-mode",
     "native-lib-dir",
     "mapping-out",
     "report",
@@ -576,11 +571,6 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     if options.contains_key("dex-encrypt") {
         config.dex_encrypt_enabled = true;
     }
-    if let Some(entry_mode) = opt(options, "dex-entry-mode") {
-        config.dex_entry_mode = crate::config::DexEntryMode::parse(entry_mode).map_err(|_| {
-            format!("--dex-entry-mode must be provider or standalone-shell, got {entry_mode:?}")
-        })?;
-    }
     if let Some(level) = opt(options, "optimize") {
         config.optimize =
             shield_optimize::OptimizeLevel::parse(level).map_err(|e| e.to_string())?;
@@ -657,23 +647,13 @@ fn cmd_protect(options: &Options) -> Result<String, String> {
     // Fail fast on dexEncrypt prerequisites that would otherwise
     // surface only inside the pipeline, after confirmation.
     if config.dex_encrypt_enabled {
-        let needs_runtime_assets = config.dex_entry_mode
-            == crate::config::DexEntryMode::StandaloneShell
-            || ApkWorkspace::load(&input)
-                .map(|workspace| {
-                    workspace
-                        .dex_entry_names()
-                        .iter()
-                        .any(|name| name != "classes.dex")
-                })
-                .unwrap_or(false);
-        if needs_runtime_assets && bridge_dex.is_none() {
+        if bridge_dex.is_none() {
             return Err(
                 "dexEncrypt requires --bridge-dex (the bridge DEX carries the standalone shell that decrypts the extracted DEX)"
                     .to_string(),
             );
         }
-        if needs_runtime_assets && native_libraries.is_empty() {
+        if native_libraries.is_empty() {
             return Err(
                 "dexEncrypt requires --native-lib-dir (libshield.so decrypts the extracted DEX at startup)"
                     .to_string(),
@@ -1075,40 +1055,19 @@ mod tests {
     }
 
     #[test]
-    fn dex_entry_mode_option_is_accepted_and_validated() {
-        let standalone = parse_options(&[
-            "--dex-entry-mode".to_string(),
-            "standalone-shell".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(standalone["dex-entry-mode"], vec!["standalone-shell"]);
-        assert_eq!(
-            crate::config::DexEntryMode::parse(&standalone["dex-entry-mode"][0]).unwrap(),
-            crate::config::DexEntryMode::StandaloneShell
-        );
-
-        let provider = parse_options(&[
-            "--dex-entry-mode".to_string(),
-            "provider".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(provider["dex-entry-mode"], vec!["provider"]);
-        assert_eq!(
-            crate::config::DexEntryMode::parse(&provider["dex-entry-mode"][0]).unwrap(),
-            crate::config::DexEntryMode::Provider
-        );
-
-        assert!(crate::config::DexEntryMode::parse("invalid").is_err());
+    fn dex_entry_mode_option_is_rejected() {
+        let err =
+            parse_options(&["--dex-entry-mode".to_string(), "provider".to_string()]).unwrap_err();
+        assert!(err.contains("unknown option --dex-entry-mode"), "{err}");
     }
 
     #[test]
     fn equals_syntax_works_for_value_options_and_rejects_flags_or_unknown() {
-        let eq_opts = parse_options(&["--dex-entry-mode=provider".to_string()]).unwrap();
-        assert_eq!(eq_opts["dex-entry-mode"], vec!["provider"]);
+        let eq_opts = parse_options(&["--scope=core".to_string()]).unwrap();
+        assert_eq!(eq_opts["scope"], vec!["core"]);
 
-        let sp_opts =
-            parse_options(&["--dex-entry-mode".to_string(), "provider".to_string()]).unwrap();
-        assert_eq!(sp_opts["dex-entry-mode"], vec!["provider"]);
+        let sp_opts = parse_options(&["--scope".to_string(), "core".to_string()]).unwrap();
+        assert_eq!(sp_opts["scope"], vec!["core"]);
 
         let err_unknown = parse_options(&["--unknown=x".to_string()]).unwrap_err();
         assert!(err_unknown.contains("unknown option --unknown"));

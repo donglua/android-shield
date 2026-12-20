@@ -15,7 +15,7 @@ side cannot locate the payload in the base APK it calls back into
 
 `com.shield.rt.StubAppComponentFactory` (API 28+) and
 `com.shield.rt.StubApplication` (API 24–27 fallback) form the
-default dual-entry standalone shell when `dexEncrypt` is enabled:
+dual-entry standalone shell when `dexEncrypt` is enabled:
 `shield-cli protect` extracts all `classes*.dex` (including
 `classes.dex`) into `assets/shield.dat`, ships this bridge as
 the sole `classes.dex`, and rewrites `appComponentFactory` and
@@ -25,8 +25,7 @@ original names in `<meta-data>`). `NativeBridge` invokes
 `InMemoryDexClassLoader` (API 26 `(ByteBuffer, ClassLoader)` per buffer,
 API 27–28 `(ByteBuffer[], ClassLoader)`, API 29+ `(ByteBuffer[], String, ClassLoader)`)
 or `PathClassLoader` /
-`DexClassLoader` (API 24–25). `com.shield.rt.ShieldProvider` is
-retained only for deprecated `--dex-entry-mode provider` opt-in.
+`DexClassLoader` (API 24–25).
 
 Source layout:
 
@@ -35,15 +34,16 @@ runtime-bridge/
 └── src/main/java/com/shield/rt/
     ├── InMemoryDexLoaderHelper.java
     ├── NativeBridge.java
+    ├── ProcessFilter.java
+    ├── ShieldLog.java
     ├── StubAppComponentFactory.java
     ├── StubApplication.java
-    ├── VmpRuntime.java
-    └── ShieldProvider.java   # deprecated legacy provider entry
+    └── VmpRuntime.java
 ```
 
 Build the precompiled bridge DEX with
 `scripts/build-bridge-dex.sh` (requires a JDK and the Android SDK
 build-tools `d8`); the output is injected by `shield-cli protect`
-as `classes{N+1}.dex` via `--bridge-dex` (as `classes2.dex`
-when DEX extraction removed the secondary DEX files). The native library is
+as `classes{N+1}.dex` via `--bridge-dex` (as the sole
+`classes.dex` when DEX extraction is enabled). The native library is
 built by `scripts/build-native.sh`.

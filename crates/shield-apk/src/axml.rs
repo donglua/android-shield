@@ -1,5 +1,5 @@
 //! Minimal binary Android XML (`AndroidManifest.xml`) reader and
-//! provider injector.
+//! application-entry rewriter.
 //!
 //! Facts extracted: the `package` attribute of the root
 //! `<manifest>` element (default protection rules), split-APK
@@ -7,9 +7,9 @@
 //! `useEmbeddedDex` application flags (input-form gating). This is
 //! a bounds-checked chunk walker over the documented ResChunk
 //! format (string pool, start-element chunks), not a general XML
-//! parser. [`inject_content_provider`] additionally rewrites the
-//! document structurally (string pool, resource map, element
-//! chunks) to declare the DEX-extraction provider.
+//! parser. [`rewrite_application_entry`] additionally rewrites
+//! the document structurally (string pool, resource map, element
+//! chunks) to declare the standalone-shell stub entry points.
 
 const CHUNK_STRING_POOL: u16 = 0x0001;
 const CHUNK_XML: u16 = 0x0003;
@@ -42,16 +42,6 @@ pub struct ManifestInfo {
     /// `android:appComponentFactory` of `<application>`: also
     /// instantiated before providers, ahead of the Application.
     pub app_component_factory: Option<String>,
-    /// Every declared `<provider>`, in declaration order.
-    pub providers: Vec<ProviderInfo>,
-}
-
-/// One declared `<provider>`: class name and `android:initOrder`
-/// (`None` when absent, which the platform treats as 0).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderInfo {
-    pub name: String,
-    pub init_order: Option<i32>,
 }
 
 impl ManifestInfo {
@@ -290,10 +280,7 @@ fn collect_element(
     let Some(element) = u32_at(bytes, offset + 20).and_then(|i| pool.get(i)) else {
         return;
     };
-    if !matches!(
-        element,
-        "manifest" | "uses-sdk" | "application" | "provider"
-    ) {
+    if !matches!(element, "manifest" | "uses-sdk" | "application") {
         return;
     }
     let (Some(attribute_start), Some(attribute_size), Some(attribute_count)) = (
@@ -307,8 +294,6 @@ fn collect_element(
         return;
     }
     let attributes_at = offset + 16 + attribute_start;
-    let mut provider_name: Option<String> = None;
-    let mut provider_init_order: Option<i32> = None;
     for i in 0..attribute_count {
         let Some(at) = i
             .checked_mul(attribute_size)
@@ -352,24 +337,7 @@ fn collect_element(
             ("application", "appComponentFactory", Some(AttrValue::Str(v))) => {
                 info.app_component_factory = non_empty(&v);
             }
-            ("provider", "name", Some(AttrValue::Str(v))) => {
-                provider_name = non_empty(&v);
-            }
-            ("provider", "initOrder", Some(AttrValue::Int(v))) => {
-                provider_init_order = Some(v as i32);
-            }
-            ("provider", "initOrder", Some(AttrValue::Str(v))) => {
-                provider_init_order = v.trim().parse().ok();
-            }
             _ => {}
-        }
-    }
-    if element == "provider" {
-        if let Some(name) = provider_name {
-            info.providers.push(ProviderInfo {
-                name,
-                init_order: provider_init_order,
-            });
         }
     }
 }
@@ -405,13 +373,10 @@ const CHUNK_END_NAMESPACE: u16 = 0x0101;
 const CHUNK_END_ELEMENT: u16 = 0x0103;
 const STRING_POOL_SORTED: u32 = 1 << 0;
 /// Framework attribute resource IDs (`android.R.attr`) written into
-/// the resource map for the injected provider attributes. The
+/// the resource map for the injected stub attributes. The
 /// package manager resolves manifest attributes by resource ID, so
 /// a name string without a map entry would be silently ignored.
 const ATTR_NAME_ID: u32 = 0x0101_0003;
-const ATTR_EXPORTED_ID: u32 = 0x0101_0010;
-const ATTR_AUTHORITIES_ID: u32 = 0x0101_0018;
-const ATTR_INIT_ORDER_ID: u32 = 0x0101_001a;
 const ATTR_VALUE_ID: u32 = 0x0101_0024;
 const ATTR_APP_COMPONENT_FACTORY_ID: u32 = 0x0101_057a;
 
@@ -518,232 +483,6 @@ fn namespace_chunk(chunk_type: u16, prefix: u32, uri: u32) -> Vec<u8> {
     push_u32(&mut out, prefix);
     push_u32(&mut out, uri);
     out
-}
-
-/// Inject a `<provider>` element as the first child of
-/// `<application>` in a binary `AndroidManifest.xml`, with
-/// `android:exported="false"` and the highest possible
-/// `android:initOrder` so it installs before every other provider.
-///
-/// The rewrite is structural, not textual: missing strings are
-/// appended to the string pool (the sorted flag is cleared, since
-/// appended strings break sort order), the resource map is
-/// extended with the framework attribute IDs, and an Android
-/// namespace declaration is added when the document has none.
-/// Existing chunks are copied verbatim otherwise. Malformed
-/// documents, a missing `<application>` element, an already
-/// declared provider of the same class, and an authority collision
-/// are explicit errors: silently shipping an APK whose provider
-/// never installs would strand the extracted code.
-pub fn inject_content_provider(
-    bytes: &[u8],
-    class_name: &str,
-    authority: &str,
-) -> Result<Vec<u8>, crate::error::ApkError> {
-    if class_name.is_empty() || authority.is_empty() {
-        return Err(bad_manifest(
-            "provider class and authority must not be empty",
-        ));
-    }
-    if u16_at(bytes, 0) != Some(CHUNK_XML) {
-        return Err(bad_manifest("not a binary AndroidManifest.xml"));
-    }
-    let root_header = u16_at(bytes, 2).map(usize::from).unwrap_or(0);
-    let total_size = u32_at(bytes, 4).map(|v| v as usize).unwrap_or(0);
-    if root_header < 8 || total_size > bytes.len() || root_header > total_size {
-        return Err(bad_manifest("malformed binary XML root chunk"));
-    }
-
-    // Walk the top-level chunks once, recording what the rewrite
-    // needs to replace or anchor on.
-    #[derive(Clone, Copy)]
-    struct Chunk {
-        chunk_type: u16,
-        header_size: usize,
-        offset: usize,
-        size: usize,
-    }
-    let mut chunks: Vec<Chunk> = Vec::new();
-    let mut offset = root_header;
-    while offset + 8 <= total_size {
-        let (Some(chunk_type), Some(header_size), Some(size)) = (
-            u16_at(bytes, offset),
-            u16_at(bytes, offset + 2).map(usize::from),
-            u32_at(bytes, offset + 4).map(|v| v as usize),
-        ) else {
-            break;
-        };
-        if size < 8 || offset.checked_add(size).is_none_or(|e| e > total_size) {
-            return Err(bad_manifest("malformed chunk in binary manifest"));
-        }
-        chunks.push(Chunk {
-            chunk_type,
-            header_size,
-            offset,
-            size,
-        });
-        offset += size;
-    }
-    if offset != total_size {
-        return Err(bad_manifest(
-            "binary manifest has trailing or truncated chunks",
-        ));
-    }
-    let pool_chunk = chunks
-        .iter()
-        .find(|c| c.chunk_type == CHUNK_STRING_POOL)
-        .copied()
-        .ok_or_else(|| bad_manifest("binary manifest has no string pool"))?;
-    let pool = StringPool::parse(bytes, pool_chunk.offset, pool_chunk.size)
-        .ok_or_else(|| bad_manifest("cannot parse manifest string pool"))?;
-
-    // Existing provider declarations: refuse duplicates and
-    // authority collisions instead of producing an ambiguous
-    // install order.
-    let mut application_chunk: Option<Chunk> = None;
-    for chunk in &chunks {
-        if chunk.chunk_type != CHUNK_START_ELEMENT {
-            continue;
-        }
-        let Some(element) = u32_at(bytes, chunk.offset + 20).and_then(|i| pool.get(i)) else {
-            continue;
-        };
-        if element == "application" && application_chunk.is_none() {
-            application_chunk = Some(*chunk);
-        }
-        if element == "provider" {
-            for (attr_name, value) in
-                element_string_attrs(bytes, chunk.offset, chunk.header_size, chunk.size, &pool)
-            {
-                if attr_name == "name" && value == class_name {
-                    return Err(bad_manifest(format!(
-                        "provider {class_name} is already declared in the manifest"
-                    )));
-                }
-                if attr_name == "authorities" && value == authority {
-                    return Err(bad_manifest(format!(
-                        "provider authority {authority} is already declared in the manifest"
-                    )));
-                }
-            }
-        }
-    }
-    let application_chunk =
-        application_chunk.ok_or_else(|| bad_manifest("manifest has no <application> element"))?;
-
-    // Assign string indices, appending the ones the pool lacks.
-    let namespace_missing = !pool.strings.iter().any(|s| s == ANDROID_NAMESPACE);
-    let mut strings: Vec<String> = pool.strings.clone();
-    let mut index_of = |value: &str| -> u32 {
-        if let Some(pos) = strings.iter().position(|s| s == value) {
-            return pos as u32;
-        }
-        strings.push(value.to_string());
-        (strings.len() - 1) as u32
-    };
-    let provider_idx = index_of("provider");
-    let name_idx = index_of("name");
-    let authorities_idx = index_of("authorities");
-    let exported_idx = index_of("exported");
-    let init_order_idx = index_of("initOrder");
-    let class_idx = index_of(class_name);
-    let authority_idx = index_of(authority);
-    let namespace_idx = index_of(ANDROID_NAMESPACE);
-    let prefix_idx = if namespace_missing {
-        index_of("android")
-    } else {
-        NO_INDEX
-    };
-
-    let new_pool = rebuild_string_pool(bytes, pool_chunk.offset, pool_chunk.size, &pool, &strings)?;
-    let new_resource_map = rebuild_resource_map(
-        bytes,
-        chunks
-            .iter()
-            .find(|c| c.chunk_type == CHUNK_RESOURCE_MAP)
-            .map(|c| (c.offset, c.size)),
-        strings.len(),
-        &[
-            (name_idx, ATTR_NAME_ID),
-            (authorities_idx, ATTR_AUTHORITIES_ID),
-            (exported_idx, ATTR_EXPORTED_ID),
-            (init_order_idx, ATTR_INIT_ORDER_ID),
-        ],
-    )?;
-    let provider_chunks = {
-        let mut out = start_element_chunk(
-            provider_idx,
-            &[
-                InjectAttr {
-                    name: name_idx,
-                    raw: class_idx,
-                    data_type: TYPE_STRING,
-                    data: class_idx,
-                },
-                InjectAttr {
-                    name: authorities_idx,
-                    raw: authority_idx,
-                    data_type: TYPE_STRING,
-                    data: authority_idx,
-                },
-                InjectAttr {
-                    name: exported_idx,
-                    raw: NO_INDEX,
-                    data_type: TYPE_BOOLEAN,
-                    data: 0,
-                },
-                InjectAttr {
-                    name: init_order_idx,
-                    raw: NO_INDEX,
-                    data_type: TYPE_INT_DEC,
-                    data: i32::MAX as u32,
-                },
-            ],
-            namespace_idx,
-        );
-        out.extend_from_slice(&end_element_chunk(provider_idx));
-        out
-    };
-
-    let mut out: Vec<u8> = Vec::with_capacity(total_size + 512);
-    out.extend_from_slice(&bytes[..root_header]);
-    let mut namespace_opened = false;
-    for chunk in &chunks {
-        if chunk.offset == pool_chunk.offset {
-            out.extend_from_slice(&new_pool);
-            if !chunks.iter().any(|c| c.chunk_type == CHUNK_RESOURCE_MAP) {
-                out.extend_from_slice(&new_resource_map);
-            }
-            continue;
-        }
-        if chunk.chunk_type == CHUNK_RESOURCE_MAP {
-            out.extend_from_slice(&new_resource_map);
-            continue;
-        }
-        if namespace_missing && !namespace_opened && chunk.chunk_type == CHUNK_START_ELEMENT {
-            out.extend_from_slice(&namespace_chunk(
-                CHUNK_START_NAMESPACE,
-                prefix_idx,
-                namespace_idx,
-            ));
-            namespace_opened = true;
-        }
-        out.extend_from_slice(&bytes[chunk.offset..chunk.offset + chunk.size]);
-        if chunk.offset == application_chunk.offset {
-            out.extend_from_slice(&provider_chunks);
-        }
-    }
-    if namespace_missing {
-        out.extend_from_slice(&namespace_chunk(
-            CHUNK_END_NAMESPACE,
-            prefix_idx,
-            namespace_idx,
-        ));
-    }
-    let total = u32::try_from(out.len())
-        .map_err(|_| bad_manifest("rewritten manifest exceeds u32 size"))?;
-    out[4..8].copy_from_slice(&total.to_le_bytes());
-    Ok(out)
 }
 
 /// Resolve a manifest class name (`android:name` or
@@ -1695,192 +1434,6 @@ mod tests {
 
     /// `(element, [(attr, data_type, data, string_value)])` for
     /// every start element, in document order.
-    type AttrSummary = (String, u8, u32, Option<String>);
-
-    fn start_elements(bytes: &[u8]) -> Vec<(String, Vec<AttrSummary>)> {
-        let total = u32_at(bytes, 4).unwrap() as usize;
-        assert_eq!(total, bytes.len());
-        let mut pool: Option<StringPool> = None;
-        let mut out = Vec::new();
-        let mut offset = 8usize;
-        while offset + 8 <= total {
-            let chunk_type = u16_at(bytes, offset).unwrap();
-            let size = u32_at(bytes, offset + 4).unwrap() as usize;
-            match chunk_type {
-                CHUNK_STRING_POOL => {
-                    pool = StringPool::parse(bytes, offset, size);
-                }
-                CHUNK_START_ELEMENT => {
-                    let pool = pool.as_ref().unwrap();
-                    let element = pool
-                        .get(u32_at(bytes, offset + 20).unwrap())
-                        .unwrap()
-                        .to_string();
-                    let count = u16_at(bytes, offset + 28).unwrap() as usize;
-                    let mut attrs = Vec::new();
-                    for i in 0..count {
-                        let at = offset + 36 + i * 20;
-                        let name = pool
-                            .get(u32_at(bytes, at + 4).unwrap())
-                            .unwrap()
-                            .to_string();
-                        let value = match attr_value(bytes, at, pool) {
-                            Some(AttrValue::Str(v)) => Some(v),
-                            _ => None,
-                        };
-                        attrs.push((name, bytes[at + 15], u32_at(bytes, at + 16).unwrap(), value));
-                    }
-                    out.push((element, attrs));
-                }
-                _ => {}
-            }
-            offset += size;
-        }
-        out
-    }
-
-    fn resource_map_ids(bytes: &[u8]) -> Vec<u32> {
-        let total = u32_at(bytes, 4).unwrap() as usize;
-        let mut offset = 8usize;
-        while offset + 8 <= total {
-            let chunk_type = u16_at(bytes, offset).unwrap();
-            let size = u32_at(bytes, offset + 4).unwrap() as usize;
-            if chunk_type == CHUNK_RESOURCE_MAP {
-                return (0..(size - 8) / 4)
-                    .map(|i| u32_at(bytes, offset + 8 + i * 4).unwrap())
-                    .collect();
-            }
-            offset += size;
-        }
-        Vec::new()
-    }
-
-    fn pool_strings_and_flags(bytes: &[u8]) -> (Vec<String>, u32) {
-        let total = u32_at(bytes, 4).unwrap() as usize;
-        let mut offset = 8usize;
-        while offset + 8 <= total {
-            let chunk_type = u16_at(bytes, offset).unwrap();
-            let size = u32_at(bytes, offset + 4).unwrap() as usize;
-            if chunk_type == CHUNK_STRING_POOL {
-                let pool = StringPool::parse(bytes, offset, size).unwrap();
-                return (pool.strings, u32_at(bytes, offset + 16).unwrap());
-            }
-            offset += size;
-        }
-        panic!("no string pool");
-    }
-
-    #[test]
-    fn injects_provider_as_first_application_child() {
-        for utf8 in [true, false] {
-            let manifest = fixture_manifest_with_application(utf8, true, true, None);
-            let out = inject_content_provider(
-                &manifest,
-                "com.shield.rt.ShieldProvider",
-                "com.example.app.shield.provider",
-            )
-            .unwrap();
-            assert_eq!(
-                manifest_package_name(&out).as_deref(),
-                Some("com.example.app"),
-                "utf8={utf8}"
-            );
-            let elements = start_elements(&out);
-            let names: Vec<&str> = elements.iter().map(|(n, _)| n.as_str()).collect();
-            assert_eq!(
-                names,
-                ["manifest", "application", "provider"],
-                "utf8={utf8}"
-            );
-            let attrs = &elements[2].1;
-            assert_eq!(attrs.len(), 4);
-            assert_eq!(attrs[0].0, "name");
-            assert_eq!(attrs[0].3.as_deref(), Some("com.shield.rt.ShieldProvider"));
-            assert_eq!(attrs[1].0, "authorities");
-            assert_eq!(
-                attrs[1].3.as_deref(),
-                Some("com.example.app.shield.provider")
-            );
-            assert_eq!(attrs[2].0, "exported");
-            assert_eq!((attrs[2].1, attrs[2].2), (TYPE_BOOLEAN, 0));
-            assert_eq!(attrs[3].0, "initOrder");
-            assert_eq!((attrs[3].1, attrs[3].2), (TYPE_INT_DEC, i32::MAX as u32));
-            // Resource map extended with framework attribute IDs.
-            let (strings, flags) = pool_strings_and_flags(&out);
-            assert_eq!(flags & STRING_POOL_SORTED, 0, "sorted flag cleared");
-            let ids = resource_map_ids(&out);
-            assert!(ids.len() >= strings.len());
-            for (attr, id) in [
-                ("name", ATTR_NAME_ID),
-                ("authorities", ATTR_AUTHORITIES_ID),
-                ("exported", ATTR_EXPORTED_ID),
-                ("initOrder", ATTR_INIT_ORDER_ID),
-            ] {
-                let index = strings.iter().position(|s| s == attr).unwrap();
-                assert_eq!(ids[index], id, "attr {attr}");
-            }
-        }
-    }
-
-    #[test]
-    fn injects_provider_without_resource_map_or_namespace() {
-        let manifest = fixture_manifest_with_application(true, false, false, None);
-        let out = inject_content_provider(
-            &manifest,
-            "com.shield.rt.ShieldProvider",
-            "com.example.app.shield.provider",
-        )
-        .unwrap();
-        assert_eq!(
-            manifest_package_name(&out).as_deref(),
-            Some("com.example.app")
-        );
-        let elements = start_elements(&out);
-        assert_eq!(elements[2].0, "provider");
-        assert!(!resource_map_ids(&out).is_empty());
-        let (strings, _) = pool_strings_and_flags(&out);
-        assert!(strings.iter().any(|s| s == ANDROID_NAMESPACE));
-    }
-
-    #[test]
-    fn inject_provider_rejects_duplicates_collisions_and_missing_application() {
-        let duplicate = fixture_manifest_with_application(
-            true,
-            true,
-            true,
-            Some(("com.shield.rt.ShieldProvider", "com.example.other")),
-        );
-        assert!(inject_content_provider(
-            &duplicate,
-            "com.shield.rt.ShieldProvider",
-            "com.example.app.shield.provider"
-        )
-        .is_err());
-        let collision = fixture_manifest_with_application(
-            true,
-            true,
-            true,
-            Some((
-                "com.example.OtherProvider",
-                "com.example.app.shield.provider",
-            )),
-        );
-        assert!(inject_content_provider(
-            &collision,
-            "com.shield.rt.ShieldProvider",
-            "com.example.app.shield.provider"
-        )
-        .is_err());
-        // No <application> element (package-only fixture).
-        assert!(inject_content_provider(
-            &fixture_manifest("com.example.app", true, true),
-            "com.shield.rt.ShieldProvider",
-            "com.example.app.shield.provider"
-        )
-        .is_err());
-        assert!(inject_content_provider(&[0u8; 64], "a.B", "a.b").is_err());
-        assert!(inject_content_provider(&[], "a.B", "a.b").is_err());
-    }
 
     #[test]
     fn manifest_strings_returns_pool_or_none() {

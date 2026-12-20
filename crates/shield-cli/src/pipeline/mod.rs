@@ -17,11 +17,8 @@
 
 use std::fmt;
 
-use crate::config::DexEntryMode;
 use shield_apk::align::audit_alignment;
-use shield_apk::axml::{
-    inject_content_provider, manifest_info, manifest_strings, rewrite_application_entry,
-};
+use shield_apk::axml::{manifest_info, manifest_strings, rewrite_application_entry};
 use shield_apk::deflate::{crc32, deflate};
 use shield_apk::digest::{sha256, to_hex};
 use shield_apk::elf_audit::{audit_elf64, ElfViolation};
@@ -60,7 +57,6 @@ use shield_optimize::OptimizeLevel;
 use crate::config::{Config, Scope};
 
 mod crypto;
-mod dex_encrypt;
 mod inspect;
 mod protect;
 mod report;
@@ -168,11 +164,6 @@ pub struct DexCoverage {
     /// Whether this DEX was extracted into an encrypted SHLD
     /// section and removed from the APK (`dexEncrypt`).
     pub extracted_dex: bool,
-    /// Whether this secondary DEX was exempted from extraction
-    /// because it defines a startup class (Application /
-    /// AppComponentFactory or their hierarchy); it stays in the
-    /// APK in plaintext.
-    pub exempted_dex: bool,
     /// Non-virtualized methods carried inside the encrypted DEX
     /// section. Zero for DEX files that stay in the APK.
     pub extracted_methods: usize,
@@ -368,7 +359,7 @@ pub struct OptimizeReport {
     pub kept_reasons: Vec<(String, usize)>,
 }
 
-/// One secondary DEX extracted into an encrypted SHLD section.
+/// One DEX extracted into an encrypted SHLD section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedDex {
     /// Original entry name (`classes2.dex`, ...).
@@ -381,39 +372,14 @@ pub struct ExtractedDex {
     pub compressed_bytes: u64,
 }
 
-/// One secondary DEX exempted from extraction because it defines
-/// a startup class the system instantiates before the decrypting
-/// provider runs. It remains in the APK in plaintext.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExemptedDex {
-    /// Original entry name (`classes2.dex`, ...).
-    pub dex_entry: String,
-    /// Why it was exempted (startup role and class).
-    pub reason: String,
-    /// Shortest causal path from a startup root to a class in
-    /// this DEX (`Root -> ... -> Class (classesN.dex)`).
-    pub path: String,
-}
-
 /// DEX extraction (`dexEncrypt`) accounting for a `protect` run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DexEncryptReport {
     pub enabled: bool,
-    /// Effective `dexEncrypt` entry mode (`standalone-shell` | `provider`)
-    /// when enabled.
-    pub entry_mode: Option<String>,
     /// Total number of original `classes*.dex` entries in the input APK
     /// (including `classes.dex`).
     pub total_dex_count: usize,
     pub extracted: Vec<ExtractedDex>,
-    /// Secondary DEX files kept in the APK because they define
-    /// startup classes (see [`ExemptedDex`]).
-    pub exempted: Vec<ExemptedDex>,
-    /// Authority of the injected provider, when extraction ran.
-    pub provider_authority: Option<String>,
-    /// Startup-closure classes not expanded because a depth or
-    /// total cap truncated the scan (audit boundary).
-    pub truncated_frontier: Vec<String>,
 }
 
 /// Outcome of a `protect` run.

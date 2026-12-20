@@ -2,18 +2,13 @@
 # targets intact when R8/ProGuard processes the bridge or host APK.
 #
 # Reference: runtime-native/src/jni_onload.cpp registers natives against
-# VmpRuntime, ShieldProvider, and NativeBridge by exact slash-form class name,
+# VmpRuntime and NativeBridge by exact slash-form class name,
 # and invokes VmpRuntime.readPayloadFallback() via GetStaticMethodID.
 
 -keep class com.shield.rt.VmpRuntime {
     native <methods>;
     private static byte[] readPayloadFallback();
     static final int BRIDGE_PROTOCOL_VERSION;
-}
-
--keep class com.shield.rt.ShieldProvider {
-    <init>();
-    native <methods>;
 }
 
 -keep class com.shield.rt.NativeBridge {

@@ -55,8 +55,8 @@ Android 15 及以上的 16 KB 要求分为「ZIP 容器偏移对齐」与「ELF 
    - `vmp-bridge.dex` 追加为独立 `classes{N+1}.dex`，不占用原主 DEX 的方法数配额。
    - 被改写方法所在的源 DEX 仍需按需新增 `VmpRuntime` 与 `Float`/`Double` 位转换的 `method_ids` / `type_ids` / `proto_ids` 引用（完整契约 13 方法 + 5 类型，实际按签名选档注入子集）；**Pass 1 资格校验**在改写前精确核查源 DEX 剩余槽位，若已逼近 `65535` 上限则自动跳过该 DEX 并在 `report.json` 给出拆分告警，防止产出越界文件。
 2. **DEX 加密抽取（`dexEncrypt`，默认关）**：
-   - 默认采用 `standalone-shell` 双入口独立壳：将含主 DEX 在内的全部 `classes*.dex` 压缩加密进 `assets/shield.dat` 并从 APK 移除，桥接 DEX 作为唯一 `classes.dex`，改写 Manifest 的 `appComponentFactory`（API 28+ `StubAppComponentFactory`）与 `application@name`（API 24-27 `StubApplication`）并将原值存入 `<meta-data>`；启动时解密并挂载原 DEX（API 26 `InMemoryDexClassLoader(ByteBuffer, ClassLoader)` 逐缓冲区内存装载并按序合并 `dexElements`，API 27–28 `InMemoryDexClassLoader(ByteBuffer[], ClassLoader)`，API 29+ `InMemoryDexClassLoader(ByteBuffer[], String, ClassLoader)`；API 24/25 经私有 code cache 文件 + `PathClassLoader` 替换挂载）。旧版 `ShieldProvider` 入口已退居弃用状态，仅在显式配置 `entryMode: provider` 时启用。机制与边界见 `docs/architecture.md` §3.6。
-   - `Application` 子类、`AppComponentFactory` 及其传递引用闭包（超类/接口、字段与签名类型、注解、内部类、启动方法代码引用，深度≤6/总量≤8192 类）在 Provider 前被系统加载/验证：定义闭包内类的次级 DEX 自动豁免抽取并保留明文（`report.json` `dex_encrypt.exempted[]` 明示，豁免 DEX 不进解密载荷），其余次级 DEX 照常加密，保留 DEX 重编号连续防断号；`initOrder >= 2147483647` 的 Provider 同等豁免闭包，更低者只警告；全部次级 DEX 被豁免（加密数为 0）或启动类未定义时报错不产出产物。Known Gap：反射触达类静态扫描不到。`minSdk >= 21` 时 `multiDexKeepProguard` 被 AGP/D8 忽略、`-keep` 不控制分包，不要靠它把启动类挪进主 DEX（构建侧 DEX 布局优化为 AGP 8+ Baseline/Startup Profile，可选）。attach 阶段反射触达的类可能位于被抽取 DEX；`dexElements` 合并依赖灰名单反射，未来 Android 版本收紧时显式报错。多 Android 版本真机矩阵尚未验证，启用前应在目标版本与厂商 ROM 实测冷启动、其他 Provider 顺序与多进程场景。规划：精准 Boot DEX 闭包剥离；`AppComponentFactory` 入口仅 API 28+，`minSdk` 24 需保留豁免/Boot DEX 低版本降级。
+   - 采用双入口独立壳：将含主 DEX 在内的全部 `classes*.dex` 压缩加密进 `assets/shield.dat` 并从 APK 移除，桥接 DEX 作为唯一 `classes.dex`，改写 Manifest 的 `appComponentFactory`（API 28+ `StubAppComponentFactory`）与 `application@name`（API 24-27 `StubApplication`）并将原值存入 `<meta-data>`；启动时解密并挂载原 DEX（API 26 `InMemoryDexClassLoader(ByteBuffer, ClassLoader)` 逐缓冲区内存装载并按序合并 `dexElements`，API 27–28 `InMemoryDexClassLoader(ByteBuffer[], ClassLoader)`，API 29+ `InMemoryDexClassLoader(ByteBuffer[], String, ClassLoader)`；API 24/25 经私有 code cache 文件 + `PathClassLoader` 替换挂载）。机制与边界见 `docs/architecture.md` §3.6。
+   - 壳入口类位于桥接 DEX（唯一 `classes.dex`），原 `Application`/`AppComponentFactory` 类名存 Manifest meta-data，壳挂载解密 DEX 后再委托实例化，启动类闭包随全部 DEX 一起加密、无明文豁免 DEX。隔离进程与 `dexEncrypt.skipProcesses` 命中的辅助进程不挂载加密 DEX，不能触达被抽取的业务类。`dexElements` 合并依赖灰名单反射，未来 Android 版本收紧时显式报错。多 Android 版本真机矩阵尚未验证，启用前应在目标版本与厂商 ROM 实测冷启动、Provider 顺序与多进程场景。
 3. **DEX 格式版本**：
    - 完整支持主流 AGP / D8 产出的 **DEX v35–v40** 单文件格式。
    - Android 15 及以上引入的 **DEX v41 多容器单文件格式**（多个 DEX 合并存放于同一文件中）在当前基线中会显式识别并拒绝处理，留待后续阶段扩展支持。
@@ -161,7 +161,6 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `extracted_methods` / `extracted_percent_of_total` | 未虚拟化但位于抽取加密 DEX 内的方法数及占比（`dexEncrypt` 关闭时为 0） |
 | `plaintext_methods` / `plaintext_percent_of_total` | 未虚拟化且留在明文 DEX 条目中的方法数及占比；`protected + extracted + plaintext = total` |
 | `per_dex[].extracted_dex` | 该 DEX 是否已被抽取移除（其未虚拟化方法计入 `extracted_methods` 而非明文） |
-| `per_dex[].exempted_dex` / `dex_encrypt.exempted[]` | 该次级 DEX 是否因定义启动类（Application/AppComponentFactory 及其层级）被豁免抽取、保留明文，及豁免原因；其未虚拟化方法计入明文 |
 | `skipped_methods` | 选中但被资格校验/lowering 跳过的方法数，仍为明文 DEX |
 | `skip_reasons[]` | 按原因聚合的跳过计数与示例签名；`CONSTRUCTOR_OR_CLINIT` 与 `NATIVE_OR_ABSTRACT` 是结构性跳过，`UNSUPPORTED_OPCODE`（含 invoke-custom 等）是覆盖率损失的主要来源 |
 | `not_selected_methods` | 未被规则选中的方法数（规则外或被 exclude） |
@@ -172,19 +171,17 @@ aapt2、apksigner、smali）产物为准，独立实现生成的夹具只作补�
 | `auto_excluded_methods` | `scope: core` 下被跨 DEX UI 继承树或生成代码自动排除的方法数（`not_selected_methods` 的子集） |
 | `per_dex[]` | 按 DEX 条目拆分的同一组计数，定位某个 DEX 覆盖异常时看这个 |
 
-`report.json` 的 `dex_encrypt` 对象口径如下（保留全部既有字段，向后兼容）：
+`report.json` 的 `dex_encrypt` 对象口径如下：
 
 | 字段 | 含义 |
 | :--- | :--- |
 | `enabled` | 是否启用 `dexEncrypt` |
-| `entry_mode` | 生效的入口模式：`standalone-shell`、`provider`，未启用时为 `null` |
 | `total_dex_count` | 输入 APK 中原始 `classes*.dex` 总数（含主 `classes.dex`） |
-| `secondary_dex_count` | `extracted` 与 `exempted` 中非主 DEX（`dex != "classes.dex"`）的数量；例如 `standalone-shell` 处理 `["classes.dex", "classes2.dex"]` 时为 `1`（`total_dex_count` 为 `2`） |
-| `extracted_dex_count` | `extracted[]` 条目数（`standalone-shell` 含主 `classes.dex`，`provider` 仅含次级 DEX） |
-| `exempted_dex_count` | `exempted[]` 条目数 |
-| `encryption_rate_percent` | `standalone-shell` 模式下为 `extracted_dex_count / total_dex_count * 100`（反映全部原始 DEX 的抽取加密比例）；`provider` 模式下为 `extracted_secondary / secondary_dex_count * 100`（反映次级 DEX 抽取比例，与 `dexEncrypt.minRatio` 语义一致，不混入主 `classes.dex`）；分母为 `0` 时固定为 `0.00` |
+| `secondary_dex_count` | `extracted` 中非主 DEX（`dex != "classes.dex"`）的数量；例如处理 `["classes.dex", "classes2.dex"]` 时为 `1`（`total_dex_count` 为 `2`） |
+| `extracted_dex_count` | `extracted[]` 条目数（含主 `classes.dex`） |
+| `encryption_rate_percent` | `extracted_dex_count / total_dex_count * 100`（反映全部原始 DEX 的抽取加密比例）；分母为 `0` 时固定为 `0.00` |
 
-判断顺序：先看三桶——框架排除多少、自有虚拟化占自有代码多少、自有明文还剩多少（`own_plaintext_methods`）；整包占比被框架体积灌水，不作保护面判据。`dexEncrypt` 开启后自有明文应只剩主 DEX 与豁免 DEX 的未虚拟化部分；偏低时看
+判断顺序：先看三桶——框架排除多少、自有虚拟化占自有代码多少、自有明文还剩多少（`own_plaintext_methods`）；整包占比被框架体积灌水，不作保护面判据。`dexEncrypt` 开启后全部 DEX 进加密载荷，自有明文应接近 0；偏低时看
 `selected_methods` 是否过小（规则太窄或 `auto_excluded_methods` 较多，可按需切 `--scope app`/`all`）还是 `skipped_methods` 过大（规则
 选到了不可虚拟化代码），再按 `skip_reasons` 的 Top 原因决定收窄规则、
 接受明文还是等待对应指令支持。`androidx_excluded_methods`、`compose_excluded_methods`、`flutter_excluded_methods`、`hotpath_excluded_methods` 与 `auto_excluded_methods` 单独列出是为了
