@@ -1,16 +1,20 @@
-//! shield-gui：按深色设计稿（加固控制台 + 全局系统设置两页）实现的 GPUI 界面。
+//! shield-gui：按设计稿（加固控制台 + 全局系统设置两页）实现的 GPUI 界面。
 //!
 //! 布局、配色与密度对齐设计稿；图面示意数据不照抄：初始为空状态、
 //! DEX 加密默认关、未实现能力标「规划中」禁用、无暂停按钮、无虚构
 //! 授权/CPU 信息。流水线执行走 shield-runner（进程内），不套壳 CLI。
 
+mod settings;
+
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
+use settings::GuiSettings;
 use shield_runner::config::{Config, Scope};
 use shield_runner::{run_protect, CancelToken, PipelineEvent, PipelineStep, ProtectRequest};
 
@@ -26,20 +30,85 @@ trait WhenExt: Sized {
 }
 impl<T> WhenExt for T {}
 
-// ---- 设计稿配色（深蓝灰底 + 品牌蓝，面板靠明度分层）----
-const BG: u32 = 0x0a101d;
-const SIDEBAR: u32 = 0x0b1220;
-const PANEL: u32 = 0x0f1929;
-const PANEL_2: u32 = 0x121f33;
-const INSET: u32 = 0x0a1322;
-const BORDER: u32 = 0x1e2e47;
-const TEXT: u32 = 0xe8eef7;
-const MUTED: u32 = 0x93a4bc;
-const FAINT: u32 = 0x64748f;
-const BLUE: u32 = 0x1e5ddc;
-const BLUE_BRIGHT: u32 = 0x2b6fe8;
-const SELECTED: u32 = 0x1a2a47;
-const YELLOW: u32 = 0xe8a33d;
+// ---- 设计稿配色（深/浅两套同布局、同一品牌蓝、只调明度）----
+// 当前是否浅色由 App::render 按设置（深/浅/跟随系统）写入，
+// 取色函数据此返回对应 token，避免把 palette 穿过每个组件签名。
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+fn pick(dark: u32, light: u32) -> u32 {
+    if LIGHT.load(Ordering::Relaxed) {
+        light
+    } else {
+        dark
+    }
+}
+
+fn bg() -> u32 {
+    pick(0x0a101d, 0xf2f5fa)
+}
+fn sidebar() -> u32 {
+    pick(0x0b1220, 0xe8edf5)
+}
+fn panel() -> u32 {
+    pick(0x0f1929, 0xffffff)
+}
+fn panel_2() -> u32 {
+    pick(0x121f33, 0xeef2f8)
+}
+fn inset() -> u32 {
+    pick(0x0a1322, 0xf7f9fc)
+}
+fn border() -> u32 {
+    pick(0x1e2e47, 0xc9d4e4)
+}
+fn text() -> u32 {
+    pick(0xe8eef7, 0x16233a)
+}
+fn muted() -> u32 {
+    pick(0x93a4bc, 0x455a76)
+}
+fn faint() -> u32 {
+    pick(0x64748f, 0x5d6f8a)
+}
+fn blue() -> u32 {
+    pick(0x1e5ddc, 0x1e5ddc)
+}
+fn blue_bright() -> u32 {
+    pick(0x2b6fe8, 0x1a56c4)
+}
+fn selected() -> u32 {
+    pick(0x1a2a47, 0xdbe7fb)
+}
+fn yellow() -> u32 {
+    pick(0xe8a33d, 0x9a5b00)
+}
+fn soft_text() -> u32 {
+    pick(0xc7d2e2, 0x2b3c57)
+}
+fn on_blue() -> u32 {
+    0xffffff
+}
+fn on_blue_muted() -> u32 {
+    0xcfe0ff
+}
+fn green() -> u32 {
+    pick(0x4cc38a, 0x14713f)
+}
+fn ring_track() -> u32 {
+    pick(0x1c2b45, 0xd5deeb)
+}
+fn disabled_blue() -> u32 {
+    pick(0x2a3c5c, 0xa9bcd8)
+}
+fn toggle_disabled() -> u32 {
+    pick(0x2a3648, 0xc3cede)
+}
+fn toggle_off() -> u32 {
+    pick(0x3a4a63, 0x7e93b3)
+}
+fn knob_disabled() -> u32 {
+    pick(0x8a97ab, 0xffffff)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -75,12 +144,16 @@ struct App {
     started: Option<Instant>,
     result: Option<String>,
     output_path: Option<PathBuf>,
-    // 设置页本地状态（尚未持久化到 gui-settings.toml）
-    theme: usize, // 0 深 1 浅 2 跟随系统
-    confirm_before_run: bool,
-    auto_export_report: bool,
-    strict_verify: bool,
-    auto_detect_dist: bool,
+    /// 已保存的全局设置（新建任务默认值，优先级第 2 层）。
+    settings: GuiSettings,
+    /// 设置页编辑草稿；与 `settings` 不等即为未保存改动。
+    settings_draft: GuiSettings,
+    settings_status: Option<String>,
+    /// 设置页有未保存改动时离开页面，等待三选一确认。
+    pending_leave_settings: bool,
+    /// 「执行前汇总确认」已展示、等待再次点击开始。
+    confirm_pending: bool,
+    applied_light: Option<bool>,
 }
 
 impl App {
@@ -102,11 +175,23 @@ impl App {
         } else {
             Page::Console
         };
+        let (mut settings, settings_error) = GuiSettings::load();
+        // 截图/冒烟用环境覆盖只影响本次进程，不写回设置文件。
+        match std::env::var("SHIELD_GUI_THEME").as_deref() {
+            Ok("light") => settings.theme = 1,
+            Ok("dark") => settings.theme = 0,
+            _ => {}
+        }
+        let mut logs = vec![(false, "等待任务开始".into())];
+        if let Some(error) = settings_error {
+            logs.push((true, error));
+        }
         Self {
             page,
-            scope: 0,
+            // 控制台初始值来自全局设置（新建任务默认值）。
+            scope: settings.default_scope,
             vmp: true,
-            dex_encrypt: false, // 产品默认关，不照设计稿开启态
+            dex_encrypt: settings.default_dex_encrypt,
             apk: None,
             keystore: None,
             alias_input,
@@ -114,17 +199,92 @@ impl App {
             key_pass_input,
             run_state: RunState::Idle,
             current_step: None,
-            logs: vec![(false, "等待任务开始".into())],
+            logs,
             cancel: None,
             started: None,
             result: None,
             output_path: None,
-            theme: 0,
-            confirm_before_run: false,
-            auto_export_report: false,
-            strict_verify: false,
-            auto_detect_dist: false,
+            settings_draft: settings.clone(),
+            settings,
+            settings_status: None,
+            pending_leave_settings: false,
+            confirm_pending: false,
+            applied_light: None,
         }
+    }
+
+    fn settings_dirty(&self) -> bool {
+        self.settings_draft != self.settings
+    }
+
+    fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page == Page::Settings && page != Page::Settings && self.settings_dirty() {
+            self.pending_leave_settings = true;
+            cx.notify();
+            return;
+        }
+        if page == Page::Settings {
+            self.settings_draft = self.settings.clone();
+            self.settings_status = None;
+        }
+        self.page = page;
+        cx.notify();
+    }
+
+    fn save_settings(&mut self, cx: &mut Context<Self>) -> bool {
+        // 路径类设置保存时归一化为绝对路径。
+        for path in [
+            &mut self.settings_draft.default_config,
+            &mut self.settings_draft.bridge_dex,
+            &mut self.settings_draft.native_lib_dir,
+        ] {
+            if let Some(p) = path {
+                *p = settings::absolutize(p);
+            }
+        }
+        match self.settings_draft.save() {
+            Ok(path) => {
+                self.settings = self.settings_draft.clone();
+                self.settings_status = Some(format!("已保存到 {}", path.display()));
+                cx.notify();
+                true
+            }
+            Err(e) => {
+                self.settings_status = Some(e);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn pick_settings_path(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        let directories = kind == "native";
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: false,
+            prompt: Some(SharedString::from(match kind {
+                "bridge" => "选择桥接 DEX（vmp-bridge.dex）",
+                "native" => "选择 native 库目录",
+                _ => "选择默认项目配置（shield-config.yaml）",
+            })),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let path = settings::absolutize(&path);
+                    let _ = this.update(cx, |app, cx| {
+                        match kind {
+                            "bridge" => app.settings_draft.bridge_dex = Some(path),
+                            "native" => app.settings_draft.native_lib_dir = Some(path),
+                            _ => app.settings_draft.default_config = Some(path),
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn pick_apk(&mut self, cx: &mut Context<Self>) {
@@ -191,6 +351,22 @@ impl App {
             cx.notify();
             return;
         };
+        if self.settings.confirm_before_run && !self.confirm_pending {
+            self.confirm_pending = true;
+            self.log(
+                false,
+                format!(
+                    "运行前确认: scope={} VMP={} DEX加密={} 输出={}；再次点击开始加固执行",
+                    ["core", "app", "all"][self.scope],
+                    if self.vmp { "开" } else { "关" },
+                    if self.dex_encrypt { "开" } else { "关" },
+                    file_name(&default_output(&input)),
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        self.confirm_pending = false;
         let alias = self.alias_input.read(cx).value().trim().to_string();
         let mut ks_pass = self.ks_pass_input.read(cx).value().as_bytes().to_vec();
         let mut key_pass = self.key_pass_input.read(cx).value().as_bytes().to_vec();
@@ -211,7 +387,9 @@ impl App {
             dex_encrypt_enabled: self.dex_encrypt,
             ..Config::default()
         };
-        let auto_export = self.auto_export_report;
+        let auto_export = self.settings.auto_export_report;
+        let strict_verify = self.settings.strict_verify;
+        let run_settings = self.settings.clone();
         let cancel = CancelToken::default();
         self.cancel = Some(cancel.clone());
         self.run_state = RunState::Running;
@@ -238,8 +416,8 @@ impl App {
                     return;
                 }
             };
-            let bridge_dex = probe_bridge_dex();
-            let native_libraries = probe_native_libraries();
+            let bridge_dex = probe_bridge_dex(&run_settings);
+            let native_libraries = probe_native_libraries(&run_settings);
             if config.dex_encrypt_enabled && bridge_dex.is_none() {
                 send(GuiEvent::Done(Err(
                     "DEX 加密需要桥接 DEX：未在随包 dist/bridge 或 SHIELD_BRIDGE_DEX 找到".into(),
@@ -276,6 +454,18 @@ impl App {
             let result = run_protect(&request, &signing, &cancel, &mut |event| {
                 let _ = tx_events.send(GuiEvent::Pipeline(event));
             });
+            let result = result.and_then(|report| {
+                if strict_verify {
+                    shield_runner::verify_file(&request.output_apk, None, false).map_err(|e| {
+                        shield_runner::RunnerError::Pipeline(
+                            shield_runner::pipeline::PipelineError::Message(format!(
+                                "严格校验失败: {e}"
+                            )),
+                        )
+                    })?;
+                }
+                Ok(report)
+            });
             send(GuiEvent::Done(
                 result
                     .map(|report| {
@@ -286,7 +476,11 @@ impl App {
                             report.coverage.own_virtualized_methods as f64 * 100.0 / own as f64,
                             report.coverage.own_plaintext_methods,
                             report.sizes.payload_bytes as f64 / 1024.0,
-                        )
+                        ) + if strict_verify {
+                            " · 严格校验通过"
+                        } else {
+                            ""
+                        }
                     })
                     .map_err(|e| e.to_string()),
             ));
@@ -376,18 +570,18 @@ fn card() -> Div {
     div()
         .rounded(px(10.))
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(PANEL))
+        .border_color(rgb(border()))
+        .bg(rgb(panel()))
         .p(px(16.))
 }
 
 fn toggle(on: bool, disabled: bool) -> Div {
     let track = if disabled {
-        0x2a3648
+        toggle_disabled()
     } else if on {
-        BLUE_BRIGHT
+        blue_bright()
     } else {
-        0x3a4a63
+        toggle_off()
     };
     div()
         .w(px(42.))
@@ -405,7 +599,7 @@ fn toggle(on: bool, disabled: bool) -> Div {
                 .w(px(18.))
                 .h(px(18.))
                 .rounded_full()
-                .bg(rgb(if disabled { 0x8a97ab } else { 0xffffff })),
+                .bg(rgb(if disabled { knob_disabled() } else { 0xffffff })),
         )
 }
 
@@ -431,10 +625,10 @@ fn field(value: &str) -> Div {
         .px(px(12.))
         .rounded(px(7.))
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(INSET))
+        .border_color(rgb(border()))
+        .bg(rgb(inset()))
         .text_size(px(13.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(muted()))
         .whitespace_nowrap()
         .overflow_hidden()
         .child(value.to_string())
@@ -467,8 +661,8 @@ fn ring(fraction: f32) -> AnyElement {
                     window.paint_path(path, rgb(color));
                 }
             };
-            arc(0.0, 1.0, 0x1c2b45, window);
-            arc(0.0, fraction.clamp(0.0, 1.0), BLUE_BRIGHT, window);
+            arc(0.0, 1.0, ring_track(), window);
+            arc(0.0, fraction.clamp(0.0, 1.0), blue_bright(), window);
         },
     )
     .w(px(118.))
@@ -535,9 +729,15 @@ fn probe_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn probe_bridge_dex() -> Option<Vec<u8>> {
+fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
+    if let Some(path) = &settings.bridge_dex {
+        return std::fs::read(path).ok();
+    }
     if let Ok(path) = std::env::var("SHIELD_BRIDGE_DEX") {
         return std::fs::read(path).ok();
+    }
+    if !settings.auto_detect_dist {
+        return None;
     }
     probe_dirs()
         .iter()
@@ -546,16 +746,26 @@ fn probe_bridge_dex() -> Option<Vec<u8>> {
         .and_then(|p| std::fs::read(p).ok())
 }
 
-fn probe_native_libraries() -> Vec<(String, Vec<u8>)> {
-    let dir = std::env::var("SHIELD_NATIVE_LIB_DIR")
-        .map(PathBuf::from)
-        .ok()
+fn probe_native_libraries(settings: &GuiSettings) -> Vec<(String, Vec<u8>)> {
+    let dir = settings
+        .native_lib_dir
+        .clone()
         .filter(|p| p.is_dir())
         .or_else(|| {
-            probe_dirs()
-                .iter()
-                .map(|d| d.join("dist/native"))
-                .find(|p| p.is_dir())
+            std::env::var("SHIELD_NATIVE_LIB_DIR")
+                .map(PathBuf::from)
+                .ok()
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| {
+            if settings.auto_detect_dist {
+                probe_dirs()
+                    .iter()
+                    .map(|d| d.join("dist/native"))
+                    .find(|p| p.is_dir())
+            } else {
+                None
+            }
         });
     let Some(dir) = dir else {
         return Vec::new();
@@ -606,9 +816,9 @@ impl App {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(rgb(SIDEBAR))
+            .bg(rgb(sidebar()))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(border()))
             .px(px(12.))
             .py(px(16.))
             .gap(px(4.))
@@ -626,13 +836,13 @@ impl App {
                             .h(px(38.))
                             .rounded(px(9.))
                             .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(PANEL_2))
+                            .border_color(rgb(border()))
+                            .bg(rgb(panel_2()))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(19.))
-                            .text_color(rgb(BLUE_BRIGHT))
+                            .text_color(rgb(blue_bright()))
                             .child("◆"),
                     )
                     .child(
@@ -649,7 +859,7 @@ impl App {
                             .child(
                                 div()
                                     .text_size(px(11.))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(muted()))
                                     .child("独立 Android 应用安全加固平台"),
                             ),
                     ),
@@ -667,19 +877,25 @@ impl App {
                     .rounded(px(8.))
                     .when(active, |d| {
                         d.bg(if self.page == Page::Settings {
-                            rgb(BLUE)
+                            rgb(blue())
                         } else {
-                            rgb(SELECTED)
+                            rgb(selected())
                         })
                     })
                     .when(page.is_some() && !active, |d| {
-                        d.cursor_pointer().hover(|s| s.bg(rgb(PANEL_2)))
+                        d.cursor_pointer().hover(|s| s.bg(rgb(panel_2())))
                     })
                     .child(
                         div()
                             .w(px(20.))
                             .text_size(px(16.))
-                            .text_color(rgb(if active { TEXT } else { MUTED }))
+                            .text_color(rgb(if active && self.page == Page::Settings {
+                                on_blue()
+                            } else if active {
+                                text()
+                            } else {
+                                muted()
+                            }))
                             .child(glyph(icon)),
                     )
                     .child(
@@ -691,24 +907,29 @@ impl App {
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if active { TEXT } else { 0xc7d2e2 }))
+                                    .text_color(rgb(if active && self.page == Page::Settings {
+                                        on_blue()
+                                    } else if active {
+                                        text()
+                                    } else {
+                                        soft_text()
+                                    }))
                                     .child(title),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(if active && self.page == Page::Settings {
-                                        0xcfe0ff
+                                        on_blue_muted()
                                     } else {
-                                        FAINT
+                                        faint()
                                     }))
                                     .child(sub),
                             ),
                     );
                 if let Some(p) = page {
                     item = item.on_click(cx.listener(move |app, _, _, cx| {
-                        app.page = p;
-                        cx.notify();
+                        app.navigate(p, cx);
                     }));
                 }
                 item
@@ -719,12 +940,12 @@ impl App {
                     .px(px(6.))
                     .pt(px(12.))
                     .border_t_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(border()))
                     .flex()
                     .flex_col()
                     .gap(px(4.))
                     .text_size(px(11.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(faint()))
                     .child("运行环境: Rust + C++17")
                     .child("主机端不用 Java · 稳定优先"),
             )
@@ -820,8 +1041,8 @@ impl App {
                     .flex_row()
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(PANEL))
+                    .border_color(rgb(border()))
+                    .bg(rgb(panel()))
                     .overflow_hidden()
                     .children(steps.into_iter().enumerate().map(|(i, (title, sub))| {
                         let active = i == active_step;
@@ -834,7 +1055,7 @@ impl App {
                             .items_center()
                             .gap(px(10.))
                             .px(px(16.))
-                            .when(active, |d| d.bg(rgb(BLUE)))
+                            .when(active, |d| d.bg(rgb(blue())))
                             .child(
                                 div()
                                     .w(px(26.))
@@ -842,16 +1063,24 @@ impl App {
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .border_1()
-                                    .border_color(rgb(if active || done {
-                                        TEXT
+                                    .border_color(rgb(if active {
+                                        on_blue()
+                                    } else if done {
+                                        text()
                                     } else {
-                                        FAINT
+                                        faint()
                                     }))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(13.))
-                                    .text_color(rgb(if active || done { TEXT } else { FAINT }))
+                                    .text_color(rgb(if active {
+                                        on_blue()
+                                    } else if done {
+                                        text()
+                                    } else {
+                                        faint()
+                                    }))
                                     .child(if done { "✓" } else { "○" }),
                             )
                             .child(
@@ -865,11 +1094,11 @@ impl App {
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(if active {
-                                                TEXT
+                                                on_blue()
                                             } else if done {
-                                                0xc7d2e2
+                                                soft_text()
                                             } else {
-                                                MUTED
+                                                muted()
                                             }))
                                             .whitespace_nowrap()
                                             .child(title),
@@ -877,7 +1106,7 @@ impl App {
                                     .child(
                                         div()
                                             .text_size(px(11.))
-                                            .text_color(rgb(if active { 0xcfe0ff } else { FAINT }))
+                                            .text_color(rgb(if active { on_blue_muted() } else { faint() }))
                                             .child(sub),
                                     ),
                             )
@@ -886,7 +1115,7 @@ impl App {
                                 d.child(
                                     div()
                                         .text_size(px(18.))
-                                        .text_color(rgb(FAINT))
+                                        .text_color(rgb(faint()))
                                         .child("›"),
                                 )
                             })
@@ -904,21 +1133,21 @@ impl App {
                     .px(px(14.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(PANEL))
+                    .border_color(rgb(border()))
+                    .bg(rgb(panel()))
                     .text_size(px(12.))
                     .child(
                         div()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(muted()))
                             .child("○ 依赖检测: 桥接 DEX / native 库选择 APK 后校验"),
                     )
-                    .child(div().text_color(rgb(FAINT)).child("|"))
+                    .child(div().text_color(rgb(faint())).child("|"))
                     .child(
                         div()
                             .text_color(rgb(if self.keystore.is_some() {
-                                0x4cc38a
+                                green()
                             } else {
-                                YELLOW
+                                yellow()
                             }))
                             .child(if self.keystore.is_some() {
                                 "✓ 签名密钥库已选择"
@@ -929,7 +1158,7 @@ impl App {
                     .child(div().flex_1())
                     .child(
                         div()
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(faint()))
                             .child("进程内 shield-runner · 不套壳 CLI"),
                     ),
             )
@@ -969,13 +1198,13 @@ impl App {
                                             .flex_shrink_0()
                                             .rounded(px(9.))
                                             .border_1()
-                                            .border_color(rgb(BORDER))
-                                            .bg(rgb(PANEL_2))
+                                            .border_color(rgb(border()))
+                                            .bg(rgb(panel_2()))
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .text_size(px(20.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(muted()))
                                             .child("▣"),
                                     )
                                     .child(
@@ -996,7 +1225,7 @@ impl App {
                                             .child(
                                                 div()
                                                     .text_size(px(12.))
-                                                    .text_color(rgb(MUTED))
+                                                    .text_color(rgb(muted()))
                                                     .child(apk_sub),
                                             ),
                                     )
@@ -1007,11 +1236,11 @@ impl App {
                                             .py(px(8.))
                                             .rounded(px(7.))
                                             .border_1()
-                                            .border_color(rgb(BORDER))
-                                            .bg(rgb(PANEL_2))
+                                            .border_color(rgb(border()))
+                                            .bg(rgb(panel_2()))
                                             .text_size(px(13.))
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(SELECTED)))
+                                            .hover(|s| s.bg(rgb(selected())))
                                             .on_click(cx.listener(|app, _, _, cx| app.pick_apk(cx)))
                                             .child(if has_apk { "更换文件" } else { "选择 APK" }),
                                     )
@@ -1021,9 +1250,9 @@ impl App {
                                             .py(px(8.))
                                             .rounded(px(7.))
                                             .border_1()
-                                            .border_color(rgb(BORDER))
+                                            .border_color(rgb(border()))
                                             .text_size(px(13.))
-                                            .text_color(rgb(FAINT))
+                                            .text_color(rgb(faint()))
                                             .child("配置检查"),
                                     ),
                             )
@@ -1052,13 +1281,13 @@ impl App {
                                                 .rounded(px(8.))
                                                 .border_1()
                                                 .border_color(rgb(if sel {
-                                                    BLUE_BRIGHT
+                                                    blue_bright()
                                                 } else {
-                                                    BORDER
+                                                    border()
                                                 }))
-                                                .when(sel, |d| d.bg(rgb(SELECTED)))
+                                                .when(sel, |d| d.bg(rgb(selected())))
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(PANEL_2)))
+                                                .hover(|s| s.bg(rgb(panel_2())))
                                                 .on_click(cx.listener(move |app, _, _, cx| {
                                                     app.scope = i;
                                                     cx.notify();
@@ -1077,7 +1306,7 @@ impl App {
                                                         .when(sel, |d| {
                                                             d.child(
                                                                 div()
-                                                                    .text_color(rgb(BLUE_BRIGHT))
+                                                                    .text_color(rgb(blue_bright()))
                                                                     .child("✓"),
                                                             )
                                                         }),
@@ -1085,7 +1314,7 @@ impl App {
                                                 .child(
                                                     div()
                                                         .text_size(px(12.))
-                                                        .text_color(rgb(MUTED))
+                                                        .text_color(rgb(muted()))
                                                         .child(s),
                                                 )
                                         }),
@@ -1153,7 +1382,7 @@ impl App {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .text_size(px(13.))
-                                                    .text_color(rgb(MUTED))
+                                                    .text_color(rgb(muted()))
                                                     .whitespace_nowrap()
                                                     .overflow_hidden()
                                                     .child(match &self.keystore {
@@ -1172,11 +1401,11 @@ impl App {
                                                     .py(px(7.))
                                                     .rounded(px(7.))
                                                     .border_1()
-                                                    .border_color(rgb(BORDER))
-                                                    .bg(rgb(PANEL_2))
+                                                    .border_color(rgb(border()))
+                                                    .bg(rgb(panel_2()))
                                                     .text_size(px(13.))
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(SELECTED)))
+                                                    .hover(|s| s.bg(rgb(selected())))
                                                     .on_click(cx.listener(|app, _, _, cx| {
                                                         app.pick_keystore(cx)
                                                     }))
@@ -1210,7 +1439,7 @@ impl App {
                                     .child(
                                         div()
                                             .text_size(px(13.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(muted()))
                                             .child("方案: V2 + V3 签名 (纯 Rust shield-apk 引擎) | 16 KB 对齐打包"),
                                     )
                                     .child(
@@ -1221,7 +1450,7 @@ impl App {
                                             .text_size(px(13.))
                                             .child(
                                                 div()
-                                                    .text_color(rgb(MUTED))
+                                                    .text_color(rgb(muted()))
                                                     .child(match &self.output_path {
                                                         Some(path) => {
                                                             format!("输出路径: {}", file_name(path))
@@ -1282,12 +1511,12 @@ impl App {
                                                     .child(
                                                         div()
                                                             .text_size(px(12.))
-                                                            .text_color(rgb(MUTED))
+                                                            .text_color(rgb(muted()))
                                                             .child(format!("{elapsed} | 阶段计数由 runner 事件驱动")),
                                                     ),
                                             ),
                                     )
-                                    .child(div().h(px(1.)).bg(rgb(BORDER)))
+                                    .child(div().h(px(1.)).bg(rgb(border())))
                                     .child(
                                         div()
                                             .flex()
@@ -1300,12 +1529,12 @@ impl App {
                                                         let (mark, tag, color) =
                                                             match self.current_step {
                                                                 Some(cur) if i < cur => {
-                                                                    ("✓", "[已完成]", 0x4cc38a)
+                                                                    ("✓", "[已完成]", green())
                                                                 }
                                                                 Some(cur) if i == cur => {
-                                                                    ("●", "[RUNNING]", BLUE_BRIGHT)
+                                                                    ("●", "[RUNNING]", blue_bright())
                                                                 }
-                                                                _ => ("○", "[等待中]", FAINT),
+                                                                _ => ("○", "[等待中]", faint()),
                                                             };
                                                         div()
                                                             .flex()
@@ -1318,7 +1547,7 @@ impl App {
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_color(rgb(MUTED))
+                                                                    .text_color(rgb(muted()))
                                                                     .child(format!(
                                                                         "{tag} {}",
                                                                         step.label()
@@ -1334,8 +1563,8 @@ impl App {
                                             .min_h_0()
                                             .rounded(px(8.))
                                             .border_1()
-                                            .border_color(rgb(BORDER))
-                                            .bg(rgb(INSET))
+                                            .border_color(rgb(border()))
+                                            .bg(rgb(inset()))
                                             .p(px(12.))
                                             .flex()
                                             .flex_col()
@@ -1345,9 +1574,9 @@ impl App {
                                                 |(warn, message)| {
                                                     div()
                                                         .text_color(rgb(if *warn {
-                                                            YELLOW
+                                                            yellow()
                                                         } else {
-                                                            MUTED
+                                                            muted()
                                                         }))
                                                         .whitespace_nowrap()
                                                         .overflow_hidden()
@@ -1367,8 +1596,8 @@ impl App {
                                                 self.result
                                                     .as_deref()
                                                     .unwrap_or("自有代码虚拟化率: — · 载荷体积: —"),
-                                                MUTED,
-                                                PANEL_2,
+                                                muted(),
+                                                panel_2(),
                                             )),
                                     )
                                     .child(
@@ -1384,9 +1613,9 @@ impl App {
                                                     .py(px(11.))
                                                     .rounded(px(8.))
                                                     .bg(rgb(if has_apk && !running {
-                                                        BLUE
+                                                        blue()
                                                     } else {
-                                                        0x2a3c5c
+                                                        disabled_blue()
                                                     }))
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(
@@ -1396,10 +1625,10 @@ impl App {
                                                     ))
                                                     .text_size(px(14.))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(if has_apk {
-                                                        TEXT
+                                                    .text_color(rgb(if has_apk && !running {
+                                                        on_blue()
                                                     } else {
-                                                        MUTED
+                                                        muted()
                                                     }))
                                                     .child(if running { "加固中…" } else { "开始加固" }),
                                             )
@@ -1410,12 +1639,12 @@ impl App {
                                                     .py(px(11.))
                                                     .rounded(px(8.))
                                                     .border_1()
-                                                    .border_color(rgb(BORDER))
+                                                    .border_color(rgb(border()))
                                                     .text_size(px(14.))
                                                     .text_color(rgb(if running {
-                                                        TEXT
+                                                        text()
                                                     } else {
-                                                        FAINT
+                                                        faint()
                                                     }))
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|app, _, _, cx| {
@@ -1429,9 +1658,9 @@ impl App {
                                                     .py(px(11.))
                                                     .rounded(px(8.))
                                                     .border_1()
-                                                    .border_color(rgb(BORDER))
+                                                    .border_color(rgb(border()))
                                                     .text_size(px(14.))
-                                                    .text_color(rgb(FAINT))
+                                                    .text_color(rgb(faint()))
                                                     .child(if self.result.is_some() {
                                                         "报告见上方摘要"
                                                     } else {
@@ -1464,7 +1693,7 @@ impl App {
                     .flex_1()
                     .min_w_0()
                     .text_size(px(13.))
-                    .text_color(rgb(if disabled { FAINT } else { 0xd6e0ee }))
+                    .text_color(rgb(if disabled { faint() } else { soft_text() }))
                     .child(label),
             )
             .when(disabled, |d| {
@@ -1474,9 +1703,9 @@ impl App {
                         .py(px(3.))
                         .rounded(px(5.))
                         .border_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(border()))
                         .text_size(px(11.))
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(faint()))
                         .child("规划中"),
                 )
             });
@@ -1496,7 +1725,25 @@ impl App {
     }
 
     fn settings(&self, cx: &mut Context<Self>) -> Div {
-        let themes = ["深色模式 ✓", "浅色模式", "跟随系统"];
+        let themes = ["深色模式", "浅色模式", "跟随系统"];
+        let draft = &self.settings_draft;
+        let bridge_state = if draft.bridge_dex.as_ref().is_some_and(|p| p.is_file()) {
+            ("已指定", green())
+        } else if draft.auto_detect_dist && probe_bridge_dex(draft).is_some() {
+            ("已探测到", green())
+        } else {
+            ("未就绪", yellow())
+        };
+        let native_state = if draft.native_lib_dir.as_ref().is_some_and(|p| p.is_dir()) {
+            ("已指定", green())
+        } else if draft.auto_detect_dist && !probe_native_libraries(draft).is_empty() {
+            ("已探测到", green())
+        } else {
+            ("未就绪", yellow())
+        };
+        let ndk = std::env::var("ANDROID_NDK_HOME")
+            .ok()
+            .filter(|v| !v.is_empty());
         div()
             .flex_1()
             .min_w_0()
@@ -1524,30 +1771,67 @@ impl App {
                             .child(
                                 div()
                                     .text_size(px(13.))
-                                    .text_color(rgb(MUTED))
-                                    .child("配置主机工具链路径、全局加固策略与系统首选项"),
+                                    .text_color(rgb(muted()))
+                                    .child("新建任务默认值与界面偏好；口令不落盘"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(if self.settings_dirty() {
+                                        yellow()
+                                    } else {
+                                        faint()
+                                    }))
+                                    .child(match &self.settings_status {
+                                        Some(status) => status.clone(),
+                                        None if self.settings_dirty() => {
+                                            "有未保存改动，离开页面将确认".to_string()
+                                        }
+                                        None => format!(
+                                            "设置文件: {}",
+                                            settings::settings_path()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| "无法确定配置目录".into())
+                                        ),
+                                    }),
                             ),
                     )
                     .child(
                         div()
+                            .id("settings-restore")
                             .px(px(16.))
                             .py(px(10.))
                             .rounded(px(8.))
                             .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(PANEL_2))
+                            .border_color(rgb(border()))
+                            .bg(rgb(panel_2()))
                             .text_size(px(13.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(selected())))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.settings_draft = GuiSettings::default();
+                                app.settings_status =
+                                    Some("已恢复为内置默认，点击保存设置生效".into());
+                                cx.notify();
+                            }))
                             .child("恢复默认"),
                     )
                     .child(div().w(px(10.)))
                     .child(
                         div()
+                            .id("settings-save")
                             .px(px(18.))
                             .py(px(10.))
                             .rounded(px(8.))
-                            .bg(rgb(BLUE))
+                            .bg(rgb(blue()))
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(on_blue()))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(blue_bright())))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.save_settings(cx);
+                            }))
                             .child("保存设置"),
                     ),
             )
@@ -1582,25 +1866,47 @@ impl App {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child("工具链与运行时路径"),
                                             )
-                                            .child(badge("重新检测", MUTED, PANEL_2)),
+                                            .child(badge("重新检测", muted(), panel_2())),
+                                    )
+                                    .child(
+                                        self.path_row(
+                                            cx,
+                                            "bridge",
+                                            "桥接 DEX (vmp-bridge.dex)",
+                                            &draft
+                                                .bridge_dex
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| {
+                                                    "未指定（随包 dist/ 自动探测）".into()
+                                                }),
+                                            bridge_state.0,
+                                            bridge_state.1,
+                                        ),
+                                    )
+                                    .child(
+                                        self.path_row(
+                                            cx,
+                                            "native",
+                                            "native 库目录",
+                                            &draft
+                                                .native_lib_dir
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| {
+                                                    "未指定（随包 dist/native 自动探测）".into()
+                                                }),
+                                            native_state.0,
+                                            native_state.1,
+                                        ),
                                     )
                                     .child(self.path_row(
-                                        "桥接 DEX (vmp-bridge.dex)",
-                                        "随包分发 / 自动探测",
-                                        "待检测",
-                                        MUTED,
-                                    ))
-                                    .child(self.path_row(
-                                        "native 库目录",
-                                        "arm64-v8a / armeabi-v7a / x86_64",
-                                        "待检测",
-                                        MUTED,
-                                    ))
-                                    .child(self.path_row(
+                                        cx,
+                                        "ndk",
                                         "ANDROID_NDK_HOME",
-                                        "未配置 (仅重编 native 时需要)",
-                                        "可选",
-                                        FAINT,
+                                        ndk.as_deref().unwrap_or("未配置 (仅重编 native 时需要)"),
+                                        if ndk.is_some() { "已配置" } else { "可选" },
+                                        if ndk.is_some() { green() } else { faint() },
                                     ))
                                     .child(
                                         div()
@@ -1613,11 +1919,14 @@ impl App {
                                                     .id("set-detect")
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|app, _, _, cx| {
-                                                        app.auto_detect_dist =
-                                                            !app.auto_detect_dist;
+                                                        app.settings_draft.auto_detect_dist =
+                                                            !app.settings_draft.auto_detect_dist;
                                                         cx.notify();
                                                     }))
-                                                    .child(toggle(self.auto_detect_dist, false)),
+                                                    .child(toggle(
+                                                        self.settings_draft.auto_detect_dist,
+                                                        false,
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -1640,49 +1949,44 @@ impl App {
                                     .child(
                                         div()
                                             .text_size(px(13.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(muted()))
                                             .child("默认加固范围 (--scope)"),
                                     )
-                                    .child(
-                                        div().flex().flex_row().gap(px(10.)).children(
-                                            ["core (推荐) ✓", "app", "all"]
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(i, t)| {
-                                                    let sel = i == self.scope;
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "set-scope-{i}"
-                                                        )))
-                                                        .flex_1()
-                                                        .h(px(40.))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .rounded(px(8.))
-                                                        .border_1()
-                                                        .border_color(rgb(if sel {
-                                                            BLUE_BRIGHT
-                                                        } else {
-                                                            BORDER
-                                                        }))
-                                                        .when(sel, |d| d.bg(rgb(SELECTED)))
-                                                        .text_size(px(13.))
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |app, _, _, cx| {
-                                                                app.scope = i;
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(t)
-                                                }),
+                                    .child(div().flex().flex_row().gap(px(10.)).children(
+                                        ["core (推荐)", "app", "all"].into_iter().enumerate().map(
+                                            |(i, t)| {
+                                                let sel = i == self.settings_draft.default_scope;
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "set-scope-{i}"
+                                                    )))
+                                                    .flex_1()
+                                                    .h(px(40.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(8.))
+                                                    .border_1()
+                                                    .border_color(rgb(if sel {
+                                                        blue_bright()
+                                                    } else {
+                                                        border()
+                                                    }))
+                                                    .when(sel, |d| d.bg(rgb(selected())))
+                                                    .text_size(px(13.))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                                        app.settings_draft.default_scope = i;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(t)
+                                            },
                                         ),
-                                    )
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(13.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(muted()))
                                             .child("默认配置文件 (--config)"),
                                     )
                                     .child(
@@ -1691,17 +1995,43 @@ impl App {
                                             .flex_row()
                                             .gap(px(10.))
                                             .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(field("./shield-config.yaml")),
+                                                div().flex_1().min_w_0().child(field(
+                                                    &draft
+                                                        .default_config
+                                                        .as_ref()
+                                                        .map(|p| p.display().to_string())
+                                                        .unwrap_or_else(|| {
+                                                            "未指定（控制台可挂载项目 YAML）".into()
+                                                        }),
+                                                )),
                                             )
-                                            .child(badge("浏览", TEXT, PANEL_2)),
+                                            .child(
+                                                div()
+                                                    .id("pick-default-config")
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|app, _, _, cx| {
+                                                        app.pick_settings_path("config", cx)
+                                                    }))
+                                                    .child(badge("浏览", text(), panel_2())),
+                                            )
+                                            .when(draft.default_config.is_some(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("clear-default-config")
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|app, _, _, cx| {
+                                                            app.settings_draft.default_config =
+                                                                None;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(badge("清除", muted(), panel_2())),
+                                                )
+                                            }),
                                     )
                                     .child(self.setting_toggle(
                                         cx,
                                         "set-dex",
-                                        self.dex_encrypt,
+                                        self.settings_draft.default_dex_encrypt,
                                         "默认开启 DEX 整包加密 (--dex-encrypt)",
                                     ))
                                     .child(
@@ -1740,12 +2070,12 @@ impl App {
                                     .child(
                                         div()
                                             .text_size(px(13.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(muted()))
                                             .child("界面主题 (Theme)"),
                                     )
                                     .child(div().flex().flex_row().gap(px(10.)).children(
                                         themes.into_iter().enumerate().map(|(i, t)| {
-                                            let sel = i == self.theme;
+                                            let sel = i == self.settings_draft.theme;
                                             div()
                                                 .id(SharedString::from(format!("theme-{i}")))
                                                 .flex_1()
@@ -1756,15 +2086,15 @@ impl App {
                                                 .rounded(px(8.))
                                                 .border_1()
                                                 .border_color(rgb(if sel {
-                                                    BLUE_BRIGHT
+                                                    blue_bright()
                                                 } else {
-                                                    BORDER
+                                                    border()
                                                 }))
-                                                .when(sel, |d| d.bg(rgb(SELECTED)))
+                                                .when(sel, |d| d.bg(rgb(selected())))
                                                 .text_size(px(13.))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                                    app.theme = i;
+                                                    app.settings_draft.theme = i;
                                                     cx.notify();
                                                 }))
                                                 .child(t)
@@ -1773,14 +2103,14 @@ impl App {
                                     .child(
                                         div()
                                             .text_size(px(13.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(muted()))
                                             .child("界面语言 (Language)"),
                                     )
                                     .child(field("简体中文"))
                                     .child(self.setting_toggle(
                                         cx,
                                         "set-confirm",
-                                        self.confirm_before_run,
+                                        self.settings_draft.confirm_before_run,
                                         "执行加固前汇总确认",
                                     )),
                             )
@@ -1798,27 +2128,27 @@ impl App {
                                     .child(
                                         div()
                                             .text_size(px(13.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(muted()))
                                             .child("输出文件命名规则"),
                                     )
                                     .child(field("<输入>-protected.apk"))
                                     .child(self.setting_toggle(
                                         cx,
                                         "set-export",
-                                        self.auto_export_report,
+                                        self.settings_draft.auto_export_report,
                                         "加固完成自动导出 report.json 与 vmp-mapping.txt",
                                     ))
                                     .child(
                                         div()
                                             .text_size(px(13.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(muted()))
                                             .child("控制台日志级别 (Log Level)"),
                                     )
                                     .child(field("INFO"))
                                     .child(self.setting_toggle(
                                         cx,
                                         "set-strict",
-                                        self.strict_verify,
+                                        self.settings_draft.strict_verify,
                                         "严格校验生成产物与防二次加固",
                                     )),
                             ),
@@ -1826,22 +2156,55 @@ impl App {
             )
     }
 
-    fn path_row(&self, label: &str, value: &str, state: &str, color: u32) -> Div {
+    fn path_row(
+        &self,
+        cx: &mut Context<Self>,
+        kind: &'static str,
+        label: &str,
+        value: &str,
+        state: &str,
+        color: u32,
+    ) -> Div {
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .child(div().flex_1().min_w_0().child(field(value)));
+        if kind != "ndk" {
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("pick-{kind}")))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _, _, cx| app.pick_settings_path(kind, cx)))
+                    .child(badge("浏览", text(), panel_2())),
+            );
+            let has_value = match kind {
+                "bridge" => self.settings_draft.bridge_dex.is_some(),
+                _ => self.settings_draft.native_lib_dir.is_some(),
+            };
+            if has_value {
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("clear-{kind}")))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            match kind {
+                                "bridge" => app.settings_draft.bridge_dex = None,
+                                _ => app.settings_draft.native_lib_dir = None,
+                            }
+                            cx.notify();
+                        }))
+                        .child(badge("清除", muted(), panel_2())),
+                );
+            }
+        }
         div()
             .flex()
             .flex_col()
             .gap(px(7.))
             .child(div().text_size(px(13.)).child(label.to_string()))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(div().flex_1().min_w_0().child(field(value)))
-                    .child(badge("浏览", TEXT, PANEL_2))
-                    .child(badge(state, color, PANEL_2)),
-            )
+            .child(row.child(badge(state, color, panel_2())))
     }
 
     fn setting_toggle(
@@ -1860,10 +2223,21 @@ impl App {
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
                 match id {
-                    "set-dex" => app.dex_encrypt = !app.dex_encrypt,
-                    "set-confirm" => app.confirm_before_run = !app.confirm_before_run,
-                    "set-export" => app.auto_export_report = !app.auto_export_report,
-                    "set-strict" => app.strict_verify = !app.strict_verify,
+                    "set-dex" => {
+                        app.settings_draft.default_dex_encrypt =
+                            !app.settings_draft.default_dex_encrypt
+                    }
+                    "set-confirm" => {
+                        app.settings_draft.confirm_before_run =
+                            !app.settings_draft.confirm_before_run
+                    }
+                    "set-export" => {
+                        app.settings_draft.auto_export_report =
+                            !app.settings_draft.auto_export_report
+                    }
+                    "set-strict" => {
+                        app.settings_draft.strict_verify = !app.settings_draft.strict_verify
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -1873,8 +2247,110 @@ impl App {
     }
 }
 
+impl App {
+    /// 三选一拦截弹窗（设置未保存改动离开页面）。
+    fn leave_settings_modal(&self, cx: &mut Context<Self>) -> Div {
+        let button = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .px(px(16.))
+                .py(px(9.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(border()))
+                .when(primary, |d| d.bg(rgb(blue())).text_color(rgb(on_blue())))
+                .when(!primary, |d| d.bg(rgb(panel_2())))
+                .text_size(px(13.))
+                .cursor_pointer()
+                .child(label)
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000099))
+            .child(
+                card()
+                    .w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("设置有未保存改动"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(muted()))
+                            .child("保存后离开，或放弃本次改动；取消则留在设置页继续编辑。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(10.))
+                            .child(button("leave-cancel", "取消", false).on_click(cx.listener(
+                                |app, _, _, cx| {
+                                    app.pending_leave_settings = false;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(button("leave-discard", "放弃改动", false).on_click(
+                                cx.listener(|app, _, _, cx| {
+                                    app.settings_draft = app.settings.clone();
+                                    app.pending_leave_settings = false;
+                                    app.page = Page::Console;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                button("leave-save", "保存并离开", true).on_click(cx.listener(
+                                    |app, _, _, cx| {
+                                        if app.save_settings(cx) {
+                                            app.pending_leave_settings = false;
+                                            app.page = Page::Console;
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+    }
+}
+
 impl Render for App {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 设置页预览草稿主题，其余页面用已保存主题；跟随系统读窗口外观。
+        let theme = if self.page == Page::Settings {
+            self.settings_draft.theme
+        } else {
+            self.settings.theme
+        };
+        let light = match theme {
+            1 => true,
+            2 => window.appearance() == WindowAppearance::Light,
+            _ => false,
+        };
+        LIGHT.store(light, Ordering::Relaxed);
+        if self.applied_light != Some(light) {
+            self.applied_light = Some(light);
+            Theme::change(
+                if light {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                },
+                Some(window),
+                cx,
+            );
+        }
         let menus = [
             "文件 (File)",
             "配置 (Config)",
@@ -1884,11 +2360,12 @@ impl Render for App {
             "帮助 (Help)",
         ];
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(bg()))
+            .text_color(rgb(text()))
             .child(
                 div()
                     .h(px(38.))
@@ -1899,10 +2376,10 @@ impl Render for App {
                     .gap(px(22.))
                     .px(px(16.))
                     .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(SIDEBAR))
+                    .border_color(rgb(border()))
+                    .bg(rgb(sidebar()))
                     .text_size(px(13.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(muted()))
                     .children(menus.into_iter().map(|m| div().child(m))),
             )
             .child(
@@ -1917,6 +2394,9 @@ impl Render for App {
                         Page::Settings => self.settings(cx),
                     }),
             )
+            .when(self.pending_leave_settings, |d| {
+                d.child(self.leave_settings_modal(cx))
+            })
     }
 }
 
