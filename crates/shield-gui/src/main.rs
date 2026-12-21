@@ -172,6 +172,33 @@ struct App {
     diagnostics: Vec<(u8, String)>,
     /// 查看报告解析出的三桶摘要行。
     report_lines: Vec<String>,
+    /// 后台耗时操作（解析/检查/枚举）进行中标签；Some 时相关按钮禁用，
+    /// UI 线程不做文件解析，导航/滚动/主题切换不受阻塞。
+    busy: Option<&'static str>,
+    busy_gen: u64,
+}
+
+/// 后台线程完成事件：耗时操作在后台执行，结果回 UI 线程应用。
+enum BgResult {
+    Yaml {
+        path: PathBuf,
+        result: Result<Config, String>,
+    },
+    Mapping {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
+    ApkPicked {
+        path: PathBuf,
+        size: u64,
+        auto_mapping: Option<PathBuf>,
+    },
+    Aliases(Result<Vec<String>, String>),
+    Diagnostics(Vec<(u8, String)>),
+    Report {
+        lines: Vec<String>,
+        log: (bool, String),
+    },
 }
 
 impl App {
@@ -270,11 +297,128 @@ impl App {
             applied_light: None,
             diagnostics: Vec::new(),
             report_lines: Vec::new(),
+            busy: None,
+            busy_gen: 0,
         }
     }
 
     fn settings_dirty(&self) -> bool {
         self.settings_draft != self.settings
+    }
+
+    /// 耗时操作统一走后台线程 + 40ms 节流回收结果（同流水线事件模式）。
+    /// 已有后台操作时拒绝新操作（返回 false），避免结果乱序覆盖。
+    fn run_bg(
+        &mut self,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> BgResult + Send + 'static,
+    ) -> bool {
+        if self.busy.is_some() {
+            self.log(true, format!("{}，请等当前操作完成", self.busy.unwrap()));
+            cx.notify();
+            return false;
+        }
+        self.busy_gen += 1;
+        let gen = self.busy_gen;
+        self.busy = Some(label);
+        cx.notify();
+        let (tx, rx) = mpsc::channel::<BgResult>();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            match rx.try_recv() {
+                Ok(result) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.busy_gen == gen {
+                            app.busy = None;
+                            app.apply_bg(result);
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.busy_gen == gen {
+                            app.busy = None;
+                            app.log(true, "后台操作异常结束".into());
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+        true
+    }
+
+    fn apply_bg(&mut self, result: BgResult) {
+        match result {
+            BgResult::Yaml { path, result } => self.apply_yaml_result(path, result),
+            BgResult::Mapping { path, result } => match result {
+                Ok(()) => {
+                    self.log(false, format!("已挂载 R8 mapping: {}", file_name(&path)));
+                    self.r8_mapping_path = Some(path);
+                }
+                Err(e) => self.log(true, format!("R8 mapping 解析失败，未挂载: {e}")),
+            },
+            BgResult::ApkPicked {
+                path,
+                size,
+                auto_mapping,
+            } => {
+                if let Some(candidate) = auto_mapping {
+                    if self.r8_mapping_path.is_none() {
+                        self.log(
+                            false,
+                            format!("已自动关联 R8 mapping: {}", candidate.display()),
+                        );
+                        self.r8_mapping_path = Some(settings::absolutize(&candidate));
+                    }
+                }
+                self.apk = Some((path, size));
+                self.run_state = RunState::Idle;
+                self.current_step = None;
+                self.result = None;
+            }
+            BgResult::Aliases(result) => match result {
+                Ok(aliases) if aliases.is_empty() => {
+                    self.aliases = aliases;
+                    self.alias_status = Some("密钥库中没有私钥条目".into());
+                }
+                Ok(aliases) => {
+                    self.alias_status = Some(format!("{} 个私钥别名，点击填入", aliases.len()));
+                    self.aliases = aliases;
+                }
+                Err(e) => {
+                    self.aliases.clear();
+                    self.alias_status = Some(format!("枚举失败: {e}"));
+                }
+            },
+            BgResult::Diagnostics(d) => {
+                let errors = d.iter().filter(|(sev, _)| *sev == 2).count();
+                let warnings = d.iter().filter(|(sev, _)| *sev == 1).count();
+                self.log(
+                    errors > 0,
+                    format!(
+                        "配置检查完成: {errors} 错误 · {warnings} 警告 · {} 通过",
+                        d.len() - errors - warnings
+                    ),
+                );
+                self.diagnostics = d;
+            }
+            BgResult::Report { lines, log } => {
+                self.report_lines = lines;
+                self.log(log.0, log.1);
+            }
+        }
     }
 
     fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -358,33 +502,27 @@ impl App {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
-                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    // 文件信息与自动关联 mapping 的解析都走后台，不堵 UI。
                     let _ = this.update(cx, |app, cx| {
-                        if app.settings.auto_r8_mapping && app.r8_mapping_path.is_none() {
-                            if let Some(dir) = path.parent() {
-                                for candidate in
+                        let auto = app.settings.auto_r8_mapping && app.r8_mapping_path.is_none();
+                        let picked = path.clone();
+                        app.run_bg("加载 APK 信息中…", cx, move || {
+                            let size = std::fs::metadata(&picked).map(|m| m.len()).unwrap_or(0);
+                            let auto_mapping = if auto {
+                                picked.parent().and_then(|dir| {
                                     [dir.join("mapping.txt"), dir.join("../mapping.txt")]
-                                {
-                                    if candidate.is_file() && load_r8_mapping(&candidate).is_ok() {
-                                        app.log(
-                                            false,
-                                            format!(
-                                                "已自动关联 R8 mapping: {}",
-                                                candidate.display()
-                                            ),
-                                        );
-                                        app.r8_mapping_path =
-                                            Some(settings::absolutize(&candidate));
-                                        break;
-                                    }
-                                }
+                                        .into_iter()
+                                        .find(|c| c.is_file() && load_r8_mapping(c).is_ok())
+                                })
+                            } else {
+                                None
+                            };
+                            BgResult::ApkPicked {
+                                path: picked,
+                                size,
+                                auto_mapping,
                             }
-                        }
-                        app.apk = Some((path, size));
-                        app.run_state = RunState::Idle;
-                        app.current_step = None;
-                        app.result = None;
-                        cx.notify();
+                        });
                     });
                 }
             }
@@ -403,8 +541,10 @@ impl App {
                 if let Some(path) = paths.into_iter().next() {
                     let path = settings::absolutize(&path);
                     let _ = this.update(cx, |app, cx| {
-                        app.apply_yaml(path);
-                        cx.notify();
+                        app.run_bg("解析项目 YAML 中…", cx, move || BgResult::Yaml {
+                            result: load_yaml_config(&path),
+                            path,
+                        });
                     });
                 }
             }
@@ -412,10 +552,10 @@ impl App {
         .detach();
     }
 
-    /// 挂载 YAML：解析并同步控制台 scope/VMP/DEX 显示，
+    /// 应用后台解析好的 YAML：同步控制台 scope/VMP/DEX 显示，
     /// 当次覆盖标记清零（之后手动改动才覆盖 YAML）。
-    fn apply_yaml(&mut self, path: PathBuf) {
-        match load_yaml_config(&path) {
+    fn apply_yaml_result(&mut self, path: PathBuf, result: Result<Config, String>) {
+        match result {
             Ok(config) => {
                 if let Some(scope) = config.scope {
                     self.scope = match scope {
@@ -473,19 +613,12 @@ impl App {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
                     let path = settings::absolutize(&path);
+                    // 大 mapping 解析在后台线程，UI 保持可交互。
                     let _ = this.update(cx, |app, cx| {
-                        match load_r8_mapping(&path) {
-                            Ok(_) => {
-                                app.log(false, format!("已挂载 R8 mapping: {}", file_name(&path)))
-                            }
-                            Err(e) => {
-                                app.log(true, format!("R8 mapping 解析失败，未挂载: {e}"));
-                                cx.notify();
-                                return;
-                            }
-                        }
-                        app.r8_mapping_path = Some(path);
-                        cx.notify();
+                        app.run_bg("解析 R8 mapping 中…", cx, move || BgResult::Mapping {
+                            result: load_r8_mapping(&path).map(|_| ()),
+                            path,
+                        });
                     });
                 }
             }
@@ -537,24 +670,14 @@ impl App {
             cx.notify();
             return;
         }
-        let result = list_keystore_aliases(&keystore, &ks_pass, &key_pass);
-        ks_pass.fill(0);
-        key_pass.fill(0);
-        match result {
-            Ok(aliases) if aliases.is_empty() => {
-                self.aliases = aliases;
-                self.alias_status = Some("密钥库中没有私钥条目".into());
-            }
-            Ok(aliases) => {
-                self.alias_status = Some(format!("{} 个私钥别名，点击填入", aliases.len()));
-                self.aliases = aliases;
-            }
-            Err(e) => {
-                self.aliases.clear();
-                self.alias_status = Some(format!("枚举失败: {e}"));
-            }
-        }
-        cx.notify();
+        self.alias_status = Some("枚举别名中…".into());
+        // 密钥库解密枚举走后台；口令副本在后台用后清零，不落盘不进日志。
+        self.run_bg("枚举别名中…", cx, move || {
+            let result = list_keystore_aliases(&keystore, &ks_pass, &key_pass);
+            ks_pass.fill(0);
+            key_pass.fill(0);
+            BgResult::Aliases(result)
+        });
     }
 
     /// 生效配置：内置默认 < 全局默认 < 项目 YAML < 控制台当次覆盖。
@@ -620,98 +743,33 @@ impl App {
         .detach();
     }
 
-    /// 配置检查：只校验输入与探测结果，不执行加固、不读口令。
+    /// 配置检查：快照输入后在后台校验与探测，不执行加固、不读口令。
     fn check_config(&mut self, cx: &mut Context<Self>) {
-        let mut d: Vec<(u8, String)> = Vec::new();
-        match &self.apk {
-            Some((path, size)) if path.is_file() => d.push((
-                0,
-                format!(
-                    "APK 已选择: {} ({:.1} MB)",
-                    file_name(path),
-                    *size as f64 / 1_048_576.0
-                ),
-            )),
-            Some((path, _)) => d.push((2, format!("APK 文件不存在: {}", path.display()))),
-            None => d.push((2, "未选择 APK".into())),
-        }
-        match (&self.config_yaml, &self.yaml_config) {
-            (Some(path), Some(_)) => {
-                d.push((0, format!("项目 YAML 已挂载并解析: {}", file_name(path))))
-            }
-            (Some(path), None) => d.push((2, format!("项目 YAML 解析失败: {}", file_name(path)))),
-            (None, _) => d.push((1, "未挂载项目 YAML，按全局默认 + 控制台选择生效".into())),
-        }
-        match &self.r8_mapping_path {
-            Some(path) if path.is_file() => match load_r8_mapping(path) {
-                Ok(_) => d.push((0, format!("R8 mapping 可解析: {}", file_name(path)))),
-                Err(e) => d.push((2, format!("R8 mapping 解析失败: {e}"))),
-            },
-            Some(path) => d.push((2, format!("R8 mapping 不存在: {}", path.display()))),
-            None => d.push((1, "未挂载 R8 mapping，混淆类名按包名前缀规则匹配".into())),
-        }
-        if self.scope == 2 {
-            let empty = self
+        let snapshot = CheckSnapshot {
+            apk: self.apk.clone(),
+            config_yaml: self.config_yaml.clone(),
+            yaml_parsed: self.yaml_config.is_some(),
+            yaml_include_empty: self
                 .yaml_config
                 .as_ref()
                 .map(|c| c.rules.include.is_empty())
-                .unwrap_or(true);
-            if empty {
-                d.push((1, "scope=all 且 include 规则为空，将选中整包方法".into()));
-            } else {
-                d.push((0, "scope=all 已配置 include 规则".into()));
-            }
-        }
-        if self.sign_mode == 0 {
-            match &self.keystore {
-                Some(path) if path.is_file() => {
-                    d.push((0, format!("签名密钥库已选择: {}", file_name(path))))
-                }
-                Some(path) => d.push((2, format!("密钥库不存在: {}", path.display()))),
-                None => d.push((2, "未选择签名密钥库（JKS / PKCS#12）".into())),
-            }
-        } else {
-            match (&self.pem_cert, &self.pem_key) {
-                (Some(c), Some(k)) if c.is_file() && k.is_file() => {
-                    d.push((0, "PEM 证书与私钥已选择".into()))
-                }
-                _ => d.push((2, "PEM 签名需要同时选择证书与私钥文件".into())),
-            }
-        }
-        if self.dex_encrypt {
-            if probe_bridge_dex(&self.settings).is_none() {
-                d.push((2, "DEX 加密已开但未探测到桥接 DEX".into()));
-            } else {
-                d.push((0, "桥接 DEX 已探测到".into()));
-            }
-            if probe_native_libraries(&self.settings).is_empty() {
-                d.push((2, "DEX 加密已开但未探测到 native 库".into()));
-            } else {
-                d.push((0, "native 库已探测到".into()));
-            }
-        } else {
-            d.push((
-                0,
-                "DEX 加密关（默认），未被虚拟化覆盖的方法仍为明文 dex".into(),
-            ));
-        }
-        if !self.vmp {
-            d.push((1, "VMP 已关，本次仅做 DEX 加密/重打包/签名".into()));
-        }
-        let errors = d.iter().filter(|(sev, _)| *sev == 2).count();
-        let warnings = d.iter().filter(|(sev, _)| *sev == 1).count();
-        self.log(
-            errors > 0,
-            format!(
-                "配置检查完成: {errors} 错误 · {warnings} 警告 · {} 通过",
-                d.len() - errors - warnings
-            ),
-        );
-        self.diagnostics = d;
-        cx.notify();
+                .unwrap_or(true),
+            r8_mapping_path: self.r8_mapping_path.clone(),
+            scope: self.scope,
+            sign_mode: self.sign_mode,
+            keystore: self.keystore.clone(),
+            pem_cert: self.pem_cert.clone(),
+            pem_key: self.pem_key.clone(),
+            dex_encrypt: self.dex_encrypt,
+            vmp: self.vmp,
+            settings: self.settings.clone(),
+        };
+        self.run_bg("配置检查中…", cx, move || {
+            BgResult::Diagnostics(compute_diagnostics(&snapshot))
+        });
     }
 
-    /// 查看报告：读取输出目录旁的 report.json，展示三桶摘要。
+    /// 查看报告：后台读取输出目录旁的 report.json，展示三桶摘要。
     fn view_report(&mut self, cx: &mut Context<Self>) {
         let candidates: Vec<PathBuf> = [
             self.output_path
@@ -724,24 +782,25 @@ impl App {
         .into_iter()
         .flatten()
         .collect();
-        let found = candidates.iter().find(|p| p.is_file());
-        match found {
-            Some(path) => match std::fs::read_to_string(path) {
-                Ok(text) => {
-                    self.report_lines = summarize_report_json(&text);
-                    self.log(false, format!("已读取报告: {}", path.display()));
-                }
-                Err(e) => {
-                    self.report_lines = vec![format!("报告读取失败: {e}")];
-                    self.log(true, format!("报告读取失败: {e}"));
-                }
-            },
-            None => {
-                self.report_lines = vec!["未找到 report.json：先完成一次加固并开启自动导出".into()];
-                self.log(true, "未找到 report.json".into());
+        self.run_bg("读取报告中…", cx, move || {
+            let found = candidates.iter().find(|p| p.is_file());
+            match found {
+                Some(path) => match std::fs::read_to_string(path) {
+                    Ok(text) => BgResult::Report {
+                        lines: summarize_report_json(&text),
+                        log: (false, format!("已读取报告: {}", path.display())),
+                    },
+                    Err(e) => BgResult::Report {
+                        lines: vec![format!("报告读取失败: {e}")],
+                        log: (true, format!("报告读取失败: {e}")),
+                    },
+                },
+                None => BgResult::Report {
+                    lines: vec!["未找到 report.json：先完成一次加固并开启自动导出".into()],
+                    log: (true, "未找到 report.json".into()),
+                },
             }
-        }
-        cx.notify();
+        });
     }
 
     fn log(&mut self, warn: bool, message: String) {
@@ -753,6 +812,11 @@ impl App {
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.run_state, RunState::Running | RunState::Cancelling) {
+            return;
+        }
+        if let Some(label) = self.busy {
+            self.log(true, format!("{label}，请等当前操作完成再开始加固"));
+            cx.notify();
             return;
         }
         let Some((input, _)) = self.apk.clone() else {
@@ -1181,6 +1245,98 @@ fn default_output(input: &std::path::Path) -> PathBuf {
     input.with_file_name(format!("{stem}-protected.apk"))
 }
 
+/// 配置检查输入快照（后台线程用，避免借用 UI 状态）。
+struct CheckSnapshot {
+    apk: Option<(PathBuf, u64)>,
+    config_yaml: Option<PathBuf>,
+    yaml_parsed: bool,
+    yaml_include_empty: bool,
+    r8_mapping_path: Option<PathBuf>,
+    scope: usize,
+    sign_mode: usize,
+    keystore: Option<PathBuf>,
+    pem_cert: Option<PathBuf>,
+    pem_key: Option<PathBuf>,
+    dex_encrypt: bool,
+    vmp: bool,
+    settings: GuiSettings,
+}
+
+/// 配置检查诊断（后台执行）：mapping 解析与桥接/native 探测
+/// 只做存在性检查，不整读文件内容。
+fn compute_diagnostics(snap: &CheckSnapshot) -> Vec<(u8, String)> {
+    let mut d: Vec<(u8, String)> = Vec::new();
+    match &snap.apk {
+        Some((path, size)) if path.is_file() => d.push((
+            0,
+            format!(
+                "APK 已选择: {} ({:.1} MB)",
+                file_name(path),
+                *size as f64 / 1_048_576.0
+            ),
+        )),
+        Some((path, _)) => d.push((2, format!("APK 文件不存在: {}", path.display()))),
+        None => d.push((2, "未选择 APK".into())),
+    }
+    match (&snap.config_yaml, snap.yaml_parsed) {
+        (Some(path), true) => d.push((0, format!("项目 YAML 已挂载并解析: {}", file_name(path)))),
+        (Some(path), false) => d.push((2, format!("项目 YAML 解析失败: {}", file_name(path)))),
+        (None, _) => d.push((1, "未挂载项目 YAML，按全局默认 + 控制台选择生效".into())),
+    }
+    match &snap.r8_mapping_path {
+        Some(path) if path.is_file() => match load_r8_mapping(path) {
+            Ok(_) => d.push((0, format!("R8 mapping 可解析: {}", file_name(path)))),
+            Err(e) => d.push((2, format!("R8 mapping 解析失败: {e}"))),
+        },
+        Some(path) => d.push((2, format!("R8 mapping 不存在: {}", path.display()))),
+        None => d.push((1, "未挂载 R8 mapping，混淆类名按包名前缀规则匹配".into())),
+    }
+    if snap.scope == 2 {
+        if snap.yaml_include_empty {
+            d.push((1, "scope=all 且 include 规则为空，将选中整包方法".into()));
+        } else {
+            d.push((0, "scope=all 已配置 include 规则".into()));
+        }
+    }
+    if snap.sign_mode == 0 {
+        match &snap.keystore {
+            Some(path) if path.is_file() => {
+                d.push((0, format!("签名密钥库已选择: {}", file_name(path))))
+            }
+            Some(path) => d.push((2, format!("密钥库不存在: {}", path.display()))),
+            None => d.push((2, "未选择签名密钥库（JKS / PKCS#12）".into())),
+        }
+    } else {
+        match (&snap.pem_cert, &snap.pem_key) {
+            (Some(c), Some(k)) if c.is_file() && k.is_file() => {
+                d.push((0, "PEM 证书与私钥已选择".into()))
+            }
+            _ => d.push((2, "PEM 签名需要同时选择证书与私钥文件".into())),
+        }
+    }
+    if snap.dex_encrypt {
+        if probe_bridge_dex_exists(&snap.settings) {
+            d.push((0, "桥接 DEX 已探测到".into()));
+        } else {
+            d.push((2, "DEX 加密已开但未探测到桥接 DEX".into()));
+        }
+        if probe_native_libraries_exist(&snap.settings) {
+            d.push((0, "native 库已探测到".into()));
+        } else {
+            d.push((2, "DEX 加密已开但未探测到 native 库".into()));
+        }
+    } else {
+        d.push((
+            0,
+            "DEX 加密关（默认），未被虚拟化覆盖的方法仍为明文 dex".into(),
+        ));
+    }
+    if !snap.vmp {
+        d.push((1, "VMP 已关，本次仅做 DEX 加密/重打包/签名".into()));
+    }
+    d
+}
+
 fn load_signing(
     keystore: &std::path::Path,
     ks_pass: &mut [u8],
@@ -1287,12 +1443,13 @@ fn probe_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
+fn probe_bridge_dex_path(settings: &GuiSettings) -> Option<PathBuf> {
     if let Some(path) = &settings.bridge_dex {
-        return std::fs::read(path).ok();
+        return path.is_file().then(|| path.clone());
     }
     if let Ok(path) = std::env::var("SHIELD_BRIDGE_DEX") {
-        return std::fs::read(path).ok();
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
     }
     if !settings.auto_detect_dist {
         return None;
@@ -1301,11 +1458,19 @@ fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
         .iter()
         .map(|d| d.join("dist/bridge/vmp-bridge.dex"))
         .find(|p| p.is_file())
-        .and_then(|p| std::fs::read(p).ok())
 }
 
-fn probe_native_libraries(settings: &GuiSettings) -> Vec<(String, Vec<u8>)> {
-    let dir = settings
+/// 只查存在性（渲染/诊断用，不整读文件，避免每帧 IO）。
+fn probe_bridge_dex_exists(settings: &GuiSettings) -> bool {
+    probe_bridge_dex_path(settings).is_some()
+}
+
+fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
+    probe_bridge_dex_path(settings).and_then(|p| std::fs::read(p).ok())
+}
+
+fn probe_native_dir(settings: &GuiSettings) -> Option<PathBuf> {
+    settings
         .native_lib_dir
         .clone()
         .filter(|p| p.is_dir())
@@ -1324,8 +1489,25 @@ fn probe_native_libraries(settings: &GuiSettings) -> Vec<(String, Vec<u8>)> {
             } else {
                 None
             }
-        });
-    let Some(dir) = dir else {
+        })
+}
+
+/// 只查存在性（渲染/诊断用，不整读 .so）。
+fn probe_native_libraries_exist(settings: &GuiSettings) -> bool {
+    let Some(dir) = probe_native_dir(settings) else {
+        return false;
+    };
+    std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().join("libshield.so").is_file())
+        })
+        .unwrap_or(false)
+}
+
+fn probe_native_libraries(settings: &GuiSettings) -> Vec<(String, Vec<u8>)> {
+    let Some(dir) = probe_native_dir(settings) else {
         return Vec::new();
     };
     let mut libraries = Vec::new();
@@ -1640,7 +1822,11 @@ impl App {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(selected())))
                             .on_click(cx.listener(|app, _, _, cx| app.list_aliases(cx)))
-                            .child("列出别名"),
+                            .child(if self.busy.is_some() {
+                                "处理中…"
+                            } else {
+                                "列出别名"
+                            }),
                     ),
             )
             .child(
@@ -1760,7 +1946,15 @@ impl App {
                                     .id("pick-yaml")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|app, _, _, cx| app.pick_config_yaml(cx)))
-                                    .child(badge("挂载", text(), panel_2())),
+                                    .child(badge(
+                                        if self.busy.is_some() {
+                                            "处理中…"
+                                        } else {
+                                            "挂载"
+                                        },
+                                        text(),
+                                        panel_2(),
+                                    )),
                             )
                             .when(self.config_yaml.is_some(), |d| {
                                 d.child(
@@ -1786,7 +1980,15 @@ impl App {
                                     .id("pick-mapping")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|app, _, _, cx| app.pick_r8_mapping(cx)))
-                                    .child(badge("挂载", text(), panel_2())),
+                                    .child(badge(
+                                        if self.busy.is_some() {
+                                            "处理中…"
+                                        } else {
+                                            "挂载"
+                                        },
+                                        text(),
+                                        panel_2(),
+                                    )),
                             )
                             .when(self.r8_mapping_path.is_some(), |d| {
                                 d.child(
@@ -2122,7 +2324,7 @@ impl App {
                                             .on_click(cx.listener(|app, _, _, cx| {
                                                 app.check_config(cx)
                                             }))
-                                            .child("配置检查"),
+                                            .child(if self.busy.is_some() { "检查中…" } else { "配置检查" }),
                                     ),
                             )
                             .child(
@@ -2573,7 +2775,7 @@ impl App {
                                                     .on_click(cx.listener(|app, _, _, cx| {
                                                         app.view_report(cx)
                                                     }))
-                                                    .child("查看报告"),
+                                                    .child(if self.busy.is_some() { "读取中…" } else { "查看报告" }),
                                             ),
                                     ),
                             ),
@@ -2644,14 +2846,14 @@ impl App {
         let draft = &self.settings_draft;
         let bridge_state = if draft.bridge_dex.as_ref().is_some_and(|p| p.is_file()) {
             ("已指定", green())
-        } else if draft.auto_detect_dist && probe_bridge_dex(draft).is_some() {
+        } else if draft.auto_detect_dist && probe_bridge_dex_exists(draft) {
             ("已探测到", green())
         } else {
             ("未就绪", yellow())
         };
         let native_state = if draft.native_lib_dir.as_ref().is_some_and(|p| p.is_dir()) {
             ("已指定", green())
-        } else if draft.auto_detect_dist && !probe_native_libraries(draft).is_empty() {
+        } else if draft.auto_detect_dist && probe_native_libraries_exist(draft) {
             ("已探测到", green())
         } else {
             ("未就绪", yellow())
