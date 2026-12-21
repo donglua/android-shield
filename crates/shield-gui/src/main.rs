@@ -1696,7 +1696,7 @@ impl App {
                                         });
                                         cx.notify();
                                     }))
-                                    .child(badge(&alias, text(), selected()))
+                                    .child(badge(alias, text(), selected()))
                             })),
                     )
                 },
