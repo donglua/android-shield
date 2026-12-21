@@ -168,6 +168,10 @@ struct App {
     /// 「执行前汇总确认」已展示、等待再次点击开始。
     confirm_pending: bool,
     applied_light: Option<bool>,
+    /// 配置检查诊断：(0 通过 / 1 警告 / 2 错误, 文案)。
+    diagnostics: Vec<(u8, String)>,
+    /// 查看报告解析出的三桶摘要行。
+    report_lines: Vec<String>,
 }
 
 impl App {
@@ -264,6 +268,8 @@ impl App {
             pending_leave_settings: false,
             confirm_pending: false,
             applied_light: None,
+            diagnostics: Vec::new(),
+            report_lines: Vec::new(),
         }
     }
 
@@ -612,6 +618,130 @@ impl App {
             }
         })
         .detach();
+    }
+
+    /// 配置检查：只校验输入与探测结果，不执行加固、不读口令。
+    fn check_config(&mut self, cx: &mut Context<Self>) {
+        let mut d: Vec<(u8, String)> = Vec::new();
+        match &self.apk {
+            Some((path, size)) if path.is_file() => d.push((
+                0,
+                format!(
+                    "APK 已选择: {} ({:.1} MB)",
+                    file_name(path),
+                    *size as f64 / 1_048_576.0
+                ),
+            )),
+            Some((path, _)) => d.push((2, format!("APK 文件不存在: {}", path.display()))),
+            None => d.push((2, "未选择 APK".into())),
+        }
+        match (&self.config_yaml, &self.yaml_config) {
+            (Some(path), Some(_)) => {
+                d.push((0, format!("项目 YAML 已挂载并解析: {}", file_name(path))))
+            }
+            (Some(path), None) => d.push((2, format!("项目 YAML 解析失败: {}", file_name(path)))),
+            (None, _) => d.push((1, "未挂载项目 YAML，按全局默认 + 控制台选择生效".into())),
+        }
+        match &self.r8_mapping_path {
+            Some(path) if path.is_file() => match load_r8_mapping(path) {
+                Ok(_) => d.push((0, format!("R8 mapping 可解析: {}", file_name(path)))),
+                Err(e) => d.push((2, format!("R8 mapping 解析失败: {e}"))),
+            },
+            Some(path) => d.push((2, format!("R8 mapping 不存在: {}", path.display()))),
+            None => d.push((1, "未挂载 R8 mapping，混淆类名按包名前缀规则匹配".into())),
+        }
+        if self.scope == 2 {
+            let empty = self
+                .yaml_config
+                .as_ref()
+                .map(|c| c.rules.include.is_empty())
+                .unwrap_or(true);
+            if empty {
+                d.push((1, "scope=all 且 include 规则为空，将选中整包方法".into()));
+            } else {
+                d.push((0, "scope=all 已配置 include 规则".into()));
+            }
+        }
+        if self.sign_mode == 0 {
+            match &self.keystore {
+                Some(path) if path.is_file() => {
+                    d.push((0, format!("签名密钥库已选择: {}", file_name(path))))
+                }
+                Some(path) => d.push((2, format!("密钥库不存在: {}", path.display()))),
+                None => d.push((2, "未选择签名密钥库（JKS / PKCS#12）".into())),
+            }
+        } else {
+            match (&self.pem_cert, &self.pem_key) {
+                (Some(c), Some(k)) if c.is_file() && k.is_file() => {
+                    d.push((0, "PEM 证书与私钥已选择".into()))
+                }
+                _ => d.push((2, "PEM 签名需要同时选择证书与私钥文件".into())),
+            }
+        }
+        if self.dex_encrypt {
+            if probe_bridge_dex(&self.settings).is_none() {
+                d.push((2, "DEX 加密已开但未探测到桥接 DEX".into()));
+            } else {
+                d.push((0, "桥接 DEX 已探测到".into()));
+            }
+            if probe_native_libraries(&self.settings).is_empty() {
+                d.push((2, "DEX 加密已开但未探测到 native 库".into()));
+            } else {
+                d.push((0, "native 库已探测到".into()));
+            }
+        } else {
+            d.push((
+                0,
+                "DEX 加密关（默认），未被虚拟化覆盖的方法仍为明文 dex".into(),
+            ));
+        }
+        if !self.vmp {
+            d.push((1, "VMP 已关，本次仅做 DEX 加密/重打包/签名".into()));
+        }
+        let errors = d.iter().filter(|(sev, _)| *sev == 2).count();
+        let warnings = d.iter().filter(|(sev, _)| *sev == 1).count();
+        self.log(
+            errors > 0,
+            format!(
+                "配置检查完成: {errors} 错误 · {warnings} 警告 · {} 通过",
+                d.len() - errors - warnings
+            ),
+        );
+        self.diagnostics = d;
+        cx.notify();
+    }
+
+    /// 查看报告：读取输出目录旁的 report.json，展示三桶摘要。
+    fn view_report(&mut self, cx: &mut Context<Self>) {
+        let candidates: Vec<PathBuf> = [
+            self.output_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.join("report.json"))),
+            self.apk
+                .as_ref()
+                .and_then(|(p, _)| p.parent().map(|d| d.join("report.json"))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let found = candidates.iter().find(|p| p.is_file());
+        match found {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    self.report_lines = summarize_report_json(&text);
+                    self.log(false, format!("已读取报告: {}", path.display()));
+                }
+                Err(e) => {
+                    self.report_lines = vec![format!("报告读取失败: {e}")];
+                    self.log(true, format!("报告读取失败: {e}"));
+                }
+            },
+            None => {
+                self.report_lines = vec!["未找到 report.json：先完成一次加固并开启自动导出".into()];
+                self.log(true, "未找到 report.json".into());
+            }
+        }
+        cx.notify();
     }
 
     fn log(&mut self, warn: bool, message: String) {
@@ -998,6 +1128,43 @@ fn ring(fraction: f32) -> AnyElement {
 enum GuiEvent {
     Pipeline(PipelineEvent),
     Done(Result<String, String>),
+}
+
+/// 从 report.json 提取三桶口径摘要（框架 / 自有虚拟化 / 自有明文）。
+/// 只取 coverage 段的计数字段，不依赖完整 JSON 解析。
+fn summarize_report_json(text: &str) -> Vec<String> {
+    fn num(text: &str, key: &str) -> Option<f64> {
+        let pat = format!("\"{key}\"");
+        let start = text.find(&pat)? + pat.len();
+        let rest = text[start..].trim_start_matches([' ', ':', '\t']);
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    }
+    let total = num(text, "total_methods");
+    let framework = num(text, "framework_methods");
+    let own = num(text, "own_methods");
+    let own_virt = num(text, "own_virtualized_methods");
+    let own_plain = num(text, "own_plaintext_methods");
+    let own_extracted = num(text, "own_extracted_methods");
+    let pct = num(text, "own_virtualized_percent_of_own");
+    match (total, framework, own, own_virt, own_plain) {
+        (Some(t), Some(f), Some(o), Some(v), Some(pl)) => vec![
+            format!("总方法 {t:.0} · 框架桶 {f:.0} · 自有 {o:.0}"),
+            format!(
+                "自有虚拟化 {v:.0}（{:.1}%）· 自有仅 DEX 加密 {:.0} · 自有明文 {pl:.0}",
+                pct.unwrap_or(0.0),
+                own_extracted.unwrap_or(0.0)
+            ),
+            if pl == 0.0 {
+                "自有明文为 0".into()
+            } else {
+                "自有仍有明文方法，效果看自有明文剩多少".into()
+            },
+        ],
+        _ => vec!["report.json 缺少 coverage 三桶字段，无法摘要".into()],
+    }
 }
 
 fn file_name(path: &std::path::Path) -> String {
@@ -1942,13 +2109,19 @@ impl App {
                                     )
                                     .child(
                                         div()
+                                            .id("check-config")
                                             .px(px(14.))
                                             .py(px(8.))
                                             .rounded(px(7.))
                                             .border_1()
                                             .border_color(rgb(border()))
+                                            .bg(rgb(panel_2()))
                                             .text_size(px(13.))
-                                            .text_color(rgb(faint()))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(selected())))
+                                            .on_click(cx.listener(|app, _, _, cx| {
+                                                app.check_config(cx)
+                                            }))
                                             .child("配置检查"),
                                     ),
                             )
@@ -2019,6 +2192,64 @@ impl App {
                                     ))
                                     .child(self.mount_rows(cx)),
                             )
+                            .when(!self.diagnostics.is_empty(), |d| {
+                                d.child(
+                                    card()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("配置检查诊断"),
+                                        )
+                                        .children(self.diagnostics.iter().map(|(sev, msg)| {
+                                            let (tag, color) = match sev {
+                                                2 => ("错误", 0xe5534b),
+                                                1 => ("警告", yellow()),
+                                                _ => ("通过", green()),
+                                            };
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(8.))
+                                                .text_size(px(12.))
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(color))
+                                                        .child(tag),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_color(rgb(soft_text()))
+                                                        .child(msg.clone()),
+                                                )
+                                        })),
+                                )
+                            })
+                            .when(!self.report_lines.is_empty(), |d| {
+                                d.child(
+                                    card()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("报告摘要（三桶口径）"),
+                                        )
+                                        .children(self.report_lines.iter().map(|line| {
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(soft_text()))
+                                                .child(line.clone())
+                                        })),
+                                )
+                            })
                             .child(
                                 card()
                                     .flex()
@@ -2330,18 +2561,19 @@ impl App {
                                             )
                                             .child(
                                                 div()
+                                                    .id("view-report")
                                                     .px(px(16.))
                                                     .py(px(11.))
                                                     .rounded(px(8.))
                                                     .border_1()
                                                     .border_color(rgb(border()))
                                                     .text_size(px(14.))
-                                                    .text_color(rgb(faint()))
-                                                    .child(if self.result.is_some() {
-                                                        "报告见上方摘要"
-                                                    } else {
-                                                        "查看报告"
-                                                    }),
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(rgb(selected())))
+                                                    .on_click(cx.listener(|app, _, _, cx| {
+                                                        app.view_report(cx)
+                                                    }))
+                                                    .child("查看报告"),
                                             ),
                                     ),
                             ),
@@ -3095,4 +3327,17 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::summarize_report_json;
+
+    #[test]
+    fn three_bucket_summary() {
+        let text = r#"{"coverage":{"total_methods":100,"framework_methods":20,"own_methods":80,"own_virtualized_methods":40,"own_extracted_methods":40,"own_plaintext_methods":0,"own_virtualized_percent_of_own":50.0}}"#;
+        let lines = summarize_report_json(text);
+        assert!(lines[0].contains("框架桶 20"));
+        assert!(lines[2].contains("自有明文为 0"));
+    }
 }
