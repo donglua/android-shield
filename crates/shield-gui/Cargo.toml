@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 shield-runner = { path = "../shield-runner" }
 gpui-kit = "~1.0"
+shield-apk = { path = "../shield-apk" }

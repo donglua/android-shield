@@ -6370,6 +6370,7 @@ name = "shield-gui"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "shield-apk",
  "shield-runner",
 ]
 
