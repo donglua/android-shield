@@ -171,6 +171,40 @@ fn toggle_off() -> u32 {
 fn rgba_pick(color: u32, alpha: u32) -> gpui_kit::Rgba {
     rgba((color << 8) | alpha)
 }
+
+/// MD3 state layer：把 overlay 按 alpha 混入底色（hover 8% / focus·pressed 10%）。
+/// 纯 u32 sRGB 混合，不假设 Hsla 字段公开。
+fn state_layer(base: u32, overlay: u32, alpha: f32) -> u32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let mix = |shift: u32| {
+        let b = ((base >> shift) & 0xff) as f32;
+        let o = ((overlay >> shift) & 0xff) as f32;
+        (b + (o - b) * a).round() as u32
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// WCAG 相对亮度与对比度（token 配对回归用，见 md3_tests）。
+#[cfg(test)]
+fn relative_luminance(color: u32) -> f32 {
+    let lin = |shift: u32| {
+        let v = ((color >> shift) & 0xff) as f32 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(16) + 0.7152 * lin(8) + 0.0722 * lin(0)
+}
+
+#[cfg(test)]
+fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (x, y) = (relative_luminance(a), relative_luminance(b));
+    let (hi, lo) = if x >= y { (x, y) } else { (y, x) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 fn knob_disabled() -> u32 {
     pick(0x8d92a0, 0x737885)
 } // outline
@@ -228,6 +262,8 @@ struct App {
     run_state: RunState,
     current_step: Option<usize>,
     logs: Vec<(bool, String)>,
+    /// 日志过滤：false=全部，true=仅警告（runner 事件只分 INFO/WARN 两级）。
+    log_warn_only: bool,
     cancel: Option<CancelToken>,
     started: Option<Instant>,
     result: Option<String>,
@@ -417,6 +453,7 @@ impl App {
             run_state: RunState::Idle,
             current_step: None,
             logs,
+            log_warn_only: false,
             cancel: None,
             started: None,
             result: None,
@@ -2055,7 +2092,8 @@ impl App {
                     .rounded_full()
                     .when(active, |d| d.bg(rgb(selected())))
                     .when(!active, |d| {
-                        d.cursor_pointer().hover(|s| s.bg(rgb(panel_2())))
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(rgb(state_layer(panel(), text(), 0.08))))
                     })
                     .child(icon(
                         icon_name,
@@ -3304,6 +3342,62 @@ impl App {
                                     )
                                     .child(
                                         div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id("log-filter-all")
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|app, _, _, cx| {
+                                                        app.log_warn_only = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(badge(
+                                                        &format!("全部 {}", self.logs.len()),
+                                                        if self.log_warn_only {
+                                                            muted()
+                                                        } else {
+                                                            on_secondary_container()
+                                                        },
+                                                        if self.log_warn_only {
+                                                            panel_2()
+                                                        } else {
+                                                            selected()
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("log-filter-warn")
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|app, _, _, cx| {
+                                                        app.log_warn_only = true;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(badge(
+                                                        &format!(
+                                                            "警告 {}",
+                                                            self.logs
+                                                                .iter()
+                                                                .filter(|(w, _)| *w)
+                                                                .count()
+                                                        ),
+                                                        if self.log_warn_only {
+                                                            on_secondary_container()
+                                                        } else {
+                                                            yellow()
+                                                        },
+                                                        if self.log_warn_only {
+                                                            selected()
+                                                        } else {
+                                                            panel_2()
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
                                             .flex_1()
                                             .min_h_0()
                                             .rounded(px(8.))
@@ -3315,7 +3409,7 @@ impl App {
                                             .flex_col()
                                             .gap(px(5.))
                                             .text_size(px(12.))
-                                            .children(self.logs.iter().rev().take(8).rev().map(
+                                            .children({ let visible: Vec<_> = self.logs.iter().filter(|(w, _)| !self.log_warn_only || *w).collect(); let start = visible.len().saturating_sub(8); visible[start..].iter().copied().map(
                                                 |(warn, message)| {
                                                     div()
                                                         .text_color(rgb(if *warn {
@@ -3330,7 +3424,7 @@ impl App {
                                                             if *warn { "WARN" } else { "INFO" }
                                                         ))
                                                 },
-                                            )),
+                                            ).collect::<Vec<_>>() }),
                                     )
                                     .child(
                                         div()
@@ -4191,6 +4285,51 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod md3_tests {
+    use super::{contrast_ratio, state_layer};
+
+    #[test]
+    fn wcag_aa_contrast_both_themes() {
+        // (前景, 背景) 深/浅成对：正文与语义色须 >= 4.5:1。
+        let pairs = [
+            (0xe2e5ee, 0x101318),
+            (0x191c22, 0xf8f9fc),
+            (0x002e6b, 0xadc6ff),
+            (0xffffff, 0x1b5fd1),
+            (0xc3c7d5, 0x181c23),
+            (0x434854, 0xf2f4f9),
+            (0xf7bd56, 0x0b0e13),
+            (0x8a5300, 0xffffff),
+            (0xd8e2ff, 0x1e3350),
+            (0x001a43, 0xd8e2ff),
+            (0xd7e2f9, 0x3c475b),
+            (0x101c2d, 0xd7e2f9),
+            (0xffb4ab, 0x0b0e13),
+            (0xba1a1a, 0xffffff),
+            (0x7fda9e, 0x181c23),
+            (0x176b3a, 0xf2f4f9),
+        ];
+        for (fg, bg) in pairs {
+            assert!(
+                contrast_ratio(fg, bg) >= 4.5,
+                "{fg:06x} on {bg:06x} = {:.2}",
+                contrast_ratio(fg, bg)
+            );
+        }
+    }
+
+    #[test]
+    fn state_layer_blends_monotonically() {
+        let base = 0x181c23;
+        let hover = state_layer(base, 0xe2e5ee, 0.08);
+        let pressed = state_layer(base, 0xe2e5ee, 0.10);
+        assert_eq!(state_layer(base, 0xe2e5ee, 0.0), base);
+        assert_eq!(state_layer(base, 0xe2e5ee, 1.0), 0xe2e5ee);
+        assert!(hover > base && pressed > hover);
+    }
 }
 
 #[cfg(test)]
