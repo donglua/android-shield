@@ -9,3 +9,4 @@ shield-runner = { path = "../shield-runner" }
 gpui-kit = "~1.0"
 shield-apk = { path = "../shield-apk" }
 dirs = "6"
+shield-dex = { path = "../shield-dex" }

@@ -133,7 +133,21 @@ struct App {
     vmp: bool,
     dex_encrypt: bool,
     apk: Option<(PathBuf, u64)>,
+    /// 挂载的项目 YAML 与其解析结果（优先级第 3 层）。
+    config_yaml: Option<PathBuf>,
+    yaml_config: Option<Config>,
+    /// 控制台当次覆盖标记（优先级第 4 层）：手动改过才覆盖 YAML。
+    scope_touched: bool,
+    vmp_touched: bool,
+    dex_touched: bool,
+    r8_mapping_path: Option<PathBuf>,
+    /// 0 密钥库（JKS/PKCS#12） 1 PEM 证书+私钥。
+    sign_mode: usize,
     keystore: Option<PathBuf>,
+    pem_cert: Option<PathBuf>,
+    pem_key: Option<PathBuf>,
+    aliases: Vec<String>,
+    alias_status: Option<String>,
     alias_input: Entity<InputState>,
     ks_pass_input: Entity<InputState>,
     key_pass_input: Entity<InputState>,
@@ -183,17 +197,57 @@ impl App {
             _ => {}
         }
         let mut logs = vec![(false, "等待任务开始".into())];
+        // 全局默认 YAML 作为新建任务的项目配置挂载（可清除/更换）。
+        let (config_yaml, yaml_config) = match &settings.default_config {
+            Some(path) if path.is_file() => match load_yaml_config(path) {
+                Ok(config) => {
+                    logs.push((false, format!("已挂载默认项目 YAML: {}", file_name(path))));
+                    (Some(path.clone()), Some(config))
+                }
+                Err(e) => {
+                    logs.push((true, format!("默认项目 YAML 解析失败: {e}")));
+                    (Some(path.clone()), None)
+                }
+            },
+            _ => (None, None),
+        };
+        let (init_scope, init_vmp, init_dex) = match &yaml_config {
+            Some(config) => (
+                config
+                    .scope
+                    .map(|scope| match scope {
+                        Scope::Core => 0,
+                        Scope::App => 1,
+                        Scope::All => 2,
+                    })
+                    .unwrap_or(settings.default_scope),
+                config.vmp_enabled,
+                config.dex_encrypt_enabled,
+            ),
+            None => (settings.default_scope, true, settings.default_dex_encrypt),
+        };
         if let Some(error) = settings_error {
             logs.push((true, error));
         }
         Self {
             page,
             // 控制台初始值来自全局设置（新建任务默认值）。
-            scope: settings.default_scope,
-            vmp: true,
-            dex_encrypt: settings.default_dex_encrypt,
+            scope: init_scope,
+            vmp: init_vmp,
+            dex_encrypt: init_dex,
             apk: None,
+            config_yaml,
+            yaml_config,
+            scope_touched: false,
+            vmp_touched: false,
+            dex_touched: false,
+            r8_mapping_path: None,
+            sign_mode: 0,
             keystore: None,
+            pem_cert: None,
+            pem_key: None,
+            aliases: Vec::new(),
+            alias_status: None,
             alias_input,
             ks_pass_input,
             key_pass_input,
@@ -237,10 +291,11 @@ impl App {
             &mut self.settings_draft.default_config,
             &mut self.settings_draft.bridge_dex,
             &mut self.settings_draft.native_lib_dir,
-        ] {
-            if let Some(p) = path {
-                *p = settings::absolutize(p);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *path = settings::absolutize(path);
         }
         match self.settings_draft.save() {
             Ok(path) => {
@@ -299,6 +354,26 @@ impl App {
                 if let Some(path) = paths.into_iter().next() {
                     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     let _ = this.update(cx, |app, cx| {
+                        if app.settings.auto_r8_mapping && app.r8_mapping_path.is_none() {
+                            if let Some(dir) = path.parent() {
+                                for candidate in
+                                    [dir.join("mapping.txt"), dir.join("../mapping.txt")]
+                                {
+                                    if candidate.is_file() && load_r8_mapping(&candidate).is_ok() {
+                                        app.log(
+                                            false,
+                                            format!(
+                                                "已自动关联 R8 mapping: {}",
+                                                candidate.display()
+                                            ),
+                                        );
+                                        app.r8_mapping_path =
+                                            Some(settings::absolutize(&candidate));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         app.apk = Some((path, size));
                         app.run_state = RunState::Idle;
                         app.current_step = None;
@@ -310,6 +385,213 @@ impl App {
         })
         .detach();
     }
+    fn pick_config_yaml(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("选择项目配置（shield-config.yaml）")),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let path = settings::absolutize(&path);
+                    let _ = this.update(cx, |app, cx| {
+                        app.apply_yaml(path);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 挂载 YAML：解析并同步控制台 scope/VMP/DEX 显示，
+    /// 当次覆盖标记清零（之后手动改动才覆盖 YAML）。
+    fn apply_yaml(&mut self, path: PathBuf) {
+        match load_yaml_config(&path) {
+            Ok(config) => {
+                if let Some(scope) = config.scope {
+                    self.scope = match scope {
+                        Scope::Core => 0,
+                        Scope::App => 1,
+                        Scope::All => 2,
+                    };
+                }
+                self.vmp = config.vmp_enabled;
+                self.dex_encrypt = config.dex_encrypt_enabled;
+                self.scope_touched = false;
+                self.vmp_touched = false;
+                self.dex_touched = false;
+                self.log(
+                    false,
+                    format!(
+                        "已挂载项目 YAML: {}（include {} · exclude {} · annotations {}）",
+                        file_name(&path),
+                        config.rules.include.len(),
+                        config.rules.exclude.len(),
+                        config.rules.annotations.len(),
+                    ),
+                );
+                self.yaml_config = Some(config);
+                self.config_yaml = Some(path);
+            }
+            Err(e) => {
+                self.log(true, format!("项目 YAML 解析失败，未挂载: {e}"));
+            }
+        }
+        self.confirm_pending = false;
+    }
+
+    fn clear_yaml(&mut self, cx: &mut Context<Self>) {
+        self.config_yaml = None;
+        self.yaml_config = None;
+        self.scope = self.settings.default_scope;
+        self.vmp = true;
+        self.dex_encrypt = self.settings.default_dex_encrypt;
+        self.scope_touched = false;
+        self.vmp_touched = false;
+        self.dex_touched = false;
+        self.log(false, "已清除项目 YAML，回到全局默认".into());
+        cx.notify();
+    }
+
+    fn pick_r8_mapping(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("选择 R8 mapping.txt")),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let path = settings::absolutize(&path);
+                    let _ = this.update(cx, |app, cx| {
+                        match load_r8_mapping(&path) {
+                            Ok(_) => {
+                                app.log(false, format!("已挂载 R8 mapping: {}", file_name(&path)))
+                            }
+                            Err(e) => {
+                                app.log(true, format!("R8 mapping 解析失败，未挂载: {e}"));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        app.r8_mapping_path = Some(path);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn pick_pem(&mut self, cert: bool, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from(if cert {
+                "选择 PEM 证书（CERTIFICATE）"
+            } else {
+                "选择 PEM 私钥（PRIVATE KEY）"
+            })),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let path = settings::absolutize(&path);
+                    let _ = this.update(cx, |app, cx| {
+                        if cert {
+                            app.pem_cert = Some(path);
+                        } else {
+                            app.pem_key = Some(path);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 用当前输入的密钥库口令枚举 alias。口令副本用后清零，
+    /// 输入框保留（掩码）以便随后开始加固时取走清空。
+    fn list_aliases(&mut self, cx: &mut Context<Self>) {
+        let Some(keystore) = self.keystore.clone() else {
+            self.alias_status = Some("先选择密钥库".into());
+            cx.notify();
+            return;
+        };
+        let mut ks_pass = self.ks_pass_input.read(cx).value().as_bytes().to_vec();
+        let mut key_pass = self.key_pass_input.read(cx).value().as_bytes().to_vec();
+        if ks_pass.is_empty() {
+            self.alias_status = Some("先输入密钥库口令再列出别名".into());
+            cx.notify();
+            return;
+        }
+        let result = list_keystore_aliases(&keystore, &ks_pass, &key_pass);
+        ks_pass.fill(0);
+        key_pass.fill(0);
+        match result {
+            Ok(aliases) if aliases.is_empty() => {
+                self.aliases = aliases;
+                self.alias_status = Some("密钥库中没有私钥条目".into());
+            }
+            Ok(aliases) => {
+                self.alias_status = Some(format!("{} 个私钥别名，点击填入", aliases.len()));
+                self.aliases = aliases;
+            }
+            Err(e) => {
+                self.aliases.clear();
+                self.alias_status = Some(format!("枚举失败: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 生效配置：内置默认 < 全局默认 < 项目 YAML < 控制台当次覆盖。
+    fn effective_config(&self) -> Config {
+        let mut config = match &self.yaml_config {
+            Some(yaml) => yaml.clone(),
+            None => Config {
+                scope: Some([Scope::Core, Scope::App, Scope::All][self.scope]),
+                vmp_enabled: self.vmp,
+                dex_encrypt_enabled: self.dex_encrypt,
+                ..Config::default()
+            },
+        };
+        if self.yaml_config.is_some() {
+            if self.scope_touched {
+                config.scope = Some([Scope::Core, Scope::App, Scope::All][self.scope]);
+            }
+            if self.vmp_touched {
+                config.vmp_enabled = self.vmp;
+            }
+            if self.dex_touched {
+                config.dex_encrypt_enabled = self.dex_encrypt;
+            }
+        }
+        config
+    }
+
+    fn override_notes(&self) -> Vec<&'static str> {
+        let mut notes = Vec::new();
+        if self.yaml_config.is_some() {
+            if self.scope_touched {
+                notes.push("scope");
+            }
+            if self.vmp_touched {
+                notes.push("VMP");
+            }
+            if self.dex_touched {
+                notes.push("DEX加密");
+            }
+        }
+        notes
+    }
+
     fn pick_keystore(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -321,7 +603,9 @@ impl App {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |app, cx| {
-                        app.keystore = Some(path);
+                        app.keystore = Some(settings::absolutize(&path));
+                        app.aliases.clear();
+                        app.alias_status = None;
                         cx.notify();
                     });
                 }
@@ -346,20 +630,42 @@ impl App {
             cx.notify();
             return;
         };
-        let Some(keystore) = self.keystore.clone() else {
+        let keystore = self.keystore.clone();
+        let pem_cert = self.pem_cert.clone();
+        let pem_key = self.pem_key.clone();
+        if self.sign_mode == 0 && keystore.is_none() {
             self.log(true, "未选择签名密钥库（JKS / PKCS#12）".into());
             cx.notify();
             return;
-        };
+        }
+        if self.sign_mode == 1 && (pem_cert.is_none() || pem_key.is_none()) {
+            self.log(true, "PEM 签名需要同时选择证书与私钥文件".into());
+            cx.notify();
+            return;
+        }
+        let sign_mode = self.sign_mode;
         if self.settings.confirm_before_run && !self.confirm_pending {
             self.confirm_pending = true;
             self.log(
                 false,
                 format!(
-                    "运行前确认: scope={} VMP={} DEX加密={} 输出={}；再次点击开始加固执行",
+                    "运行前确认: scope={} VMP={} DEX加密={} YAML={} mapping={} 当次覆盖={} 输出={}；再次点击开始加固执行",
                     ["core", "app", "all"][self.scope],
                     if self.vmp { "开" } else { "关" },
                     if self.dex_encrypt { "开" } else { "关" },
+                    self.config_yaml
+                        .as_ref()
+                        .map(|p| file_name(p))
+                        .unwrap_or_else(|| "无".into()),
+                    self.r8_mapping_path
+                        .as_ref()
+                        .map(|p| file_name(p))
+                        .unwrap_or_else(|| "无".into()),
+                    if self.override_notes().is_empty() {
+                        "无".to_string()
+                    } else {
+                        self.override_notes().join("/")
+                    },
                     file_name(&default_output(&input)),
                 ),
             );
@@ -375,18 +681,14 @@ impl App {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.key_pass_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        if ks_pass.is_empty() {
+        if sign_mode == 0 && ks_pass.is_empty() {
             self.log(true, "密钥库口令为空".into());
             cx.notify();
             return;
         }
         let output = default_output(&input);
-        let config = Config {
-            scope: Some([Scope::Core, Scope::App, Scope::All][self.scope]),
-            vmp_enabled: self.vmp,
-            dex_encrypt_enabled: self.dex_encrypt,
-            ..Config::default()
-        };
+        let config = self.effective_config();
+        let r8_mapping_path = self.r8_mapping_path.clone();
         let auto_export = self.settings.auto_export_report;
         let strict_verify = self.settings.strict_verify;
         let run_settings = self.settings.clone();
@@ -406,7 +708,20 @@ impl App {
             let send = |event: GuiEvent| {
                 let _ = tx.send(event);
             };
-            let signing = load_signing(&keystore, &mut ks_pass, &mut key_pass, &alias);
+            let signing = if sign_mode == 1 {
+                load_signing_pem(
+                    pem_cert.as_deref().unwrap(),
+                    pem_key.as_deref().unwrap(),
+                    &key_pass,
+                )
+            } else {
+                load_signing(
+                    keystore.as_deref().unwrap(),
+                    &mut ks_pass,
+                    &mut key_pass,
+                    &alias,
+                )
+            };
             ks_pass.fill(0);
             key_pass.fill(0);
             let signing = match signing {
@@ -446,7 +761,16 @@ impl App {
                     None
                 },
                 config,
-                r8_mapping: None,
+                r8_mapping: match &r8_mapping_path {
+                    Some(path) => match load_r8_mapping(path) {
+                        Ok(mapping) => Some(mapping),
+                        Err(e) => {
+                            send(GuiEvent::Done(Err(format!("R8 mapping 解析失败: {e}"))));
+                            return;
+                        }
+                    },
+                    None => None,
+                },
                 bridge_dex,
                 native_libraries,
             };
@@ -572,7 +896,7 @@ fn card() -> Div {
         .border_1()
         .border_color(rgb(border()))
         .bg(rgb(panel()))
-        .p(px(16.))
+        .p(px(14.))
 }
 
 fn toggle(on: bool, disabled: bool) -> Div {
@@ -711,6 +1035,73 @@ fn load_signing(
         shield_apk::keystore::load_pkcs12(&bytes, ks_pass, key, alias)
     };
     result.map_err(|e| e.to_string())
+}
+
+fn load_yaml_config(path: &std::path::Path) -> Result<Config, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+    Config::parse(&text).map_err(|e| e.to_string())
+}
+
+fn load_r8_mapping(path: &std::path::Path) -> Result<shield_dex::rules::R8Mapping, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+    shield_dex::rules::R8Mapping::parse(&text).map_err(|e| e.to_string())
+}
+
+fn load_signing_pem(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+    key_pass: &[u8],
+) -> Result<shield_apk::keystore::SigningKey, String> {
+    let cert_pem = std::fs::read_to_string(cert)
+        .map_err(|e| format!("无法读取证书 {}: {e}", cert.display()))?;
+    let key_pem =
+        std::fs::read_to_string(key).map_err(|e| format!("无法读取私钥 {}: {e}", key.display()))?;
+    let password = if key_pass.is_empty() {
+        None
+    } else {
+        Some(key_pass)
+    };
+    shield_apk::keystore::load_pem_with_password(&cert_pem, &key_pem, password)
+        .map_err(|e| e.to_string())
+}
+
+/// 枚举密钥库私钥 alias（JKS 私钥条目 / PKCS#12 key bag
+/// friendlyName）。需要密钥库口令校验完整性；口令副本由
+/// 调用方清零，本函数不保存任何口令。
+fn list_keystore_aliases(
+    keystore: &std::path::Path,
+    ks_pass: &[u8],
+    key_pass: &[u8],
+) -> Result<Vec<String>, String> {
+    let bytes =
+        std::fs::read(keystore).map_err(|e| format!("无法读取 {}: {e}", keystore.display()))?;
+    let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
+    if is_jks {
+        let entries =
+            shield_apk::keystore::parse_jks(&bytes, ks_pass).map_err(|e| e.to_string())?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| match entry {
+                shield_apk::keystore::JksEntry::PrivateKey(private) => Some(private.alias.clone()),
+                shield_apk::keystore::JksEntry::TrustedCert(_) => None,
+            })
+            .collect())
+    } else {
+        let key = if key_pass.is_empty() {
+            None
+        } else {
+            Some(key_pass)
+        };
+        let contents =
+            shield_apk::pkcs12::parse_pkcs12(&bytes, ks_pass, key).map_err(|e| e.to_string())?;
+        Ok(contents
+            .key_bags
+            .into_iter()
+            .filter_map(|bag| bag.alias)
+            .collect())
+    }
 }
 
 fn probe_dirs() -> Vec<PathBuf> {
@@ -948,6 +1339,311 @@ impl App {
                     .text_color(rgb(faint()))
                     .child("运行环境: Rust + C++17")
                     .child("主机端不用 Java · 稳定优先"),
+            )
+    }
+
+    /// 签名材料区：密钥库模式（选择+alias 枚举+双口令）或
+    /// PEM 模式（证书+私钥+私钥口令）。
+    fn signing_body(&self, cx: &mut Context<Self>) -> Div {
+        if self.sign_mode == 1 {
+            let cert_label = match &self.pem_cert {
+                Some(path) => format!("证书: {}", file_name(path)),
+                None => "证书: 未选择（PEM CERTIFICATE）".to_string(),
+            };
+            let key_label = match &self.pem_key {
+                Some(path) => format!("私钥: {}", file_name(path)),
+                None => "私钥: 未选择（PEM PRIVATE KEY）".to_string(),
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().flex_1().min_w_0().child(field(&cert_label)))
+                                .child(
+                                    div()
+                                        .id("pick-pem-cert")
+                                        .cursor_pointer()
+                                        .on_click(
+                                            cx.listener(|app, _, _, cx| app.pick_pem(true, cx)),
+                                        )
+                                        .child(badge("选择", text(), panel_2())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().flex_1().min_w_0().child(field(&key_label)))
+                                .child(
+                                    div()
+                                        .id("pick-pem-key")
+                                        .cursor_pointer()
+                                        .on_click(
+                                            cx.listener(|app, _, _, cx| app.pick_pem(false, cx)),
+                                        )
+                                        .child(badge("选择", text(), panel_2())),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.key_pass_input)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(rgb(muted()))
+                                .child("私钥口令仅加密 PKCS#8 需要；未加密留空"),
+                        ),
+                );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .text_color(rgb(muted()))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(match &self.keystore {
+                                Some(path) => format!("签名库: {}", file_name(path)),
+                                None => "签名库: 未配置（JKS / PKCS#12）".into(),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("pick-keystore")
+                            .px(px(12.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(border()))
+                            .bg(rgb(panel_2()))
+                            .text_size(px(13.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(selected())))
+                            .on_click(cx.listener(|app, _, _, cx| app.pick_keystore(cx)))
+                            .child("选择密钥库"),
+                    )
+                    .child(
+                        div()
+                            .id("list-aliases")
+                            .px(px(12.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(border()))
+                            .text_size(px(13.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(selected())))
+                            .on_click(cx.listener(|app, _, _, cx| app.list_aliases(cx)))
+                            .child("列出别名"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.alias_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.ks_pass_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.key_pass_input)),
+                    ),
+            )
+            .when(
+                self.alias_status.is_some() || !self.aliases.is_empty(),
+                |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(self.alias_status.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(muted()))
+                                        .child(self.alias_status.clone().unwrap_or_default()),
+                                )
+                            })
+                            .children(self.aliases.iter().map(|alias| {
+                                let fill = alias.clone();
+                                div()
+                                    .id(SharedString::from(format!("alias-{alias}")))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.alias_input.update(cx, |state, cx| {
+                                            state.set_value(fill.clone(), window, cx)
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(badge(&alias, text(), selected()))
+                            })),
+                    )
+                },
+            )
+    }
+
+    /// YAML / R8 mapping 挂载行（scope 卡内）。
+    fn mount_rows(&self, cx: &mut Context<Self>) -> Div {
+        let yaml_label = match &self.config_yaml {
+            Some(path) => format!("项目 YAML: {}", file_name(path)),
+            None => "项目 YAML: 未挂载".to_string(),
+        };
+        let mapping_label = match &self.r8_mapping_path {
+            Some(path) => format!("R8 mapping: {}", file_name(path)),
+            None => "R8 mapping: 未挂载".to_string(),
+        };
+        let overrides = self.override_notes();
+        let note = match &self.yaml_config {
+            Some(config) => format!(
+                "YAML scope={} · include {} · exclude {} · annotations {}{}",
+                config
+                    .scope
+                    .map(|s| s.as_str())
+                    .unwrap_or("未指定(仅rules)"),
+                config.rules.include.len(),
+                config.rules.exclude.len(),
+                config.rules.annotations.len(),
+                if overrides.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · 当次覆盖: {}", overrides.join("/"))
+                },
+            ),
+            None => "未挂载 YAML 时按全局默认 + 控制台选择生效".to_string(),
+        };
+        let scope_all_empty = self.scope == 2
+            && self
+                .yaml_config
+                .as_ref()
+                .is_none_or(|c| c.rules.include.is_empty() && c.rules.annotations.is_empty());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(field(&yaml_label)))
+                            .child(
+                                div()
+                                    .id("pick-yaml")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|app, _, _, cx| app.pick_config_yaml(cx)))
+                                    .child(badge("挂载", text(), panel_2())),
+                            )
+                            .when(self.config_yaml.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .id("clear-yaml")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|app, _, _, cx| app.clear_yaml(cx)))
+                                        .child(badge("清除", muted(), panel_2())),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(field(&mapping_label)))
+                            .child(
+                                div()
+                                    .id("pick-mapping")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|app, _, _, cx| app.pick_r8_mapping(cx)))
+                                    .child(badge("挂载", text(), panel_2())),
+                            )
+                            .when(self.r8_mapping_path.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .id("clear-mapping")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.r8_mapping_path = None;
+                                            cx.notify();
+                                        }))
+                                        .child(badge("清除", muted(), panel_2())),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(if scope_all_empty { yellow() } else { muted() }))
+                    .child(if scope_all_empty {
+                        format!("{note} · scope=all 且规则为空 = 整包选中")
+                    } else {
+                        note
+                    }),
             )
     }
 
@@ -1290,6 +1986,8 @@ impl App {
                                                 .hover(|s| s.bg(rgb(panel_2())))
                                                 .on_click(cx.listener(move |app, _, _, cx| {
                                                     app.scope = i;
+                                                    app.scope_touched = true;
+                                                    app.confirm_pending = false;
                                                     cx.notify();
                                                 }))
                                                 .child(
@@ -1318,13 +2016,14 @@ impl App {
                                                         .child(s),
                                                 )
                                         }),
-                                    )),
+                                    ))
+                                    .child(self.mount_rows(cx)),
                             )
                             .child(
                                 card()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(13.))
+                                    .gap(px(10.))
                                     .child(
                                         div()
                                             .text_size(px(14.))
@@ -1367,75 +2066,52 @@ impl App {
                                     .gap(px(7.))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("签名与输出配置 (--keystore)"),
-                                    )
-                                    .child(
-                                        div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .gap(px(10.))
                                             .child(
                                                 div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_size(px(13.))
-                                                    .text_color(rgb(muted()))
-                                                    .whitespace_nowrap()
-                                                    .overflow_hidden()
-                                                    .child(match &self.keystore {
-                                                        Some(path) => format!(
-                                                            "签名库: {}",
-                                                            file_name(path)
-                                                        ),
-                                                        None => "签名库: 未配置（JKS / PKCS#12）"
-                                                            .into(),
+                                                    .text_size(px(14.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("签名与输出配置"),
+                                            )
+                                            .child(div().flex_1())
+                                            .children(
+                                                ["密钥库 JKS/P12", "PEM 证书+私钥"]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(i, label)| {
+                                                        let sel = i == self.sign_mode;
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "sign-mode-{i}"
+                                                            )))
+                                                            .px(px(10.))
+                                                            .py(px(5.))
+                                                            .rounded(px(6.))
+                                                            .border_1()
+                                                            .border_color(rgb(if sel {
+                                                                blue_bright()
+                                                            } else {
+                                                                border()
+                                                            }))
+                                                            .when(sel, |d| {
+                                                                d.bg(rgb(selected()))
+                                                            })
+                                                            .text_size(px(12.))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |app, _, _, cx| {
+                                                                    app.sign_mode = i;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(label)
                                                     }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("pick-keystore")
-                                                    .px(px(12.))
-                                                    .py(px(7.))
-                                                    .rounded(px(7.))
-                                                    .border_1()
-                                                    .border_color(rgb(border()))
-                                                    .bg(rgb(panel_2()))
-                                                    .text_size(px(13.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(selected())))
-                                                    .on_click(cx.listener(|app, _, _, cx| {
-                                                        app.pick_keystore(cx)
-                                                    }))
-                                                    .child("选择密钥库"),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(px(10.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(Input::new(&self.alias_input)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(Input::new(&self.ks_pass_input)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(Input::new(&self.key_pass_input)),
-                                            ),
-                                    )
+                                    .child(self.signing_body(cx))
                                     .child(
                                         div()
                                             .text_size(px(13.))
@@ -1714,10 +2390,17 @@ impl App {
                 .cursor_pointer()
                 .on_click(cx.listener(move |app, _, _, cx| {
                     match id {
-                        "vmp" => app.vmp = !app.vmp,
-                        "dex" => app.dex_encrypt = !app.dex_encrypt,
+                        "vmp" => {
+                            app.vmp = !app.vmp;
+                            app.vmp_touched = true;
+                        }
+                        "dex" => {
+                            app.dex_encrypt = !app.dex_encrypt;
+                            app.dex_touched = true;
+                        }
                         _ => {}
                     }
+                    app.confirm_pending = false;
                     cx.notify();
                 }));
         }
@@ -2034,19 +2717,12 @@ impl App {
                                         self.settings_draft.default_dex_encrypt,
                                         "默认开启 DEX 整包加密 (--dex-encrypt)",
                                     ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(12.))
-                                            .child(toggle(false, false))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.))
-                                                    .child("自动关联混淆映射 (--r8-mapping)"),
-                                            ),
-                                    ),
+                                    .child(self.setting_toggle(
+                                        cx,
+                                        "set-r8",
+                                        self.settings_draft.auto_r8_mapping,
+                                        "选 APK 后自动关联同目录 mapping.txt (--r8-mapping)",
+                                    )),
                             ),
                     )
                     .child(
@@ -2237,6 +2913,9 @@ impl App {
                     }
                     "set-strict" => {
                         app.settings_draft.strict_verify = !app.settings_draft.strict_verify
+                    }
+                    "set-r8" => {
+                        app.settings_draft.auto_r8_mapping = !app.settings_draft.auto_r8_mapping
                     }
                     _ => {}
                 }

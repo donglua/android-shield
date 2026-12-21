@@ -6372,6 +6372,7 @@ dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
  "shield-apk",
+ "shield-dex",
  "shield-runner",
 ]
 

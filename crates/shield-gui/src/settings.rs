@@ -22,6 +22,8 @@ pub struct GuiSettings {
     pub strict_verify: bool,
     /// 是否自动探测随包 `dist/` 预编译产物。
     pub auto_detect_dist: bool,
+    /// 选 APK 后自动关联同目录 `mapping.txt`（存在且可解析时）。
+    pub auto_r8_mapping: bool,
     /// 默认项目 YAML（绝对路径）。
     pub default_config: Option<PathBuf>,
     /// 显式指定的桥接 DEX（绝对路径），优先于自动探测。
@@ -40,6 +42,7 @@ impl Default for GuiSettings {
             auto_export_report: false,
             strict_verify: false,
             auto_detect_dist: true,
+            auto_r8_mapping: false,
             default_config: None,
             bridge_dex: None,
             native_lib_dir: None,
@@ -152,6 +155,7 @@ impl GuiSettings {
         ));
         out.push_str(&format!("strict_verify = {}\n", self.strict_verify));
         out.push_str(&format!("auto_detect_dist = {}\n", self.auto_detect_dist));
+        out.push_str(&format!("auto_r8_mapping = {}\n", self.auto_r8_mapping));
         for (key, path) in [
             ("default_config", &self.default_config),
             ("bridge_dex", &self.bridge_dex),
@@ -211,6 +215,9 @@ impl GuiSettings {
                 "strict_verify" => settings.strict_verify = bool_value(value).ok_or_else(bad)?,
                 "auto_detect_dist" => {
                     settings.auto_detect_dist = bool_value(value).ok_or_else(bad)?
+                }
+                "auto_r8_mapping" => {
+                    settings.auto_r8_mapping = bool_value(value).ok_or_else(bad)?
                 }
                 "default_config" | "bridge_dex" | "native_lib_dir" => {
                     let parsed = parse_toml_string(value).ok_or_else(bad)?;
@@ -288,6 +295,7 @@ mod tests {
             default_config: Some(PathBuf::from("/tmp/a b/shield-config.yaml")),
             bridge_dex: Some(PathBuf::from("/tmp/dist/bridge/vmp-bridge.dex")),
             native_lib_dir: None,
+            auto_r8_mapping: true,
         };
         let parsed = GuiSettings::parse_toml(&settings.to_toml()).unwrap();
         assert_eq!(parsed, settings);
