@@ -94,6 +94,11 @@ fn primary_container() -> u32 {
 fn on_primary_container() -> u32 {
     pick(0xd8e2ff, 0x001a43)
 }
+/// 五步条/scope 选中浅底：primaryContainer 向 surface 稀释，
+/// 深色避免饱和蓝底（对齐 MD3 效果图），文字仍 onPrimaryContainer。
+fn primary_container_soft() -> u32 {
+    pick(0x1e3350, 0xd8e2ff)
+}
 fn selected() -> u32 {
     pick(0x3c475b, 0xd7e2f9)
 } // secondaryContainer
@@ -174,6 +179,8 @@ fn knob_disabled() -> u32 {
 enum Page {
     Console,
     Settings,
+    /// 未实现导航页占位说明（标题/副标题/说明），不假装可用。
+    Placeholder(&'static str, &'static str, &'static str),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -243,6 +250,8 @@ struct App {
     /// UI 线程不做文件解析，导航/滚动/主题切换不受阻塞。
     busy: Option<&'static str>,
     busy_gen: u64,
+    /// 文件拖入窗口悬停中（APK 投放区高亮）。
+    drag_over: bool,
 }
 
 /// 后台线程完成事件：耗时操作在后台执行，结果回 UI 线程应用。
@@ -272,6 +281,7 @@ impl App {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let alias_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("别名（单条目可留空）"));
+        // 口令框恒掩码：不启用 mask_toggle 显隐开关，无回掩码窗口。
         let ks_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("密钥库口令（仅会话内存）")
@@ -282,13 +292,11 @@ impl App {
                 .placeholder("私钥口令（空=同密钥库）")
                 .masked(true)
         });
-        let profile_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("档案名（如 release）"));
-        let ks_env_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("密钥库口令环境变量（可选 env:VAR）")
-        });
-        let key_env_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("私钥口令环境变量（可选 env:VAR）"));
+        let profile_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("档案名"));
+        let ks_env_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("ks env:VAR（可选）"));
+        let key_env_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("key env:VAR（可选）"));
         let page = if std::env::var("SHIELD_GUI_PAGE").as_deref() == Ok("settings") {
             Page::Settings
         } else {
@@ -423,6 +431,7 @@ impl App {
             report_lines: Vec::new(),
             busy: None,
             busy_gen: 0,
+            drag_over: false,
         }
     }
 
@@ -614,22 +623,12 @@ impl App {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
-                    let path = settings::absolutize(&path);
-                    let _ = this.update(cx, |app, cx| {
-                        match kind {
-                            "bridge" => app.settings_draft.bridge_dex = Some(path),
-                            "native" => app.settings_draft.native_lib_dir = Some(path),
-                            _ => app.settings_draft.default_config = Some(path),
-                        }
-                        cx.notify();
-                    });
+                    let _ = this.update(cx, |app, cx| app.import_apk(path, cx));
                 }
             }
         })
         .detach();
     }
-
-    /// 把档案应用到控制台（路径失效明示警告，不崩溃）。
     fn apply_profile(
         &mut self,
         profile: &SigningProfile,
@@ -832,6 +831,43 @@ impl App {
         }
     }
 
+    /// 导入 APK（选择器与拖放共用）：文件信息与自动关联 mapping 走后台。
+    fn import_apk(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let auto = self.settings.auto_r8_mapping && self.r8_mapping_path.is_none();
+        self.run_bg("加载 APK 信息中…", cx, move || {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let auto_mapping = if auto {
+                path.parent().and_then(|dir| {
+                    [dir.join("mapping.txt"), dir.join("../mapping.txt")]
+                        .into_iter()
+                        .find(|c| c.is_file() && load_r8_mapping(c).is_ok())
+                })
+            } else {
+                None
+            };
+            BgResult::ApkPicked {
+                path,
+                size,
+                auto_mapping,
+            }
+        });
+    }
+
+    /// 窗口文件拖放：只接受 .apk，其余明示拒绝不静默吞。
+    fn drop_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.drag_over = false;
+        match paths
+            .iter()
+            .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")))
+        {
+            Some(path) => self.import_apk(path.clone(), cx),
+            None => {
+                self.log(true, "拖入的文件不是 APK，已忽略".into());
+                cx.notify();
+            }
+        }
+    }
+
     fn pick_apk(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -842,28 +878,7 @@ impl App {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
-                    // 文件信息与自动关联 mapping 的解析都走后台，不堵 UI。
-                    let _ = this.update(cx, |app, cx| {
-                        let auto = app.settings.auto_r8_mapping && app.r8_mapping_path.is_none();
-                        let picked = path.clone();
-                        app.run_bg("加载 APK 信息中…", cx, move || {
-                            let size = std::fs::metadata(&picked).map(|m| m.len()).unwrap_or(0);
-                            let auto_mapping = if auto {
-                                picked.parent().and_then(|dir| {
-                                    [dir.join("mapping.txt"), dir.join("../mapping.txt")]
-                                        .into_iter()
-                                        .find(|c| c.is_file() && load_r8_mapping(c).is_ok())
-                                })
-                            } else {
-                                None
-                            };
-                            BgResult::ApkPicked {
-                                path: picked,
-                                size,
-                                auto_mapping,
-                            }
-                        });
-                    });
+                    let _ = this.update(cx, |app, cx| app.import_apk(path, cx));
                 }
             }
         })
@@ -1439,7 +1454,7 @@ fn card() -> Div {
         .border_1()
         .border_color(rgb(border()))
         .bg(rgb(panel()))
-        .p(px(12.))
+        .p(px(10.))
 }
 
 fn toggle(on: bool, disabled: bool) -> Div {
@@ -1503,7 +1518,7 @@ fn field(value: &str) -> Div {
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .h(px(34.))
+        .h(px(32.))
         .flex()
         .items_center()
         .px(px(10.))
@@ -1516,6 +1531,31 @@ fn field(value: &str) -> Div {
         .whitespace_nowrap()
         .overflow_hidden()
         .child(value.to_string())
+}
+
+/// Material Symbols 形态静态图标：内嵌 SVG 路径（24 viewBox，currentColor），
+/// 不引入图标字体/大依赖；描边风格与 MD3 Rounded 一致的实心剪影。
+fn icon(name: &str, color: u32, size: f32) -> Svg {
+    let path = match name {
+        "shield" => "M12 1.8 20 4.8v6.4c0 5-3.4 9.3-8 11-4.6-1.7-8-6-8-11V4.8L12 1.8zm-1.2 14.6 6-6-1.4-1.4-4.6 4.6-2.2-2.2-1.4 1.4 3.6 3.6z",
+        "search" => "M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 5 1.5-1.5-5-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z",
+        "grid" => "M3 3h8v8H3V3zm10 0h8v8h-8V3zM3 13h8v8H3v-8zm10 0h8v8h-8v-8z",
+        "key" => "M12.65 10A6 6 0 1 0 7 18c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4h-10.35zM7 14a2 2 0 1 1 0-4 2 2 0 0 1 0 4z",
+        "chart" => "M4 20V10h3v10H4zm6.5 0V4h3v16h-3zM17 20v-7h3v7h-3zM2 22h20v-2H2v2z",
+        "chip" => "M9 2v3H7V2H5v3H2v2h3v2H2v2h3v2H2v2h3v3h2v-3h2v3h2v-3h2v3h2v-3h3v-2h-3v-2h3v-2h-3V9h3V7h-3V4h-2v3h-2V4h-2v3H9V4H7v3h2V4zM8 8h8v8H8V8z",
+        "tune" => "M3 6h9v2H3V6zm13 0h5v2h-5V6zM3 11h3v2H3v-2zm7 0h11v2H10v-2zM3 16h11v2H3v-2zm15 0h3v2h-3v-2zM14 4a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM8 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm12 5a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+        "upload" => "M11 16V5.8L7.4 9.4 6 8l6-6 6 6-1.4 1.4L13 5.8V16h-2zM5 20h14v2H5v-2z",
+        _ => "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z",
+    };
+    let data = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='currentColor' d='{path}'/></svg>"
+    );
+    svg()
+        .data(data.as_bytes())
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .text_color(rgb(color))
 }
 
 fn ring(fraction: f32) -> AnyElement {
@@ -1901,22 +1941,58 @@ impl App {
                 "Protect Workbench",
                 Some(Page::Console),
             ),
-            ("search", "检查与审计", "Inspect & Verify", None),
-            ("box", "批量加固任务", "Batch Matrix · 规划中", None),
-            ("key", "密钥与签名管理", "Keystores & Signs · 规划中", None),
-            ("chart", "报告与映射表", "Reports & Mapping", None),
-            ("gear", "运行时与编译构建", "Runtime & Build", None),
-            ("wrench", "全局系统设置", "Settings", Some(Page::Settings)),
+            (
+                "search",
+                "检查与审计",
+                "Inspect & Verify · 规划中",
+                Some(Page::Placeholder(
+                    "检查与审计",
+                    "Inspect & Verify",
+                    "独立的 APK 检查与审计页规划中。当前可用：控制台「配置检查」与「查看报告」，严格校验在全局设置中开启。",
+                )),
+            ),
+            (
+                "grid",
+                "批量加固任务",
+                "Batch Matrix · 规划中",
+                Some(Page::Placeholder(
+                    "批量加固任务",
+                    "Batch Matrix",
+                    "批量加固暂未开放。当前请在控制台逐个导入 APK 加固，签名档案可复用、不用重复配置。",
+                )),
+            ),
+            (
+                "key",
+                "密钥与签名管理",
+                "Keystores & Signs · 规划中",
+                Some(Page::Placeholder(
+                    "密钥与签名管理",
+                    "Keystores & Signs",
+                    "独立密钥管理页规划中。当前签名档案在控制台「签名与输出配置」内管理，口令不落盘、可用 env:VAR 免输。",
+                )),
+            ),
+            (
+                "chart",
+                "报告与映射表",
+                "Reports & Mapping · 规划中",
+                Some(Page::Placeholder(
+                    "报告与映射表",
+                    "Reports & Mapping",
+                    "独立报告页规划中。当前加固后在控制台点「查看报告」看三桶摘要，report.json 与 vmp-mapping.txt 随输出自动导出。",
+                )),
+            ),
+            (
+                "chip",
+                "运行时与编译构建",
+                "Runtime & Build · 规划中",
+                Some(Page::Placeholder(
+                    "运行时与编译构建",
+                    "Runtime & Build",
+                    "运行时构建页规划中。bridge DEX 与 native 库路径、自动探测在全局系统设置中配置。",
+                )),
+            ),
+            ("tune", "全局系统设置", "Settings", Some(Page::Settings)),
         ];
-        let glyph = |k: &str| match k {
-            "shield" => "◆",
-            "search" => "◎",
-            "box" => "▦",
-            "key" => "⚷",
-            "chart" => "▥",
-            "gear" => "⚙",
-            _ => "⚒",
-        };
         div()
             .w(px(232.))
             .flex_shrink_0()
@@ -1945,9 +2021,7 @@ impl App {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.))
-                            .text_color(rgb(on_primary_container()))
-                            .child("◆"),
+                            .child(icon("shield", on_primary_container(), 20.)),
                     )
                     .child(
                         div()
@@ -1968,7 +2042,7 @@ impl App {
                             ),
                     ),
             )
-            .children(nav.into_iter().map(|(icon, title, sub, page)| {
+            .children(nav.into_iter().map(|(icon_name, title, sub, page)| {
                 let active = page == Some(self.page);
                 let mut item = div()
                     .id(SharedString::from(format!("nav-{title}")))
@@ -1980,20 +2054,18 @@ impl App {
                     .py(px(6.))
                     .rounded_full()
                     .when(active, |d| d.bg(rgb(selected())))
-                    .when(page.is_some() && !active, |d| {
+                    .when(!active, |d| {
                         d.cursor_pointer().hover(|s| s.bg(rgb(panel_2())))
                     })
-                    .child(
-                        div()
-                            .w(px(20.))
-                            .text_size(px(12.))
-                            .text_color(rgb(if active {
-                                on_secondary_container()
-                            } else {
-                                muted()
-                            }))
-                            .child(glyph(icon)),
-                    )
+                    .child(icon(
+                        icon_name,
+                        if active {
+                            on_secondary_container()
+                        } else {
+                            muted()
+                        },
+                        20.,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -2045,6 +2117,53 @@ impl App {
             )
     }
 
+    /// 未实现导航页占位说明：明示规划中与当前可用替代入口。
+    fn placeholder(&self, title: &str, sub: &str, desc: &str, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .p(px(24.))
+            .child(icon("shield", faint(), 44.))
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(faint()))
+                    .child(sub.to_string()),
+            )
+            .child(badge("规划中", yellow(), panel_2()))
+            .child(
+                div()
+                    .max_w(px(520.))
+                    .text_size(px(12.))
+                    .text_color(rgb(muted()))
+                    .child(desc.to_string()),
+            )
+            .child(
+                div()
+                    .id("placeholder-to-console")
+                    .px(px(16.))
+                    .py(px(8.))
+                    .rounded_full()
+                    .bg(rgb(selected()))
+                    .text_color(rgb(on_secondary_container()))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| app.navigate(Page::Console, cx)))
+                    .child("回到加固控制台"),
+            )
+    }
+
     /// 签名档案行（控制台内管理，保持简单）：档案 chips 选择切换，
     /// 档案名输入 + 保存/新建/删除；口令不落盘，env:VAR 可免输。
     fn profile_row(&self, cx: &mut Context<Self>) -> Div {
@@ -2056,7 +2175,7 @@ impl App {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(4.))
             .child(
                 div()
                     .flex()
@@ -2132,13 +2251,7 @@ impl App {
                                 cx.listener(|app, _, window, cx| app.delete_profile(window, cx)),
                             )
                             .child(badge("删除", text(), panel_2())),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.))
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2177,12 +2290,12 @@ impl App {
             return div()
                 .flex()
                 .flex_col()
-                .gap(px(7.))
+                .gap(px(5.))
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(7.))
+                        .gap(px(5.))
                         .child(
                             div()
                                 .flex_1()
@@ -2246,13 +2359,13 @@ impl App {
         div()
             .flex()
             .flex_col()
-            .gap(px(7.))
+            .gap(px(5.))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(7.))
+                    .gap(px(5.))
                     .child(
                         div()
                             .flex_1()
@@ -2270,7 +2383,7 @@ impl App {
                         div()
                             .id("pick-keystore")
                             .px(px(12.))
-                            .py(px(7.))
+                            .py(px(5.))
                             .rounded_full()
                             .border_1()
                             .border_color(rgb(border()))
@@ -2285,7 +2398,7 @@ impl App {
                         div()
                             .id("list-aliases")
                             .px(px(12.))
-                            .py(px(7.))
+                            .py(px(5.))
                             .rounded_full()
                             .border_1()
                             .border_color(rgb(border()))
@@ -2487,7 +2600,7 @@ impl App {
             )
     }
 
-    fn console(&self, cx: &mut Context<Self>) -> Div {
+    fn console(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let has_apk = self.apk.is_some();
         let steps = [
             (
@@ -2543,12 +2656,9 @@ impl App {
             })
             .unwrap_or_else(|| "已耗时: 00:00".into());
         let scopes = [
-            (
-                "core (核心推荐)",
-                "自动排除 UI、AndroidX、Compose、生成代码",
-            ),
-            ("app (应用全量)", "本包全量加固，仅保留运行时包"),
-            ("all (自定义规则)", "按 include/exclude 与 YAML 规则生效"),
+            ("core (核心推荐)", "排除 UI/AndroidX/Compose"),
+            ("app (应用全量)", "本包全量，仅保留运行时"),
+            ("all (自定义规则)", "按 YAML include/exclude"),
         ];
         let (apk_title, apk_sub) = match &self.apk {
             Some((path, size)) => (
@@ -2557,21 +2667,43 @@ impl App {
             ),
             None => (
                 "未选择 APK".to_string(),
-                "选择或拖入 app-release.apk 开始".to_string(),
+                if self.drag_over {
+                    "松开导入 APK"
+                } else {
+                    "选择或拖入 app-release.apk 开始"
+                }
+                .to_string(),
             ),
         };
 
         div()
+            .id("console-drop")
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .p(px(11.))
-            .gap(px(8.))
+            .p(px(8.))
+            .gap(px(6.))
+            .on_drag_move(cx.listener(|app, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                let over = event.bounds.contains(&event.event.position);
+                if app.drag_over != over {
+                    app.drag_over = over;
+                    cx.notify();
+                }
+            }))
+            .on_file_drop_exit(cx.listener(|app, _, _, cx| {
+                if app.drag_over {
+                    app.drag_over = false;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|app, paths: &ExternalPaths, _, cx| {
+                app.drop_paths(paths.paths(), cx)
+            }))
             // 五步流程条
             .child(
                 div()
-                    .h(px(48.))
+                    .h(px(40.))
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
@@ -2589,7 +2721,7 @@ impl App {
                             .items_center()
                             .gap(px(7.))
                             .px(px(16.))
-                            .when(active, |d| d.bg(rgb(primary_container())))
+                            .when(active, |d| d.bg(rgb(primary_container_soft())))
                             .child(
                                 div()
                                     .w(px(26.))
@@ -2658,7 +2790,7 @@ impl App {
             // 依赖检测条
             .child(
                 div()
-                    .h(px(40.))
+                    .h(px(30.))
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
@@ -2712,7 +2844,7 @@ impl App {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -2725,10 +2857,15 @@ impl App {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(7.))
+                                    .when(self.drag_over, |d| {
+                                        d.border_2()
+                                            .border_color(rgb(blue()))
+                                            .bg(rgb(primary_container_soft()))
+                                    })
                                     .child(
                                         div()
-                                            .w(px(46.))
-                                            .h(px(46.))
+                                            .w(px(38.))
+                                            .h(px(38.))
                                             .flex_shrink_0()
                                             .rounded(px(12.))
                                             .border_1()
@@ -2737,9 +2874,11 @@ impl App {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(muted()))
-                                            .child("▣"),
+                                            .child(icon(
+                                                "upload",
+                                                if self.drag_over { blue() } else { muted() },
+                                                20.,
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -2817,7 +2956,7 @@ impl App {
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(5.))
-                                                .p(px(12.))
+                                                .p(px(8.))
                                                 .rounded(px(12.))
                                                 .border_2()
                                                 .border_color(rgb(if sel {
@@ -2825,7 +2964,7 @@ impl App {
                                                 } else {
                                                     border()
                                                 }))
-                                                .when(sel, |d| d.bg(rgb(primary_container())))
+                                                .when(sel, |d| d.bg(rgb(primary_container_soft())))
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(rgb(panel_2())))
                                                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -2925,7 +3064,7 @@ impl App {
                                 card()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(7.))
+                                    .gap(px(4.))
                                     .child(
                                         div()
                                             .text_size(px(12.))
@@ -2965,7 +3104,7 @@ impl App {
                                 card()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(7.))
+                                    .gap(px(5.))
                                     .child(
                                         div()
                                             .flex()
@@ -3017,16 +3156,15 @@ impl App {
                                     .child(self.signing_body(cx))
                                     .child(
                                         div()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(muted()))
-                                            .child("方案: V2 + V3 签名 (纯 Rust shield-apk 引擎) | 16 KB 对齐打包"),
-                                    )
-                                    .child(
-                                        div()
                                             .flex()
                                             .flex_row()
                                             .gap(px(8.))
                                             .text_size(px(12.))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(faint()))
+                                                    .child("V2+V3 · 16KB 对齐"),
+                                            )
                                             .child(
                                                 div()
                                                     .text_color(rgb(muted()))
@@ -3119,7 +3257,7 @@ impl App {
                                                         div()
                                                             .text_size(px(12.))
                                                             .text_color(rgb(muted()))
-                                                            .child(format!("{elapsed} | 阶段计数由 runner 事件驱动")),
+                                                            .child(format!("{elapsed} | 预计剩余: --:--（无校准数据）")),
                                                     ),
                                             ),
                                     )
@@ -4016,8 +4154,11 @@ impl Render for App {
                     .flex_row()
                     .child(self.sidebar(cx))
                     .child(match self.page {
-                        Page::Console => self.console(cx),
-                        Page::Settings => self.settings(cx),
+                        Page::Console => self.console(cx).into_any_element(),
+                        Page::Settings => self.settings(cx).into_any_element(),
+                        Page::Placeholder(title, sub, desc) => {
+                            self.placeholder(title, sub, desc, cx).into_any_element()
+                        }
                     }),
             )
             .when(self.pending_leave_settings, |d| {
