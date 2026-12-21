@@ -1,6 +1,7 @@
-//! shield-gui：按设计稿（加固控制台 + 全局系统设置两页）实现的 GPUI 界面。
+//! shield-gui：按 Material Design 3 设计稿（加固控制台 + 全局系统设置两页）
+//! 实现的 GPUI 界面。
 //!
-//! 布局、配色与密度对齐设计稿；图面示意数据不照抄：初始为空状态、
+//! 布局、MD3 色彩角色与紧凑密度对齐设计稿；图面示意数据不照抄：初始为空状态、
 //! DEX 加密默认关、未实现能力标「规划中」禁用、无暂停按钮、无虚构
 //! 授权/CPU 信息。流水线执行走 shield-runner（进程内），不套壳 CLI。
 
@@ -30,9 +31,13 @@ trait WhenExt: Sized {
 }
 impl<T> WhenExt for T {}
 
-// ---- 设计稿配色（深/浅两套同布局、同一品牌蓝、只调明度）----
+// ---- Material Design 3 色彩角色（种子色 #1B6EF3，深/浅双主题）----
 // 当前是否浅色由 App::render 按设置（深/浅/跟随系统）写入，
 // 取色函数据此返回对应 token，避免把 palette 穿过每个组件签名。
+// 旧函数名映射到 MD3 角色：bg=surface、sidebar/panel=surfaceContainerLow、
+// panel_2=surfaceContainer、inset=surfaceContainerLowest、border=outlineVariant、
+// text=onSurface、muted=onSurfaceVariant、faint=outline、blue=primary、
+// selected=secondaryContainer、on_blue=onPrimary（深色浅蓝底深字，严格 MD3）。
 static LIGHT: AtomicBool = AtomicBool::new(false);
 
 fn pick(dark: u32, light: u32) -> u32 {
@@ -44,79 +49,126 @@ fn pick(dark: u32, light: u32) -> u32 {
 }
 
 fn bg() -> u32 {
-    pick(0x1c1e24, 0xf5f5f7)
-}
+    pick(0x101318, 0xf8f9fc)
+} // surface
 fn sidebar() -> u32 {
-    pick(0x23262e, 0xe9e9ee)
-}
+    pick(0x181c23, 0xf2f4f9)
+} // surfaceContainerLow
 fn panel() -> u32 {
-    pick(0x2a2d34, 0xffffff)
-}
+    pick(0x181c23, 0xf2f4f9)
+} // surfaceContainerLow (Filled Card)
 fn panel_2() -> u32 {
-    pick(0x33363f, 0xf0f0f4)
-}
+    pick(0x1c2028, 0xeceff6)
+} // surfaceContainer
+fn surface_high() -> u32 {
+    pick(0x262b35, 0xe6eaf2)
+} // surfaceContainerHigh
 fn inset() -> u32 {
-    pick(0x1f2127, 0xfbfbfc)
-}
+    pick(0x0b0e13, 0xffffff)
+} // surfaceContainerLowest
 fn border() -> u32 {
-    pick(0x3d4048, 0xd8d8de)
+    pick(0x434854, 0xc3c7d5)
+} // outlineVariant
+#[allow(dead_code)]
+fn outline() -> u32 {
+    pick(0x8d92a0, 0x737885)
 }
 fn text() -> u32 {
-    pick(0xe8eef7, 0x16233a)
-}
+    pick(0xe2e5ee, 0x191c22)
+} // onSurface
 fn muted() -> u32 {
-    pick(0x93a4bc, 0x455a76)
-}
+    pick(0xc3c7d5, 0x434854)
+} // onSurfaceVariant
 fn faint() -> u32 {
-    pick(0x64748f, 0x5d6f8a)
-}
+    pick(0x8d92a0, 0x737885)
+} // outline
 fn blue() -> u32 {
-    pick(0x1e5ddc, 0x1e5ddc)
-}
+    pick(0xadc6ff, 0x1b5fd1)
+} // primary
 fn blue_bright() -> u32 {
-    pick(0x2b6fe8, 0x1a56c4)
+    pick(0xadc6ff, 0x1b5fd1)
+} // primary
+fn primary_container() -> u32 {
+    pick(0x004498, 0xd8e2ff)
+}
+fn on_primary_container() -> u32 {
+    pick(0xd8e2ff, 0x001a43)
 }
 fn selected() -> u32 {
-    pick(0x2f4a73, 0xd7e5fb)
+    pick(0x3c475b, 0xd7e2f9)
+} // secondaryContainer
+fn on_secondary_container() -> u32 {
+    pick(0xd7e2f9, 0x101c2d)
+}
+#[allow(dead_code)]
+fn tertiary_container() -> u32 {
+    pick(0x004d61, 0xc0ecff)
+}
+#[allow(dead_code)]
+fn on_tertiary_container() -> u32 {
+    pick(0xc0ecff, 0x001f29)
 }
 fn yellow() -> u32 {
-    pick(0xe8a33d, 0x9a5b00)
+    pick(0xf7bd56, 0x8a5300)
+} // warning
+#[allow(dead_code)]
+fn warning_container() -> u32 {
+    pick(0x683d00, 0xffdead)
+}
+#[allow(dead_code)]
+fn on_warning_container() -> u32 {
+    pick(0xffdead, 0x2c1700)
 }
 fn soft_text() -> u32 {
-    pick(0xc7d2e2, 0x2b3c57)
-}
+    pick(0xc3c7d5, 0x434854)
+} // onSurfaceVariant
 fn on_blue() -> u32 {
-    0xffffff
-}
-fn on_blue_muted() -> u32 {
-    0xcfe0ff
-}
+    pick(0x002e6b, 0xffffff)
+} // onPrimary
 fn green() -> u32 {
-    pick(0x4cc38a, 0x14713f)
+    pick(0x7fda9e, 0x176b3a)
+} // success
+#[allow(dead_code)]
+fn success_container() -> u32 {
+    pick(0x00522a, 0xc8f1d5)
+}
+#[allow(dead_code)]
+fn on_success_container() -> u32 {
+    pick(0xc8f1d5, 0x00210e)
+}
+fn error() -> u32 {
+    pick(0xffb4ab, 0xba1a1a)
+}
+#[allow(dead_code)]
+fn error_container() -> u32 {
+    pick(0x93000a, 0xffdad6)
+}
+#[allow(dead_code)]
+fn on_error_container() -> u32 {
+    pick(0xffdad6, 0x410002)
+}
+#[allow(dead_code)]
+fn info() -> u32 {
+    pick(0x93ccff, 0x006399)
 }
 fn ring_track() -> u32 {
-    pick(0x1c2b45, 0xd5deeb)
-}
+    pick(0x434854, 0xe1e4ee)
+} // surfaceVariant
 fn disabled_blue() -> u32 {
-    pick(0x2a3c5c, 0xa9bcd8)
-}
+    pick(0x313743, 0xe0e5ee)
+} // surfaceContainerHighest
 fn toggle_disabled() -> u32 {
-    pick(0x2a3648, 0xc3cede)
-}
+    pick(0x262b35, 0xe6eaf2)
+} // surfaceContainerHigh
 fn toggle_off() -> u32 {
-    pick(0x3a4a63, 0x7e93b3)
-}
-/// 半透明色（毛玻璃近似层）：真模糊由窗口 Blurred 背景提供，
-/// 这里只给侧栏/工具栏/卡片叠 alpha，让底下模糊透出来。
+    pick(0x262b35, 0xe6eaf2)
+} // surfaceContainerHigh
 fn rgba_pick(color: u32, alpha: u32) -> gpui_kit::Rgba {
     rgba((color << 8) | alpha)
 }
-fn mac_green() -> u32 {
-    0x34c759
-}
 fn knob_disabled() -> u32 {
-    pick(0x8a97ab, 0xffffff)
-}
+    pick(0x8d92a0, 0x737885)
+} // outline
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -1381,29 +1433,32 @@ impl App {
 // ---- 小组件 ----
 
 fn card() -> Div {
+    // MD3 Filled Card：surfaceContainerLow + outlineVariant，L0 无阴影。
     div()
         .rounded(px(12.))
         .border_1()
-        .border_color(rgba_pick(border(), 0x99))
-        .bg(rgba_pick(panel(), 0xe8))
-        .shadow_sm()
-        .p(px(10.))
+        .border_color(rgb(border()))
+        .bg(rgb(panel()))
+        .p(px(12.))
 }
 
 fn toggle(on: bool, disabled: bool) -> Div {
+    // MD3 Switch：44x24，ON 轨 primary + onPrimary 滑块带 ✓；
+    // OFF 轨 surfaceContainerHigh + outline 描边 + outline 小滑块。
     let track = if disabled {
         toggle_disabled()
     } else if on {
-        mac_green()
+        blue()
     } else {
         toggle_off()
     };
     div()
-        .w(px(40.))
+        .w(px(44.))
         .h(px(24.))
         .flex_shrink_0()
         .rounded_full()
         .bg(rgb(track))
+        .when(!on, |d| d.border_1().border_color(rgb(outline())))
         .flex()
         .flex_row()
         .items_center()
@@ -1411,18 +1466,30 @@ fn toggle(on: bool, disabled: bool) -> Div {
         .when(on, |d| d.justify_end())
         .child(
             div()
-                .w(px(18.))
-                .h(px(18.))
+                .w(px(if on { 18. } else { 14. }))
+                .h(px(if on { 18. } else { 14. }))
                 .rounded_full()
-                .bg(rgb(if disabled { knob_disabled() } else { 0xffffff })),
+                .bg(rgb(if disabled {
+                    knob_disabled()
+                } else if on {
+                    on_blue()
+                } else {
+                    outline()
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.))
+                .text_color(rgb(blue()))
+                .when(on && !disabled, |d| d.child("✓")),
         )
 }
 
 fn badge(text: &str, color: u32, bg: u32) -> Div {
     div()
-        .px(px(9.))
+        .px(px(10.))
         .py(px(4.))
-        .rounded(px(7.))
+        .rounded(px(8.))
         .border_1()
         .border_color(rgba_pick(border(), 0x80))
         .bg(rgb(bg))
@@ -1436,11 +1503,11 @@ fn field(value: &str) -> Div {
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .h(px(30.))
+        .h(px(34.))
         .flex()
         .items_center()
         .px(px(10.))
-        .rounded(px(8.))
+        .rounded(px(4.))
         .border_1()
         .border_color(rgb(border()))
         .bg(rgb(inset()))
@@ -1462,7 +1529,7 @@ fn ring(fraction: f32) -> AnyElement {
                 if to <= from {
                     return;
                 }
-                let mut builder = PathBuilder::stroke(px(11.));
+                let mut builder = PathBuilder::stroke(px(7.));
                 let steps = 72;
                 for i in 0..=steps {
                     let t = from + (to - from) * (i as f32 / steps as f32);
@@ -1482,8 +1549,8 @@ fn ring(fraction: f32) -> AnyElement {
             arc(0.0, fraction.clamp(0.0, 1.0), blue_bright(), window);
         },
     )
-    .w(px(96.))
-    .h(px(96.))
+    .w(px(84.))
+    .h(px(84.))
     .flex_shrink_0()
     .into_any_element()
 }
@@ -1851,11 +1918,11 @@ impl App {
             _ => "⚒",
         };
         div()
-            .w(px(202.))
+            .w(px(232.))
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(rgba_pick(sidebar(), 0xd9))
+            .bg(rgb(sidebar()))
             .border_r_1()
             .border_color(rgb(border()))
             .px(px(9.))
@@ -1873,15 +1940,13 @@ impl App {
                         div()
                             .w(px(38.))
                             .h(px(32.))
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(rgb(border()))
-                            .bg(rgb(panel_2()))
+                            .rounded(px(12.))
+                            .bg(rgb(primary_container()))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(12.))
-                            .text_color(rgb(blue_bright()))
+                            .text_color(rgb(on_primary_container()))
                             .child("◆"),
                     )
                     .child(
@@ -1913,14 +1978,8 @@ impl App {
                     .gap(px(7.))
                     .px(px(9.))
                     .py(px(6.))
-                    .rounded(px(7.))
-                    .when(active, |d| {
-                        d.bg(if self.page == Page::Settings {
-                            rgb(blue())
-                        } else {
-                            rgb(selected())
-                        })
-                    })
+                    .rounded_full()
+                    .when(active, |d| d.bg(rgb(selected())))
                     .when(page.is_some() && !active, |d| {
                         d.cursor_pointer().hover(|s| s.bg(rgb(panel_2())))
                     })
@@ -1928,10 +1987,8 @@ impl App {
                         div()
                             .w(px(20.))
                             .text_size(px(12.))
-                            .text_color(rgb(if active && self.page == Page::Settings {
-                                on_blue()
-                            } else if active {
-                                text()
+                            .text_color(rgb(if active {
+                                on_secondary_container()
                             } else {
                                 muted()
                             }))
@@ -1946,10 +2003,8 @@ impl App {
                                 div()
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if active && self.page == Page::Settings {
-                                        on_blue()
-                                    } else if active {
-                                        text()
+                                    .text_color(rgb(if active {
+                                        on_secondary_container()
                                     } else {
                                         soft_text()
                                     }))
@@ -1958,8 +2013,8 @@ impl App {
                             .child(
                                 div()
                                     .text_size(px(11.))
-                                    .text_color(rgb(if active && self.page == Page::Settings {
-                                        on_blue_muted()
+                                    .text_color(rgb(if active {
+                                        on_secondary_container()
                                     } else {
                                         faint()
                                     }))
@@ -2031,9 +2086,9 @@ impl App {
                             .id(SharedString::from(format!("profile-{name}")))
                             .px(px(9.))
                             .py(px(4.))
-                            .rounded(px(6.))
+                            .rounded_full()
                             .border_1()
-                            .border_color(rgb(if sel { blue_bright() } else { border() }))
+                            .border_color(rgb(if sel { selected() } else { border() }))
                             .when(sel, |d| d.bg(rgb(selected())))
                             .text_size(px(12.))
                             .cursor_pointer()
@@ -2216,7 +2271,7 @@ impl App {
                             .id("pick-keystore")
                             .px(px(12.))
                             .py(px(7.))
-                            .rounded(px(7.))
+                            .rounded_full()
                             .border_1()
                             .border_color(rgb(border()))
                             .bg(rgb(panel_2()))
@@ -2231,7 +2286,7 @@ impl App {
                             .id("list-aliases")
                             .px(px(12.))
                             .py(px(7.))
-                            .rounded(px(7.))
+                            .rounded_full()
                             .border_1()
                             .border_color(rgb(border()))
                             .text_size(px(12.))
@@ -2520,10 +2575,8 @@ impl App {
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .bg(rgb(panel()))
+                    .rounded(px(8.))
+                    .bg(rgb(panel_2()))
                     .overflow_hidden()
                     .children(steps.into_iter().enumerate().map(|(i, (title, sub))| {
                         let active = i == active_step;
@@ -2536,7 +2589,7 @@ impl App {
                             .items_center()
                             .gap(px(7.))
                             .px(px(16.))
-                            .when(active, |d| d.bg(rgb(blue())))
+                            .when(active, |d| d.bg(rgb(primary_container())))
                             .child(
                                 div()
                                     .w(px(26.))
@@ -2545,7 +2598,7 @@ impl App {
                                     .rounded_full()
                                     .border_1()
                                     .border_color(rgb(if active {
-                                        on_blue()
+                                        on_primary_container()
                                     } else if done {
                                         text()
                                     } else {
@@ -2556,7 +2609,7 @@ impl App {
                                     .justify_center()
                                     .text_size(px(12.))
                                     .text_color(rgb(if active {
-                                        on_blue()
+                                        on_primary_container()
                                     } else if done {
                                         text()
                                     } else {
@@ -2575,7 +2628,7 @@ impl App {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(if active {
-                                                on_blue()
+                                                on_primary_container()
                                             } else if done {
                                                 soft_text()
                                             } else {
@@ -2587,7 +2640,7 @@ impl App {
                                     .child(
                                         div()
                                             .text_size(px(11.))
-                                            .text_color(rgb(if active { on_blue_muted() } else { faint() }))
+                                            .text_color(rgb(if active { on_primary_container() } else { faint() }))
                                             .child(sub),
                                     ),
                             )
@@ -2613,9 +2666,7 @@ impl App {
                     .gap(px(11.))
                     .px(px(14.))
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .bg(rgb(panel()))
+                    .bg(rgb(panel_2()))
                     .text_size(px(12.))
                     .child(
                         div()
@@ -2679,7 +2730,7 @@ impl App {
                                             .w(px(46.))
                                             .h(px(46.))
                                             .flex_shrink_0()
-                                            .rounded(px(9.))
+                                            .rounded(px(12.))
                                             .border_1()
                                             .border_color(rgb(border()))
                                             .bg(rgb(panel_2()))
@@ -2717,7 +2768,7 @@ impl App {
                                             .id("pick-apk")
                                             .px(px(14.))
                                             .py(px(8.))
-                                            .rounded(px(7.))
+                                            .rounded_full()
                                             .border_1()
                                             .border_color(rgb(border()))
                                             .bg(rgb(panel_2()))
@@ -2732,7 +2783,7 @@ impl App {
                                             .id("check-config")
                                             .px(px(14.))
                                             .py(px(8.))
-                                            .rounded(px(7.))
+                                            .rounded_full()
                                             .border_1()
                                             .border_color(rgb(border()))
                                             .bg(rgb(panel_2()))
@@ -2767,14 +2818,14 @@ impl App {
                                                 .flex_col()
                                                 .gap(px(5.))
                                                 .p(px(12.))
-                                                .rounded(px(8.))
-                                                .border_1()
+                                                .rounded(px(12.))
+                                                .border_2()
                                                 .border_color(rgb(if sel {
-                                                    blue_bright()
+                                                    blue()
                                                 } else {
                                                     border()
                                                 }))
-                                                .when(sel, |d| d.bg(rgb(selected())))
+                                                .when(sel, |d| d.bg(rgb(primary_container())))
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(rgb(panel_2())))
                                                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -2826,7 +2877,7 @@ impl App {
                                         )
                                         .children(self.diagnostics.iter().map(|(sev, msg)| {
                                             let (tag, color) = match sev {
-                                                2 => ("错误", 0xe5534b),
+                                                2 => ("错误", error()),
                                                 1 => ("警告", yellow()),
                                                 _ => ("通过", green()),
                                             };
@@ -2940,7 +2991,7 @@ impl App {
                                                             )))
                                                             .px(px(10.))
                                                             .py(px(5.))
-                                                            .rounded(px(6.))
+                                                            .rounded_full()
                                                             .border_1()
                                                             .border_color(rgb(if sel {
                                                                 blue_bright()
@@ -3167,7 +3218,7 @@ impl App {
                                                     .id("start-protect")
                                                     .px(px(20.))
                                                     .py(px(11.))
-                                                    .rounded(px(8.))
+                                                    .rounded_full()
                                                     .bg(rgb(if has_apk && !running {
                                                         blue()
                                                     } else {
@@ -3193,12 +3244,16 @@ impl App {
                                                     .id("cancel-protect")
                                                     .px(px(16.))
                                                     .py(px(11.))
-                                                    .rounded(px(8.))
+                                                    .rounded_full()
                                                     .border_1()
-                                                    .border_color(rgb(border()))
+                                                    .border_color(rgb(if running {
+                                                        error()
+                                                    } else {
+                                                        border()
+                                                    }))
                                                     .text_size(px(12.))
                                                     .text_color(rgb(if running {
-                                                        text()
+                                                        error()
                                                     } else {
                                                         faint()
                                                     }))
@@ -3213,9 +3268,9 @@ impl App {
                                                     .id("view-report")
                                                     .px(px(16.))
                                                     .py(px(11.))
-                                                    .rounded(px(8.))
-                                                    .border_1()
-                                                    .border_color(rgb(border()))
+                                                    .rounded_full()
+                                                    .bg(rgb(selected()))
+                                                    .text_color(rgb(on_secondary_container()))
                                                     .text_size(px(12.))
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(rgb(selected())))
@@ -3258,7 +3313,7 @@ impl App {
                     div()
                         .px(px(8.))
                         .py(px(3.))
-                        .rounded(px(5.))
+                        .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(border()))
                         .text_size(px(11.))
@@ -3365,7 +3420,7 @@ impl App {
                             .id("settings-restore")
                             .px(px(16.))
                             .py(px(10.))
-                            .rounded(px(8.))
+                            .rounded_full()
                             .border_1()
                             .border_color(rgb(border()))
                             .bg(rgb(panel_2()))
@@ -3386,7 +3441,7 @@ impl App {
                             .id("settings-save")
                             .px(px(18.))
                             .py(px(10.))
-                            .rounded(px(8.))
+                            .rounded_full()
                             .bg(rgb(blue()))
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -3818,9 +3873,7 @@ impl App {
                 .id(id)
                 .px(px(16.))
                 .py(px(9.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(border()))
+                .rounded_full()
                 .when(primary, |d| d.bg(rgb(blue())).text_color(rgb(on_blue())))
                 .when(!primary, |d| d.bg(rgb(panel_2())))
                 .text_size(px(12.))
@@ -3833,9 +3886,11 @@ impl App {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000099))
+            .bg(rgba(0x00000085))
             .child(
                 card()
+                    .rounded(px(28.))
+                    .bg(rgb(surface_high()))
                     .w(px(420.))
                     .flex()
                     .flex_col()
@@ -3927,13 +3982,13 @@ impl Render for App {
             .size_full()
             .flex()
             .flex_col()
-            // 系统字体观感：macOS 用系统 UI 字体，其余平台回退无衬线。
+            // MD3 字体栈：macOS 系统字体，其余平台回退无衬线（PingFang/YaHei/Noto）。
             .font_family(if cfg!(target_os = "macos") {
                 ".AppleSystemUIFont"
             } else {
                 "sans-serif"
             })
-            .bg(rgba_pick(bg(), 0xf2))
+            .bg(rgb(bg()))
             .text_color(rgb(text()))
             .child(
                 div()
@@ -3948,7 +4003,7 @@ impl Render for App {
                     .when(cfg!(target_os = "macos"), |d| d.pl(px(78.)))
                     .border_b_1()
                     .border_color(rgb(border()))
-                    .bg(rgba_pick(sidebar(), 0xd9))
+                    .bg(rgb(sidebar()))
                     .text_size(px(12.))
                     .text_color(rgb(muted()))
                     .children(menus.into_iter().map(|m| div().child(m))),
@@ -3979,9 +4034,9 @@ fn main() {
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // 真毛玻璃：平台支持时窗口背景模糊（macOS），
-                // 不支持的平台回退为半透明近似，不夸大。
-                window_background: WindowBackgroundAppearance::Blurred,
+                // MD3 tonal container 表面层级优先，不用窗口毛玻璃，
+                // 避免模糊破坏 surface container 明度阶梯。
+                window_background: WindowBackgroundAppearance::Opaque,
                 titlebar: Some(TitlebarOptions {
                     title: Some("android-shield".into()),
                     appears_transparent: true,
