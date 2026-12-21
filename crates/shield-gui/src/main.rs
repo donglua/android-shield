@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
-use settings::GuiSettings;
+use settings::{GuiSettings, SigningProfile};
 use shield_runner::config::{Config, Scope};
 use shield_runner::{run_protect, CancelToken, PipelineEvent, PipelineStep, ProtectRequest};
 
@@ -44,22 +44,22 @@ fn pick(dark: u32, light: u32) -> u32 {
 }
 
 fn bg() -> u32 {
-    pick(0x0a101d, 0xf2f5fa)
+    pick(0x1c1e24, 0xf5f5f7)
 }
 fn sidebar() -> u32 {
-    pick(0x0b1220, 0xe8edf5)
+    pick(0x23262e, 0xe9e9ee)
 }
 fn panel() -> u32 {
-    pick(0x0f1929, 0xffffff)
+    pick(0x2a2d34, 0xffffff)
 }
 fn panel_2() -> u32 {
-    pick(0x121f33, 0xeef2f8)
+    pick(0x33363f, 0xf0f0f4)
 }
 fn inset() -> u32 {
-    pick(0x0a1322, 0xf7f9fc)
+    pick(0x1f2127, 0xfbfbfc)
 }
 fn border() -> u32 {
-    pick(0x1e2e47, 0xc9d4e4)
+    pick(0x3d4048, 0xd8d8de)
 }
 fn text() -> u32 {
     pick(0xe8eef7, 0x16233a)
@@ -77,7 +77,7 @@ fn blue_bright() -> u32 {
     pick(0x2b6fe8, 0x1a56c4)
 }
 fn selected() -> u32 {
-    pick(0x1a2a47, 0xdbe7fb)
+    pick(0x2f4a73, 0xd7e5fb)
 }
 fn yellow() -> u32 {
     pick(0xe8a33d, 0x9a5b00)
@@ -105,6 +105,14 @@ fn toggle_disabled() -> u32 {
 }
 fn toggle_off() -> u32 {
     pick(0x3a4a63, 0x7e93b3)
+}
+/// 半透明色（毛玻璃近似层）：真模糊由窗口 Blurred 背景提供，
+/// 这里只给侧栏/工具栏/卡片叠 alpha，让底下模糊透出来。
+fn rgba_pick(color: u32, alpha: u32) -> gpui_kit::Rgba {
+    rgba((color << 8) | alpha)
+}
+fn mac_green() -> u32 {
+    0x34c759
 }
 fn knob_disabled() -> u32 {
     pick(0x8a97ab, 0xffffff)
@@ -151,6 +159,13 @@ struct App {
     alias_input: Entity<InputState>,
     ks_pass_input: Entity<InputState>,
     key_pass_input: Entity<InputState>,
+    /// 签名档案名（控制台内管理：选择/新建/改名/删除/保存）。
+    profile_name_input: Entity<InputState>,
+    /// 口令环境变量名输入（仅名字，可写 env:VAR；口令不落盘）。
+    ks_env_input: Entity<InputState>,
+    key_env_input: Entity<InputState>,
+    output_dir: Option<PathBuf>,
+    profile_status: Option<String>,
     run_state: RunState,
     current_step: Option<usize>,
     logs: Vec<(bool, String)>,
@@ -215,6 +230,13 @@ impl App {
                 .placeholder("私钥口令（空=同密钥库）")
                 .masked(true)
         });
+        let profile_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("档案名（如 release）"));
+        let ks_env_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("密钥库口令环境变量（可选 env:VAR）")
+        });
+        let key_env_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("私钥口令环境变量（可选 env:VAR）"));
         let page = if std::env::var("SHIELD_GUI_PAGE").as_deref() == Ok("settings") {
             Page::Settings
         } else {
@@ -260,6 +282,51 @@ impl App {
         if let Some(error) = settings_error {
             logs.push((true, error));
         }
+        // 上次选中的签名档案启动自动带出；路径失效明示不崩溃。
+        let init_profile = settings.active_profile().cloned();
+        let mut profile_status = None;
+        if let Some(profile) = &init_profile {
+            let missing = profile.missing_paths();
+            if missing.is_empty() {
+                logs.push((false, format!("已带出签名档案: {}", profile.name)));
+            } else {
+                let msg = format!(
+                    "签名档案 {} 路径失效: {}，请重新选择后保存档案",
+                    profile.name,
+                    missing.join("、")
+                );
+                logs.push((true, msg.clone()));
+                profile_status = Some(msg);
+            }
+            alias_input.update(cx, |state, cx| {
+                state.set_value(profile.alias.clone(), window, cx)
+            });
+            profile_name_input.update(cx, |state, cx| {
+                state.set_value(profile.name.clone(), window, cx)
+            });
+            ks_env_input.update(cx, |state, cx| {
+                state.set_value(
+                    profile
+                        .ks_pass_env
+                        .as_deref()
+                        .map(|n| format!("env:{n}"))
+                        .unwrap_or_default(),
+                    window,
+                    cx,
+                )
+            });
+            key_env_input.update(cx, |state, cx| {
+                state.set_value(
+                    profile
+                        .key_pass_env
+                        .as_deref()
+                        .map(|n| format!("env:{n}"))
+                        .unwrap_or_default(),
+                    window,
+                    cx,
+                )
+            });
+        }
         Self {
             page,
             // 控制台初始值来自全局设置（新建任务默认值）。
@@ -273,15 +340,20 @@ impl App {
             vmp_touched: false,
             dex_touched: false,
             r8_mapping_path: None,
-            sign_mode: 0,
-            keystore: None,
-            pem_cert: None,
-            pem_key: None,
+            sign_mode: init_profile.as_ref().map(|p| p.mode).unwrap_or(0),
+            keystore: init_profile.as_ref().and_then(|p| p.keystore.clone()),
+            pem_cert: init_profile.as_ref().and_then(|p| p.pem_cert.clone()),
+            pem_key: init_profile.as_ref().and_then(|p| p.pem_key.clone()),
             aliases: Vec::new(),
             alias_status: None,
             alias_input,
             ks_pass_input,
             key_pass_input,
+            profile_name_input,
+            ks_env_input,
+            key_env_input,
+            output_dir: init_profile.as_ref().and_then(|p| p.output_dir.clone()),
+            profile_status,
             run_state: RunState::Idle,
             current_step: None,
             logs,
@@ -447,6 +519,19 @@ impl App {
         {
             *path = settings::absolutize(path);
         }
+        for profile in &mut self.settings_draft.signing_profiles {
+            for path in [
+                &mut profile.keystore,
+                &mut profile.pem_cert,
+                &mut profile.pem_key,
+                &mut profile.output_dir,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                *path = settings::absolutize(path);
+            }
+        }
         match self.settings_draft.save() {
             Ok(path) => {
                 self.settings = self.settings_draft.clone();
@@ -490,6 +575,209 @@ impl App {
             }
         })
         .detach();
+    }
+
+    /// 把档案应用到控制台（路径失效明示警告，不崩溃）。
+    fn apply_profile(
+        &mut self,
+        profile: &SigningProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sign_mode = profile.mode;
+        self.keystore = profile.keystore.clone();
+        self.pem_cert = profile.pem_cert.clone();
+        self.pem_key = profile.pem_key.clone();
+        self.output_dir = profile.output_dir.clone();
+        self.aliases.clear();
+        self.alias_status = None;
+        self.alias_input.update(cx, |state, cx| {
+            state.set_value(profile.alias.clone(), window, cx)
+        });
+        self.profile_name_input.update(cx, |state, cx| {
+            state.set_value(profile.name.clone(), window, cx)
+        });
+        self.ks_env_input.update(cx, |state, cx| {
+            state.set_value(
+                profile
+                    .ks_pass_env
+                    .as_deref()
+                    .map(|n| format!("env:{n}"))
+                    .unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.key_env_input.update(cx, |state, cx| {
+            state.set_value(
+                profile
+                    .key_pass_env
+                    .as_deref()
+                    .map(|n| format!("env:{n}"))
+                    .unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        let missing = profile.missing_paths();
+        self.profile_status = if missing.is_empty() {
+            Some(format!(
+                "已选择签名档案: {}（口令不落盘，运行时输入或 env:VAR）",
+                profile.name
+            ))
+        } else {
+            Some(format!(
+                "档案 {} 路径失效: {}，重新选择后点保存档案",
+                profile.name,
+                missing.join("、")
+            ))
+        };
+    }
+
+    fn select_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.select_profile(&name) {
+            // 选中态持久化；保存失败明示但不阻塞当次使用。
+            if let Err(e) = self.settings.save() {
+                self.profile_status = Some(format!("档案选中态保存失败: {e}"));
+            }
+            self.settings_draft.signing_profiles = self.settings.signing_profiles.clone();
+            self.settings_draft.active_signing_profile =
+                self.settings.active_signing_profile.clone();
+            if let Some(profile) = self.settings.active_profile().cloned() {
+                self.apply_profile(&profile, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 控制台当次签名配置保存回档案（同名更新，改名即新档案；
+    /// 口令永不写入，只存环境变量名）。
+    fn save_profile(&mut self, cx: &mut Context<Self>) {
+        let name = self.profile_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.profile_status = Some("先填档案名再保存".into());
+            cx.notify();
+            return;
+        }
+        let ks_env_raw = self.ks_env_input.read(cx).value().to_string();
+        let key_env_raw = self.key_env_input.read(cx).value().to_string();
+        let ks_pass_env = settings::normalize_env_name(&ks_env_raw);
+        let key_pass_env = settings::normalize_env_name(&key_env_raw);
+        if (ks_pass_env.is_none() && !ks_env_raw.trim().is_empty())
+            || (key_pass_env.is_none() && !key_env_raw.trim().is_empty())
+        {
+            self.profile_status = Some("口令环境变量名非法（应为 env:VAR 形式）".into());
+            cx.notify();
+            return;
+        }
+        let profile = SigningProfile {
+            name: name.clone(),
+            mode: self.sign_mode,
+            keystore: self.keystore.clone(),
+            alias: self.alias_input.read(cx).value().trim().to_string(),
+            pem_cert: self.pem_cert.clone(),
+            pem_key: self.pem_key.clone(),
+            output_dir: self.output_dir.clone(),
+            ks_pass_env,
+            key_pass_env,
+        };
+        self.settings.upsert_profile(profile);
+        match self.settings.save() {
+            Ok(_) => {
+                self.settings_draft.signing_profiles = self.settings.signing_profiles.clone();
+                self.settings_draft.active_signing_profile =
+                    self.settings.active_signing_profile.clone();
+                self.profile_status = Some(format!(
+                    "已保存签名档案: {name}（口令不落盘，下次启动自动带出）"
+                ));
+            }
+            Err(e) => self.profile_status = Some(format!("签名档案保存失败: {e}")),
+        }
+        cx.notify();
+    }
+
+    fn new_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sign_mode = 0;
+        self.keystore = None;
+        self.pem_cert = None;
+        self.pem_key = None;
+        self.output_dir = None;
+        self.aliases.clear();
+        self.alias_status = None;
+        for input in [
+            &self.alias_input,
+            &self.profile_name_input,
+            &self.ks_env_input,
+            &self.key_env_input,
+        ] {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.profile_status = Some("新建档案：填好签名配置与档案名后点保存档案".into());
+        cx.notify();
+    }
+
+    fn delete_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.profile_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() || !self.settings.remove_profile(&name) {
+            self.profile_status = Some("没有可删除的同名档案".into());
+            cx.notify();
+            return;
+        }
+        match self.settings.save() {
+            Ok(_) => {
+                self.settings_draft.signing_profiles = self.settings.signing_profiles.clone();
+                self.settings_draft.active_signing_profile =
+                    self.settings.active_signing_profile.clone();
+                match self.settings.active_profile().cloned() {
+                    Some(profile) => self.apply_profile(&profile, window, cx),
+                    None => self.new_profile(window, cx),
+                }
+                self.profile_status = Some(format!("已删除签名档案: {name}"));
+            }
+            Err(e) => self.profile_status = Some(format!("签名档案删除保存失败: {e}")),
+        }
+        cx.notify();
+    }
+
+    fn pick_output_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("选择输出目录（存入签名档案）")),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.output_dir = Some(settings::absolutize(&path));
+                        app.profile_status = Some("输出目录已改，点保存档案后下次自动带出".into());
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 口令解析：输入框优先；为空时按档案环境变量名读取（env:VAR，
+    /// 与 CLI 同口径）。只返回字节，不记录来源值。
+    fn resolve_pass(
+        &self,
+        input: &Entity<InputState>,
+        env_input: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> Vec<u8> {
+        let typed = input.read(cx).value().as_bytes().to_vec();
+        if !typed.is_empty() {
+            return typed;
+        }
+        match settings::normalize_env_name(&env_input.read(cx).value()) {
+            Some(name) => std::env::var_os(&name)
+                .map(|v| v.to_string_lossy().as_bytes().to_vec())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
     }
 
     fn pick_apk(&mut self, cx: &mut Context<Self>) {
@@ -663,10 +951,11 @@ impl App {
             cx.notify();
             return;
         };
-        let mut ks_pass = self.ks_pass_input.read(cx).value().as_bytes().to_vec();
-        let mut key_pass = self.key_pass_input.read(cx).value().as_bytes().to_vec();
+        let mut ks_pass = self.resolve_pass(&self.ks_pass_input, &self.ks_env_input, cx);
+        let mut key_pass = self.resolve_pass(&self.key_pass_input, &self.key_env_input, cx);
         if ks_pass.is_empty() {
-            self.alias_status = Some("先输入密钥库口令再列出别名".into());
+            self.alias_status =
+                Some("先输入密钥库口令（或填口令环境变量 env:VAR）再列出别名".into());
             cx.notify();
             return;
         }
@@ -778,6 +1067,7 @@ impl App {
             self.apk
                 .as_ref()
                 .and_then(|(p, _)| p.parent().map(|d| d.join("report.json"))),
+            self.output_dir.as_ref().map(|d| d.join("report.json")),
         ]
         .into_iter()
         .flatten()
@@ -860,7 +1150,7 @@ impl App {
                     } else {
                         self.override_notes().join("/")
                     },
-                    file_name(&default_output(&input)),
+                    file_name(&match &self.output_dir { Some(dir) => dir.join(file_name(&default_output(&input))), None => default_output(&input) }),
                 ),
             );
             cx.notify();
@@ -868,19 +1158,25 @@ impl App {
         }
         self.confirm_pending = false;
         let alias = self.alias_input.read(cx).value().trim().to_string();
-        let mut ks_pass = self.ks_pass_input.read(cx).value().as_bytes().to_vec();
-        let mut key_pass = self.key_pass_input.read(cx).value().as_bytes().to_vec();
+        let mut ks_pass = self.resolve_pass(&self.ks_pass_input, &self.ks_env_input, cx);
+        let mut key_pass = self.resolve_pass(&self.key_pass_input, &self.key_env_input, cx);
         // 口令只进会话内存：取走后立即清空输入框，不落盘、不进日志。
         self.ks_pass_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.key_pass_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         if sign_mode == 0 && ks_pass.is_empty() {
-            self.log(true, "密钥库口令为空".into());
+            self.log(
+                true,
+                "密钥库口令为空（输入口令或填环境变量 env:VAR）".into(),
+            );
             cx.notify();
             return;
         }
-        let output = default_output(&input);
+        let output = match &self.output_dir {
+            Some(dir) => dir.join(file_name(&default_output(&input))),
+            None => default_output(&input),
+        };
         let config = self.effective_config();
         let r8_mapping_path = self.r8_mapping_path.clone();
         let auto_export = self.settings.auto_export_report;
@@ -1086,23 +1382,24 @@ impl App {
 
 fn card() -> Div {
     div()
-        .rounded(px(10.))
+        .rounded(px(12.))
         .border_1()
-        .border_color(rgb(border()))
-        .bg(rgb(panel()))
-        .p(px(14.))
+        .border_color(rgba_pick(border(), 0x99))
+        .bg(rgba_pick(panel(), 0xe8))
+        .shadow_sm()
+        .p(px(10.))
 }
 
 fn toggle(on: bool, disabled: bool) -> Div {
     let track = if disabled {
         toggle_disabled()
     } else if on {
-        blue_bright()
+        mac_green()
     } else {
         toggle_off()
     };
     div()
-        .w(px(42.))
+        .w(px(40.))
         .h(px(24.))
         .flex_shrink_0()
         .rounded_full()
@@ -1123,9 +1420,11 @@ fn toggle(on: bool, disabled: bool) -> Div {
 
 fn badge(text: &str, color: u32, bg: u32) -> Div {
     div()
-        .px(px(10.))
-        .py(px(5.))
-        .rounded(px(6.))
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(rgba_pick(border(), 0x80))
         .bg(rgb(bg))
         .text_size(px(12.))
         .text_color(rgb(color))
@@ -1137,15 +1436,15 @@ fn field(value: &str) -> Div {
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .h(px(38.))
+        .h(px(30.))
         .flex()
         .items_center()
-        .px(px(12.))
-        .rounded(px(7.))
+        .px(px(10.))
+        .rounded(px(8.))
         .border_1()
         .border_color(rgb(border()))
         .bg(rgb(inset()))
-        .text_size(px(13.))
+        .text_size(px(12.))
         .text_color(rgb(muted()))
         .whitespace_nowrap()
         .overflow_hidden()
@@ -1183,8 +1482,8 @@ fn ring(fraction: f32) -> AnyElement {
             arc(0.0, fraction.clamp(0.0, 1.0), blue_bright(), window);
         },
     )
-    .w(px(118.))
-    .h(px(118.))
+    .w(px(96.))
+    .h(px(96.))
     .flex_shrink_0()
     .into_any_element()
 }
@@ -1552,28 +1851,28 @@ impl App {
             _ => "⚒",
         };
         div()
-            .w(px(248.))
+            .w(px(202.))
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(rgb(sidebar()))
+            .bg(rgba_pick(sidebar(), 0xd9))
             .border_r_1()
             .border_color(rgb(border()))
-            .px(px(12.))
-            .py(px(16.))
+            .px(px(9.))
+            .py(px(11.))
             .gap(px(4.))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(7.))
                     .px(px(6.))
-                    .pb(px(16.))
+                    .pb(px(10.))
                     .child(
                         div()
                             .w(px(38.))
-                            .h(px(38.))
+                            .h(px(32.))
                             .rounded(px(9.))
                             .border_1()
                             .border_color(rgb(border()))
@@ -1581,7 +1880,7 @@ impl App {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(19.))
+                            .text_size(px(12.))
                             .text_color(rgb(blue_bright()))
                             .child("◆"),
                     )
@@ -1592,7 +1891,7 @@ impl App {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(19.))
+                                    .text_size(px(12.))
                                     .font_weight(FontWeight::BOLD)
                                     .child("android-shield"),
                             )
@@ -1600,7 +1899,7 @@ impl App {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(muted()))
-                                    .child("独立 Android 应用安全加固平台"),
+                                    .child("Android 应用加固平台"),
                             ),
                     ),
             )
@@ -1611,10 +1910,10 @@ impl App {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(8.))
+                    .gap(px(7.))
+                    .px(px(9.))
+                    .py(px(6.))
+                    .rounded(px(7.))
                     .when(active, |d| {
                         d.bg(if self.page == Page::Settings {
                             rgb(blue())
@@ -1628,7 +1927,7 @@ impl App {
                     .child(
                         div()
                             .w(px(20.))
-                            .text_size(px(16.))
+                            .text_size(px(12.))
                             .text_color(rgb(if active && self.page == Page::Settings {
                                 on_blue()
                             } else if active {
@@ -1645,7 +1944,7 @@ impl App {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(if active && self.page == Page::Settings {
                                         on_blue()
@@ -1691,6 +1990,123 @@ impl App {
             )
     }
 
+    /// 签名档案行（控制台内管理，保持简单）：档案 chips 选择切换，
+    /// 档案名输入 + 保存/新建/删除；口令不落盘，env:VAR 可免输。
+    fn profile_row(&self, cx: &mut Context<Self>) -> Div {
+        let active = self
+            .settings
+            .active_profile()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(muted()))
+                            .child("签名档案"),
+                    )
+                    .when(self.settings.signing_profiles.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(faint()))
+                                .child("暂无档案，填好下方配置后保存，下次不用重配"),
+                        )
+                    })
+                    .children(self.settings.signing_profiles.iter().map(|profile| {
+                        let name = profile.name.clone();
+                        let pick = name.clone();
+                        let sel = name == active;
+                        div()
+                            .id(SharedString::from(format!("profile-{name}")))
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(if sel { blue_bright() } else { border() }))
+                            .when(sel, |d| d.bg(rgb(selected())))
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.select_profile(pick.clone(), window, cx)
+                            }))
+                            .child(name)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.profile_name_input)),
+                    )
+                    .child(
+                        div()
+                            .id("save-profile")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, _, cx| app.save_profile(cx)))
+                            .child(badge("保存档案", text(), panel_2())),
+                    )
+                    .child(
+                        div()
+                            .id("new-profile")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, window, cx| app.new_profile(window, cx)))
+                            .child(badge("新建", text(), panel_2())),
+                    )
+                    .child(
+                        div()
+                            .id("delete-profile")
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.delete_profile(window, cx)),
+                            )
+                            .child(badge("删除", text(), panel_2())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.ks_env_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.key_env_input)),
+                    ),
+            )
+            .when(self.profile_status.is_some(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(muted()))
+                        .child(self.profile_status.clone().unwrap_or_default()),
+                )
+            })
+    }
+
     /// 签名材料区：密钥库模式（选择+alias 枚举+双口令）或
     /// PEM 模式（证书+私钥+私钥口令）。
     fn signing_body(&self, cx: &mut Context<Self>) -> Div {
@@ -1711,7 +2127,7 @@ impl App {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(10.))
+                        .gap(px(7.))
                         .child(
                             div()
                                 .flex_1()
@@ -1755,7 +2171,7 @@ impl App {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(10.))
+                        .gap(px(7.))
                         .child(
                             div()
                                 .flex_1()
@@ -1781,12 +2197,12 @@ impl App {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(7.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(13.))
+                            .text_size(px(12.))
                             .text_color(rgb(muted()))
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -1804,7 +2220,7 @@ impl App {
                             .border_1()
                             .border_color(rgb(border()))
                             .bg(rgb(panel_2()))
-                            .text_size(px(13.))
+                            .text_size(px(12.))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(selected())))
                             .on_click(cx.listener(|app, _, _, cx| app.pick_keystore(cx)))
@@ -1818,7 +2234,7 @@ impl App {
                             .rounded(px(7.))
                             .border_1()
                             .border_color(rgb(border()))
-                            .text_size(px(13.))
+                            .text_size(px(12.))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(selected())))
                             .on_click(cx.listener(|app, _, _, cx| app.list_aliases(cx)))
@@ -1833,7 +2249,7 @@ impl App {
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(10.))
+                    .gap(px(7.))
                     .child(
                         div()
                             .flex_1()
@@ -1931,7 +2347,7 @@ impl App {
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(10.))
+                    .gap(px(7.))
                     .child(
                         div()
                             .flex_1()
@@ -2095,12 +2511,12 @@ impl App {
             .min_w_0()
             .flex()
             .flex_col()
-            .p(px(16.))
-            .gap(px(12.))
+            .p(px(11.))
+            .gap(px(8.))
             // 五步流程条
             .child(
                 div()
-                    .h(px(64.))
+                    .h(px(48.))
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
@@ -2118,7 +2534,7 @@ impl App {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(7.))
                             .px(px(16.))
                             .when(active, |d| d.bg(rgb(blue())))
                             .child(
@@ -2138,7 +2554,7 @@ impl App {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(13.))
+                                    .text_size(px(12.))
                                     .text_color(rgb(if active {
                                         on_blue()
                                     } else if done {
@@ -2156,7 +2572,7 @@ impl App {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .text_size(px(14.))
+                                            .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(if active {
                                                 on_blue()
@@ -2179,7 +2595,7 @@ impl App {
                             .when(i < 4, |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(18.))
+                                        .text_size(px(12.))
                                         .text_color(rgb(faint()))
                                         .child("›"),
                                 )
@@ -2189,12 +2605,12 @@ impl App {
             // 依赖检测条
             .child(
                 div()
-                    .h(px(38.))
+                    .h(px(40.))
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(16.))
+                    .gap(px(11.))
                     .px(px(14.))
                     .rounded(px(8.))
                     .border_1()
@@ -2234,19 +2650,21 @@ impl App {
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    .gap(px(16.))
+                    .gap(px(11.))
                     // 左：应用配置
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .min_h_0()
+                            .id("console-left-scroll")
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .justify_between()
-                            .gap(px(12.))
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(16.))
+                                    .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("应用配置 / Configuration"),
                             )
@@ -2255,7 +2673,7 @@ impl App {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(14.))
+                                    .gap(px(7.))
                                     .child(
                                         div()
                                             .w(px(46.))
@@ -2268,7 +2686,7 @@ impl App {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(20.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(muted()))
                                             .child("▣"),
                                     )
@@ -2281,7 +2699,7 @@ impl App {
                                             .gap(px(4.))
                                             .child(
                                                 div()
-                                                    .text_size(px(15.))
+                                                    .text_size(px(12.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .whitespace_nowrap()
                                                     .overflow_hidden()
@@ -2303,7 +2721,7 @@ impl App {
                                             .border_1()
                                             .border_color(rgb(border()))
                                             .bg(rgb(panel_2()))
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .cursor_pointer()
                                             .hover(|s| s.bg(rgb(selected())))
                                             .on_click(cx.listener(|app, _, _, cx| app.pick_apk(cx)))
@@ -2318,7 +2736,7 @@ impl App {
                                             .border_1()
                                             .border_color(rgb(border()))
                                             .bg(rgb(panel_2()))
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .cursor_pointer()
                                             .hover(|s| s.bg(rgb(selected())))
                                             .on_click(cx.listener(|app, _, _, cx| {
@@ -2331,14 +2749,14 @@ impl App {
                                 card()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(12.))
+                                    .gap(px(8.))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
+                                            .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("加固范围 (--scope)"),
                                     )
-                                    .child(div().flex().flex_row().gap(px(10.)).children(
+                                    .child(div().flex().flex_row().gap(px(7.)).children(
                                         scopes.into_iter().enumerate().map(|(i, (t, s))| {
                                             let sel = i == self.scope;
                                             div()
@@ -2372,7 +2790,7 @@ impl App {
                                                         .justify_between()
                                                         .child(
                                                             div()
-                                                                .text_size(px(14.))
+                                                                .text_size(px(12.))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .child(t)
                                                         )
@@ -2402,7 +2820,7 @@ impl App {
                                         .gap(px(6.))
                                         .child(
                                             div()
-                                                .text_size(px(14.))
+                                                .text_size(px(12.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child("配置检查诊断"),
                                         )
@@ -2440,7 +2858,7 @@ impl App {
                                         .gap(px(6.))
                                         .child(
                                             div()
-                                                .text_size(px(14.))
+                                                .text_size(px(12.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child("报告摘要（三桶口径）"),
                                         )
@@ -2456,10 +2874,10 @@ impl App {
                                 card()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(10.))
+                                    .gap(px(7.))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
+                                            .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("核心防护策略"),
                                     )
@@ -2502,10 +2920,10 @@ impl App {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(10.))
+                                            .gap(px(7.))
                                             .child(
                                                 div()
-                                                    .text_size(px(14.))
+                                                    .text_size(px(12.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child("签名与输出配置"),
                                             )
@@ -2544,10 +2962,11 @@ impl App {
                                                     }),
                                             ),
                                     )
+                                    .child(self.profile_row(cx))
                                     .child(self.signing_body(cx))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(muted()))
                                             .child("方案: V2 + V3 签名 (纯 Rust shield-apk 引擎) | 16 KB 对齐打包"),
                                     )
@@ -2556,18 +2975,44 @@ impl App {
                                             .flex()
                                             .flex_row()
                                             .gap(px(8.))
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .child(
                                                 div()
                                                     .text_color(rgb(muted()))
-                                                    .child(match &self.output_path {
-                                                        Some(path) => {
+                                                    .child(match (&self.output_path, &self.output_dir) {
+                                                        (Some(path), _) => {
                                                             format!("输出路径: {}", file_name(path))
                                                         }
-                                                        None => "输出路径: <输入>-protected.apk"
-                                                            .into(),
+                                                        (None, Some(dir)) => format!(
+                                                            "输出目录: {}（档案）",
+                                                            dir.display()
+                                                        ),
+                                                        (None, None) => {
+                                                            "输出路径: <输入>-protected.apk".into()
+                                                        }
                                                     }),
                                             )
+                                            .child(
+                                                div()
+                                                    .id("pick-output-dir")
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|app, _, _, cx| {
+                                                        app.pick_output_dir(cx)
+                                                    }))
+                                                    .child(badge("选输出目录", text(), panel_2())),
+                                            )
+                                            .when(self.output_dir.is_some(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("clear-output-dir")
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|app, _, _, cx| {
+                                                            app.output_dir = None;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(badge("清除", text(), panel_2())),
+                                                )
+                                            })
 
                                     ),
                             ),
@@ -2575,14 +3020,16 @@ impl App {
                     // 右：执行与监控
                     .child(
                         div()
-                            .w(px(470.))
+                            .w(px(398.))
                             .flex_shrink_0()
+                            .id("console-right-scroll")
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(12.))
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(16.))
+                                    .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("加固执行与监控 / Progress & Log"),
                             )
@@ -2592,13 +3039,13 @@ impl App {
                                     .min_h_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(14.))
+                                    .gap(px(7.))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(18.))
+                                            .gap(px(8.))
                                             .child(ring(fraction))
                                             .child(
                                                 div()
@@ -2607,13 +3054,13 @@ impl App {
                                                     .gap(px(5.))
                                                     .child(
                                                         div()
-                                                            .text_size(px(40.))
+                                                            .text_size(px(30.))
                                                             .font_weight(FontWeight::BOLD)
                                                             .child(format!("{}%", (fraction * 100.0) as u32)),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(14.))
+                                                            .text_size(px(12.))
                                                             .font_weight(FontWeight::SEMIBOLD)
 .child(status),
                                                     )
@@ -2631,7 +3078,7 @@ impl App {
                                             .flex()
                                             .flex_col()
                                             .gap(px(9.))
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .children(
                                                 PipelineStep::ALL.iter().enumerate().map(
                                                     |(i, step)| {
@@ -2714,7 +3161,7 @@ impl App {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(10.))
+                                            .gap(px(7.))
                                             .child(
                                                 div()
                                                     .id("start-protect")
@@ -2732,7 +3179,7 @@ impl App {
                                                             app.start(window, cx)
                                                         },
                                                     ))
-                                                    .text_size(px(14.))
+                                                    .text_size(px(12.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(if has_apk && !running {
                                                         on_blue()
@@ -2749,7 +3196,7 @@ impl App {
                                                     .rounded(px(8.))
                                                     .border_1()
                                                     .border_color(rgb(border()))
-                                                    .text_size(px(14.))
+                                                    .text_size(px(12.))
                                                     .text_color(rgb(if running {
                                                         text()
                                                     } else {
@@ -2769,7 +3216,7 @@ impl App {
                                                     .rounded(px(8.))
                                                     .border_1()
                                                     .border_color(rgb(border()))
-                                                    .text_size(px(14.))
+                                                    .text_size(px(12.))
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(rgb(selected())))
                                                     .on_click(cx.listener(|app, _, _, cx| {
@@ -2796,13 +3243,13 @@ impl App {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.))
+            .gap(px(8.))
             .child(toggle(on, disabled))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.))
+                    .text_size(px(12.))
                     .text_color(rgb(if disabled { faint() } else { soft_text() }))
                     .child(label),
             )
@@ -2867,7 +3314,7 @@ impl App {
             .flex()
             .flex_col()
             .p(px(20.))
-            .gap(px(16.))
+            .gap(px(11.))
             .child(
                 div()
                     .flex()
@@ -2881,13 +3328,13 @@ impl App {
                             .gap(px(5.))
                             .child(
                                 div()
-                                    .text_size(px(24.))
+                                    .text_size(px(12.))
                                     .font_weight(FontWeight::BOLD)
                                     .child("全局系统设置 / Settings"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(12.))
                                     .text_color(rgb(muted()))
                                     .child("新建任务默认值与界面偏好；口令不落盘"),
                             )
@@ -2922,7 +3369,7 @@ impl App {
                             .border_1()
                             .border_color(rgb(border()))
                             .bg(rgb(panel_2()))
-                            .text_size(px(13.))
+                            .text_size(px(12.))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(selected())))
                             .on_click(cx.listener(|app, _, _, cx| {
@@ -2941,7 +3388,7 @@ impl App {
                             .py(px(10.))
                             .rounded(px(8.))
                             .bg(rgb(blue()))
-                            .text_size(px(13.))
+                            .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(on_blue()))
                             .cursor_pointer()
@@ -2958,19 +3405,22 @@ impl App {
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    .gap(px(16.))
+                    .gap(px(11.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .min_h_0()
+                            .id("settings-left-scroll")
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(16.))
+                            .gap(px(11.))
                             .child(
                                 card()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(13.))
+                                    .gap(px(9.))
                                     .child(
                                         div()
                                             .flex()
@@ -2979,7 +3429,7 @@ impl App {
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(16.))
+                                                    .text_size(px(12.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child("工具链与运行时路径"),
                                             )
@@ -3030,7 +3480,7 @@ impl App {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(12.))
+                                            .gap(px(8.))
                                             .child(
                                                 div()
                                                     .id("set-detect")
@@ -3047,7 +3497,7 @@ impl App {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
+                                                    .text_size(px(12.))
                                                     .child("自动探测 dist/ 预编译产物"),
                                             ),
                                     ),
@@ -3056,20 +3506,20 @@ impl App {
                                 card()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(13.))
+                                    .gap(px(9.))
                                     .child(
                                         div()
-                                            .text_size(px(16.))
+                                            .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("默认加固策略"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(muted()))
                                             .child("默认加固范围 (--scope)"),
                                     )
-                                    .child(div().flex().flex_row().gap(px(10.)).children(
+                                    .child(div().flex().flex_row().gap(px(7.)).children(
                                         ["core (推荐)", "app", "all"].into_iter().enumerate().map(
                                             |(i, t)| {
                                                 let sel = i == self.settings_draft.default_scope;
@@ -3090,7 +3540,7 @@ impl App {
                                                         border()
                                                     }))
                                                     .when(sel, |d| d.bg(rgb(selected())))
-                                                    .text_size(px(13.))
+                                                    .text_size(px(12.))
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |app, _, _, cx| {
                                                         app.settings_draft.default_scope = i;
@@ -3102,7 +3552,7 @@ impl App {
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(muted()))
                                             .child("默认配置文件 (--config)"),
                                     )
@@ -3110,7 +3560,7 @@ impl App {
                                         div()
                                             .flex()
                                             .flex_row()
-                                            .gap(px(10.))
+                                            .gap(px(7.))
                                             .child(
                                                 div().flex_1().min_w_0().child(field(
                                                     &draft
@@ -3165,25 +3615,25 @@ impl App {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(16.))
+                            .gap(px(11.))
                             .child(
                                 card()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(13.))
+                                    .gap(px(9.))
                                     .child(
                                         div()
-                                            .text_size(px(16.))
+                                            .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("外观与交互"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(muted()))
                                             .child("界面主题 (Theme)"),
                                     )
-                                    .child(div().flex().flex_row().gap(px(10.)).children(
+                                    .child(div().flex().flex_row().gap(px(7.)).children(
                                         themes.into_iter().enumerate().map(|(i, t)| {
                                             let sel = i == self.settings_draft.theme;
                                             div()
@@ -3201,7 +3651,7 @@ impl App {
                                                     border()
                                                 }))
                                                 .when(sel, |d| d.bg(rgb(selected())))
-                                                .text_size(px(13.))
+                                                .text_size(px(12.))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |app, _, _, cx| {
                                                     app.settings_draft.theme = i;
@@ -3212,7 +3662,7 @@ impl App {
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(muted()))
                                             .child("界面语言 (Language)"),
                                     )
@@ -3228,16 +3678,16 @@ impl App {
                                 card()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(13.))
+                                    .gap(px(9.))
                                     .child(
                                         div()
-                                            .text_size(px(16.))
+                                            .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("输出与审计报告"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(muted()))
                                             .child("输出文件命名规则"),
                                     )
@@ -3250,7 +3700,7 @@ impl App {
                                     ))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .text_color(rgb(muted()))
                                             .child("控制台日志级别 (Log Level)"),
                                     )
@@ -3279,7 +3729,7 @@ impl App {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.))
+            .gap(px(7.))
             .child(div().flex_1().min_w_0().child(field(value)));
         if kind != "ndk" {
             row = row.child(
@@ -3313,7 +3763,7 @@ impl App {
             .flex()
             .flex_col()
             .gap(px(7.))
-            .child(div().text_size(px(13.)).child(label.to_string()))
+            .child(div().text_size(px(12.)).child(label.to_string()))
             .child(row.child(badge(state, color, panel_2())))
     }
 
@@ -3329,7 +3779,7 @@ impl App {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.))
+            .gap(px(8.))
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
                 match id {
@@ -3356,7 +3806,7 @@ impl App {
                 cx.notify();
             }))
             .child(toggle(on, false))
-            .child(div().text_size(px(13.)).child(label))
+            .child(div().text_size(px(12.)).child(label))
     }
 }
 
@@ -3373,7 +3823,7 @@ impl App {
                 .border_color(rgb(border()))
                 .when(primary, |d| d.bg(rgb(blue())).text_color(rgb(on_blue())))
                 .when(!primary, |d| d.bg(rgb(panel_2())))
-                .text_size(px(13.))
+                .text_size(px(12.))
                 .cursor_pointer()
                 .child(label)
         };
@@ -3389,16 +3839,16 @@ impl App {
                     .w(px(420.))
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
+                    .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(16.))
+                            .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("设置有未保存改动"),
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(12.))
                             .text_color(rgb(muted()))
                             .child("保存后离开，或放弃本次改动；取消则留在设置页继续编辑。"),
                     )
@@ -3407,7 +3857,7 @@ impl App {
                             .flex()
                             .flex_row()
                             .justify_end()
-                            .gap(px(10.))
+                            .gap(px(7.))
                             .child(button("leave-cancel", "取消", false).on_click(cx.listener(
                                 |app, _, _, cx| {
                                     app.pending_leave_settings = false;
@@ -3477,21 +3927,29 @@ impl Render for App {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(bg()))
+            // 系统字体观感：macOS 用系统 UI 字体，其余平台回退无衬线。
+            .font_family(if cfg!(target_os = "macos") {
+                ".AppleSystemUIFont"
+            } else {
+                "sans-serif"
+            })
+            .bg(rgba_pick(bg(), 0xf2))
             .text_color(rgb(text()))
             .child(
                 div()
-                    .h(px(38.))
+                    .h(px(40.))
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(22.))
-                    .px(px(16.))
+                    .gap(px(14.))
+                    .px(px(14.))
+                    // 透明标题栏下给 macOS 红绿灯留位（其余平台不留）。
+                    .when(cfg!(target_os = "macos"), |d| d.pl(px(78.)))
                     .border_b_1()
                     .border_color(rgb(border()))
-                    .bg(rgb(sidebar()))
-                    .text_size(px(13.))
+                    .bg(rgba_pick(sidebar(), 0xd9))
+                    .text_size(px(12.))
                     .text_color(rgb(muted()))
                     .children(menus.into_iter().map(|m| div().child(m))),
             )
@@ -3517,10 +3975,18 @@ fn main() {
     gpui_kit::application().run(|cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // 真毛玻璃：平台支持时窗口背景模糊（macOS），
+                // 不支持的平台回退为半透明近似，不夸大。
+                window_background: WindowBackgroundAppearance::Blurred,
+                titlebar: Some(TitlebarOptions {
+                    title: Some("android-shield".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.), px(13.))),
+                }),
                 ..Default::default()
             },
             cx,

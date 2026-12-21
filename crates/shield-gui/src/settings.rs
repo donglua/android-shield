@@ -1,14 +1,72 @@
 //! `gui-settings.toml` 持久化（`docs/rfc-gui.md` §2.4）。
 //!
 //! 文件固定存放在平台配置目录 `dirs::config_dir()/android-shield/`，
-//! 禁止相对路径与工作目录依赖。只保存新建任务默认值与界面偏好；
-//! 口令、密钥库路径与当次运行覆盖永不写入本文件。格式为扁平
-//! TOML 子集（`key = value`），未知键忽略以便向前兼容，非法值
-//! 回退到内置默认并由调用方提示。
+//! 禁止相对路径与工作目录依赖。保存新建任务默认值、界面偏好与
+//! 签名档案（路径/alias/口令环境变量名）；口令本身与当次运行
+//! 覆盖永不写入本文件。格式为 TOML 子集（扁平键 +
+//! `[[signing_profiles]]` 数组表），未知键忽略以便向前兼容，
+//! 非法值回退到内置默认并由调用方提示。
 
 use std::path::{Path, PathBuf};
 
-/// 全局设置：仅作为新建任务的初始值（配置优先级第 2 层）。
+/// 签名档案：只存路径、alias 与口令环境变量名，绝不存口令。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SigningProfile {
+    pub name: String,
+    /// 0 密钥库（JKS/PKCS#12） 1 PEM 证书+私钥。
+    pub mode: usize,
+    pub keystore: Option<PathBuf>,
+    pub alias: String,
+    pub pem_cert: Option<PathBuf>,
+    pub pem_key: Option<PathBuf>,
+    pub output_dir: Option<PathBuf>,
+    /// 密钥库口令环境变量名（仅名字，值不落盘；与 CLI `env:VAR` 同口径）。
+    pub ks_pass_env: Option<String>,
+    /// 私钥口令环境变量名（仅名字）。
+    pub key_pass_env: Option<String>,
+}
+
+impl SigningProfile {
+    /// 档案引用的路径中已失效（不存在）的项，供界面明示警告。
+    pub fn missing_paths(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        for (label, path, dir) in [
+            ("密钥库", &self.keystore, false),
+            ("PEM 证书", &self.pem_cert, false),
+            ("PEM 私钥", &self.pem_key, false),
+            ("输出目录", &self.output_dir, true),
+        ] {
+            if let Some(path) = path {
+                let ok = if dir { path.is_dir() } else { path.is_file() };
+                if !ok {
+                    missing.push(label);
+                }
+            }
+        }
+        missing
+    }
+}
+
+/// 环境变量名合法性：字母/下划线开头，字母数字下划线组成。
+pub fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 归一化口令环境变量输入：接受 `env:VAR` 或 `VAR`，空返回 None。
+pub fn normalize_env_name(raw: &str) -> Option<String> {
+    let name = raw.trim().strip_prefix("env:").unwrap_or(raw.trim()).trim();
+    if name.is_empty() {
+        None
+    } else if valid_env_name(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+/// 全局设置：新建任务初始值（配置优先级第 2 层）+ 签名档案。
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuiSettings {
     /// 0 深色 1 浅色 2 跟随系统。
@@ -30,6 +88,10 @@ pub struct GuiSettings {
     pub bridge_dex: Option<PathBuf>,
     /// 显式指定的 native 库目录（绝对路径），优先于自动探测。
     pub native_lib_dir: Option<PathBuf>,
+    /// 签名档案列表（不含口令）。
+    pub signing_profiles: Vec<SigningProfile>,
+    /// 上次选中的签名档案名，启动自动带出。
+    pub active_signing_profile: Option<String>,
 }
 
 impl Default for GuiSettings {
@@ -46,6 +108,8 @@ impl Default for GuiSettings {
             default_config: None,
             bridge_dex: None,
             native_lib_dir: None,
+            signing_profiles: Vec::new(),
+            active_signing_profile: None,
         }
     }
 }
@@ -88,8 +152,7 @@ pub fn absolutize(path: &Path) -> PathBuf {
     out
 }
 
-fn toml_string(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+fn toml_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for ch in raw.chars() {
@@ -162,19 +225,127 @@ impl GuiSettings {
             ("native_lib_dir", &self.native_lib_dir),
         ] {
             if let Some(path) = path {
-                out.push_str(&format!("{key} = {}\n", toml_string(&absolutize(path))));
+                out.push_str(&format!(
+                    "{key} = {}\n",
+                    toml_string(&absolutize(path).to_string_lossy())
+                ));
+            }
+        }
+        if let Some(active) = &self.active_signing_profile {
+            out.push_str(&format!(
+                "active_signing_profile = {}\n",
+                toml_string(active)
+            ));
+        }
+        for profile in &self.signing_profiles {
+            out.push_str("\n[[signing_profiles]]\n");
+            out.push_str(&format!("name = {}\n", toml_string(&profile.name)));
+            out.push_str(&format!("mode = {}\n", profile.mode.min(1)));
+            if !profile.alias.is_empty() {
+                out.push_str(&format!("alias = {}\n", toml_string(&profile.alias)));
+            }
+            for (key, path) in [
+                ("keystore", &profile.keystore),
+                ("pem_cert", &profile.pem_cert),
+                ("pem_key", &profile.pem_key),
+                ("output_dir", &profile.output_dir),
+            ] {
+                if let Some(path) = path {
+                    out.push_str(&format!(
+                        "{key} = {}\n",
+                        toml_string(&absolutize(path).to_string_lossy())
+                    ));
+                }
+            }
+            for (key, env) in [
+                ("ks_pass_env", &profile.ks_pass_env),
+                ("key_pass_env", &profile.key_pass_env),
+            ] {
+                if let Some(env) = env {
+                    out.push_str(&format!("{key} = {}\n", toml_string(env)));
+                }
             }
         }
         out
     }
 
-    /// 解析扁平 TOML 子集。未知键忽略；非法行/非法值返回错误，
+    /// 当前选中的签名档案（名字失效时回退第一个，无档案为 None）。
+    pub fn active_profile(&self) -> Option<&SigningProfile> {
+        self.active_signing_profile
+            .as_deref()
+            .and_then(|name| self.signing_profiles.iter().find(|p| p.name == name))
+            .or_else(|| self.signing_profiles.first())
+    }
+
+    /// 按名选择档案；不存在返回 false 且不改选中态。
+    pub fn select_profile(&mut self, name: &str) -> bool {
+        if self.signing_profiles.iter().any(|p| p.name == name) {
+            self.active_signing_profile = Some(name.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 新增或更新档案（同名覆盖）并设为当前选中。
+    pub fn upsert_profile(&mut self, profile: SigningProfile) {
+        match self
+            .signing_profiles
+            .iter_mut()
+            .find(|p| p.name == profile.name)
+        {
+            Some(slot) => *slot = profile.clone(),
+            None => self.signing_profiles.push(profile.clone()),
+        }
+        self.active_signing_profile = Some(profile.name);
+    }
+
+    /// 删除档案；删的是当前选中时选中态移到剩余第一个。
+    pub fn remove_profile(&mut self, name: &str) -> bool {
+        let before = self.signing_profiles.len();
+        self.signing_profiles.retain(|p| p.name != name);
+        if self.signing_profiles.len() == before {
+            return false;
+        }
+        if self.active_signing_profile.as_deref() == Some(name) {
+            self.active_signing_profile = self.signing_profiles.first().map(|p| p.name.clone());
+        }
+        true
+    }
+
+    /// 解析 TOML 子集（扁平键 + `[[signing_profiles]]`）。未知键忽略；非法行/非法值返回错误，
     /// 调用方回退默认并提示，不静默吞掉损坏的设置文件。
     pub fn parse_toml(text: &str) -> Result<Self, String> {
         let mut settings = Self::default();
+        let mut profile: Option<SigningProfile> = None;
+        let flush =
+            |settings: &mut Self, profile: &mut Option<SigningProfile>| -> Result<(), String> {
+                if let Some(done) = profile.take() {
+                    if done.name.trim().is_empty() {
+                        return Err("签名档案缺少 name".into());
+                    }
+                    if settings
+                        .signing_profiles
+                        .iter()
+                        .any(|p| p.name == done.name)
+                    {
+                        return Err(format!("签名档案重名: {}", done.name));
+                    }
+                    settings.signing_profiles.push(done);
+                }
+                Ok(())
+            };
         for (index, raw) in text.lines().enumerate() {
             let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                flush(&mut settings, &mut profile)?;
+                if line == "[[signing_profiles]]" {
+                    profile = Some(SigningProfile::default());
+                }
+                // 未知表头忽略，其下键按未知键处理（不误入档案）。
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
@@ -188,6 +359,48 @@ impl GuiSettings {
                 _ => None,
             };
             let bad = || format!("第 {} 行 {key} 值非法: {value}", index + 1);
+            if let Some(profile) = profile.as_mut() {
+                match key {
+                    "name" => profile.name = parse_toml_string(value).ok_or_else(bad)?,
+                    "mode" => {
+                        profile.mode = value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|v| *v <= 1)
+                            .ok_or_else(bad)?
+                    }
+                    "alias" => profile.alias = parse_toml_string(value).ok_or_else(bad)?,
+                    "keystore" | "pem_cert" | "pem_key" | "output_dir" => {
+                        let parsed = parse_toml_string(value).ok_or_else(bad)?;
+                        let path = if parsed.trim().is_empty() {
+                            None
+                        } else {
+                            Some(absolutize(Path::new(parsed.trim())))
+                        };
+                        match key {
+                            "keystore" => profile.keystore = path,
+                            "pem_cert" => profile.pem_cert = path,
+                            "pem_key" => profile.pem_key = path,
+                            _ => profile.output_dir = path,
+                        }
+                    }
+                    "ks_pass_env" | "key_pass_env" => {
+                        let parsed = parse_toml_string(value).ok_or_else(bad)?;
+                        let env = normalize_env_name(&parsed);
+                        if env.is_none() && !parsed.trim().is_empty() {
+                            return Err(bad());
+                        }
+                        if key == "ks_pass_env" {
+                            profile.ks_pass_env = env;
+                        } else {
+                            profile.key_pass_env = env;
+                        }
+                    }
+                    // 档案内未知键忽略（向前兼容）；口令类键永不接受。
+                    _ => {}
+                }
+                continue;
+            }
             match key {
                 "theme" => {
                     settings.theme = value
@@ -219,6 +432,14 @@ impl GuiSettings {
                 "auto_r8_mapping" => {
                     settings.auto_r8_mapping = bool_value(value).ok_or_else(bad)?
                 }
+                "active_signing_profile" => {
+                    let parsed = parse_toml_string(value).ok_or_else(bad)?;
+                    settings.active_signing_profile = if parsed.trim().is_empty() {
+                        None
+                    } else {
+                        Some(parsed)
+                    };
+                }
                 "default_config" | "bridge_dex" | "native_lib_dir" => {
                     let parsed = parse_toml_string(value).ok_or_else(bad)?;
                     let path = if parsed.trim().is_empty() {
@@ -236,6 +457,7 @@ impl GuiSettings {
                 _ => {}
             }
         }
+        flush(&mut settings, &mut profile)?;
         Ok(settings)
     }
 
@@ -296,6 +518,18 @@ mod tests {
             bridge_dex: Some(PathBuf::from("/tmp/dist/bridge/vmp-bridge.dex")),
             native_lib_dir: None,
             auto_r8_mapping: true,
+            signing_profiles: vec![SigningProfile {
+                name: "release".into(),
+                mode: 0,
+                keystore: Some(PathBuf::from("/tmp/keys/release.jks")),
+                alias: "app".into(),
+                pem_cert: None,
+                pem_key: None,
+                output_dir: Some(PathBuf::from("/tmp/out")),
+                ks_pass_env: Some("SHIELD_KS_PASS".into()),
+                key_pass_env: None,
+            }],
+            active_signing_profile: Some("release".into()),
         };
         let parsed = GuiSettings::parse_toml(&settings.to_toml()).unwrap();
         assert_eq!(parsed, settings);
@@ -329,9 +563,65 @@ mod tests {
 
     #[test]
     fn no_password_fields_in_serialized_form() {
-        let text = GuiSettings::default().to_toml().to_lowercase();
-        for forbidden in ["password", "passwd", "keystore", "alias"] {
+        // 档案可存路径/alias/环境变量名，但口令本身永不落盘。
+        let mut settings = GuiSettings::default();
+        settings.upsert_profile(SigningProfile {
+            name: "release".into(),
+            keystore: Some(PathBuf::from("/tmp/release.jks")),
+            alias: "app".into(),
+            ks_pass_env: Some("SHIELD_KS_PASS".into()),
+            ..SigningProfile::default()
+        });
+        let text = settings.to_toml().to_lowercase();
+        for forbidden in ["password", "passwd", "pass:", "secret"] {
             assert!(!text.contains(forbidden), "{forbidden} in {text}");
         }
+        assert!(text.contains("ks_pass_env"));
+    }
+
+    #[test]
+    fn profiles_switch_remove_and_bad_values() {
+        let mut settings = GuiSettings::default();
+        settings.upsert_profile(SigningProfile {
+            name: "a".into(),
+            ..SigningProfile::default()
+        });
+        settings.upsert_profile(SigningProfile {
+            name: "b".into(),
+            mode: 1,
+            ..SigningProfile::default()
+        });
+        assert_eq!(settings.active_profile().unwrap().name, "b");
+        assert!(settings.select_profile("a"));
+        assert_eq!(settings.active_profile().unwrap().name, "a");
+        assert!(!settings.select_profile("missing"));
+        // 往返后选中态与多档案保留。
+        let parsed = GuiSettings::parse_toml(&settings.to_toml()).unwrap();
+        assert_eq!(parsed.signing_profiles.len(), 2);
+        assert_eq!(parsed.active_profile().unwrap().name, "a");
+        let mut parsed = parsed;
+        assert!(parsed.remove_profile("a"));
+        assert_eq!(parsed.active_profile().unwrap().name, "b");
+        assert!(!parsed.remove_profile("a"));
+        // 非法 mode / 环境变量名 / 重名 / 缺 name 均报错回退。
+        assert!(GuiSettings::parse_toml("[[signing_profiles]]\nname=\"x\"\nmode=9\n").is_err());
+        assert!(GuiSettings::parse_toml(
+            "[[signing_profiles]]\nname=\"x\"\nks_pass_env=\"1BAD\"\n"
+        )
+        .is_err());
+        assert!(GuiSettings::parse_toml(
+            "[[signing_profiles]]\nname=\"x\"\n[[signing_profiles]]\nname=\"x\"\n"
+        )
+        .is_err());
+        assert!(GuiSettings::parse_toml("[[signing_profiles]]\nmode=0\n").is_err());
+        // env: 前缀归一化为纯变量名。
+        let parsed = GuiSettings::parse_toml(
+            "[[signing_profiles]]\nname=\"x\"\nks_pass_env=\"env:MY_PASS\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.signing_profiles[0].ks_pass_env.as_deref(),
+            Some("MY_PASS")
+        );
     }
 }
