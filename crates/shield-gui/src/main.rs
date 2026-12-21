@@ -4201,13 +4201,14 @@ impl Render for App {
                 cx,
             );
         }
-        let menus = [
-            "文件 (File)",
-            "配置 (Config)",
-            "检查与验证 (Inspect)",
-            "工具箱 (Tools)",
-            "日志 (Logs)",
-            "帮助 (Help)",
+        // 顶栏菜单接真实动作，不做纯文本假入口。
+        let menus: [(&str, &str); 6] = [
+            ("文件 (File)", "选择 APK"),
+            ("配置 (Config)", "全局设置"),
+            ("检查与验证 (Inspect)", "配置检查"),
+            ("工具箱 (Tools)", "查看报告"),
+            ("日志 (Logs)", "仅看警告"),
+            ("帮助 (Help)", "使用说明"),
         ];
         div()
             .relative()
@@ -4238,7 +4239,34 @@ impl Render for App {
                     .bg(rgb(sidebar()))
                     .text_size(px(12.))
                     .text_color(rgb(muted()))
-                    .children(menus.into_iter().map(|m| div().child(m))),
+                    .children(menus.into_iter().enumerate().map(|(i, (m, hint))| {
+                        div()
+                            .id(("top-menu", i))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgb(selected())))
+                            .child(format!("{m} · {hint}"))
+                            .on_click(cx.listener(move |this, _, _, cx| match i {
+                                0 => this.pick_apk(cx),
+                                1 => this.navigate(Page::Settings, cx),
+                                2 => this.check_config(cx),
+                                3 => this.view_report(cx),
+                                4 => {
+                                    this.log_warn_only = !this.log_warn_only;
+                                    cx.notify();
+                                }
+                                _ => this.navigate(
+                                    Page::Placeholder(
+                                        "帮助",
+                                        "使用说明",
+                                        "控制台选择或拖入 APK，选签名档案后点「开始加固」；「配置检查」先查问题，「查看报告」看三桶摘要。口令只进会话内存或 env:VAR，不落盘。",
+                                    ),
+                                    cx,
+                                ),
+                            }))
+                    })),
             )
             .child(
                 div()
@@ -4261,7 +4289,90 @@ impl Render for App {
     }
 }
 
+/// 无头冒烟：shield-gui --smoke-protect <apk> <keystore> <alias> <output>
+/// 口令只从环境变量 SHIELD_SMOKE_KS_PASS / SHIELD_SMOKE_KEY_PASS 读，
+/// 复用 GUI 的 load_signing/probe/run_protect/报告摘要路径，供 CI 与
+/// 真实 APK+密钥库点完一轮的等价验证；不打开窗口。
+fn smoke_protect(args: &[String]) -> i32 {
+    let (apk, keystore, alias, output) = (
+        PathBuf::from(&args[0]),
+        PathBuf::from(&args[1]),
+        args[2].clone(),
+        PathBuf::from(&args[3]),
+    );
+    let mut ks_pass = std::env::var("SHIELD_SMOKE_KS_PASS")
+        .unwrap_or_default()
+        .into_bytes();
+    let mut key_pass = std::env::var("SHIELD_SMOKE_KEY_PASS")
+        .unwrap_or_default()
+        .into_bytes();
+    if ks_pass.is_empty() {
+        eprintln!("smoke: SHIELD_SMOKE_KS_PASS 未设置");
+        return 2;
+    }
+    let signing = match load_signing(&keystore, &mut ks_pass, &mut key_pass, &alias) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("smoke: 签名材料加载失败: {e}");
+            return 1;
+        }
+    };
+    ks_pass.fill(0);
+    key_pass.fill(0);
+    let settings = GuiSettings::default();
+    let dir = output.parent().map(|d| d.to_path_buf());
+    let request = ProtectRequest {
+        input_apk: apk,
+        output_apk: output.clone(),
+        report_path: dir.as_ref().map(|d| d.join("report.json")),
+        mapping_path: dir.as_ref().map(|d| d.join("vmp-mapping.txt")),
+        config: Config::default(),
+        r8_mapping: None,
+        bridge_dex: probe_bridge_dex(&settings),
+        native_libraries: probe_native_libraries(&settings),
+    };
+    let cancel = CancelToken::default();
+    match run_protect(&request, &signing, &cancel, &mut |event| {
+        if let PipelineEvent::Log { warn, message } = event {
+            eprintln!("{} {message}", if warn { "WARN" } else { "INFO" });
+        }
+    }) {
+        Ok(report) => {
+            println!(
+                "smoke ok: output={} virtualized={} own_plaintext={}",
+                output.display(),
+                report.coverage.protected_methods,
+                report.coverage.own_plaintext_methods
+            );
+            if let Some(dir) = dir {
+                if let Ok(text) = std::fs::read_to_string(dir.join("report.json")) {
+                    for line in summarize_report_json(&text) {
+                        println!("report: {line}");
+                    }
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("smoke: 加固失败: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .first()
+        .map(|a| a == "--smoke-protect")
+        .unwrap_or(false)
+    {
+        if args.len() != 5 {
+            eprintln!("usage: shield-gui --smoke-protect <apk> <keystore> <alias> <output>");
+            std::process::exit(2);
+        }
+        std::process::exit(smoke_protect(&args[1..]));
+    }
     gpui_kit::application().run(|cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
