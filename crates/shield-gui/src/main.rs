@@ -5,10 +5,12 @@
 //! DEX 加密默认关、未实现能力标「规划中」禁用、无暂停按钮、无虚构
 //! 授权/CPU 信息。流水线执行走 shield-runner（进程内），不套壳 CLI。
 
+mod cli_cmd;
 mod settings;
+mod theme;
+mod widgets;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -18,196 +20,10 @@ use gpui_kit::*;
 use settings::{GuiSettings, SigningProfile};
 use shield_runner::config::{Config, Scope};
 use shield_runner::{run_protect, CancelToken, PipelineEvent, PipelineStep, ProtectRequest};
-
-/// 条件链式修饰（GPUI 的 FluentBuilder 未经 gpui-kit 再导出，本地补齐）。
-trait WhenExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond {
-            f(self)
-        } else {
-            self
-        }
-    }
-}
-impl<T> WhenExt for T {}
-
-// ---- Material Design 3 色彩角色（种子色 #1B6EF3，深/浅双主题）----
-// 当前是否浅色由 App::render 按设置（深/浅/跟随系统）写入，
-// 取色函数据此返回对应 token，避免把 palette 穿过每个组件签名。
-// 旧函数名映射到 MD3 角色：bg=surface、sidebar/panel=surfaceContainerLow、
-// panel_2=surfaceContainer、inset=surfaceContainerLowest、border=outlineVariant、
-// text=onSurface、muted=onSurfaceVariant、faint=outline、blue=primary、
-// selected=secondaryContainer、on_blue=onPrimary（深色浅蓝底深字，严格 MD3）。
-static LIGHT: AtomicBool = AtomicBool::new(false);
-
-fn pick(dark: u32, light: u32) -> u32 {
-    if LIGHT.load(Ordering::Relaxed) {
-        light
-    } else {
-        dark
-    }
-}
-
-fn bg() -> u32 {
-    pick(0x101318, 0xf8f9fc)
-} // surface
-fn sidebar() -> u32 {
-    pick(0x181c23, 0xf2f4f9)
-} // surfaceContainerLow
-fn panel() -> u32 {
-    pick(0x181c23, 0xf2f4f9)
-} // surfaceContainerLow (Filled Card)
-fn panel_2() -> u32 {
-    pick(0x1c2028, 0xeceff6)
-} // surfaceContainer
-fn surface_high() -> u32 {
-    pick(0x262b35, 0xe6eaf2)
-} // surfaceContainerHigh
-fn inset() -> u32 {
-    pick(0x0b0e13, 0xffffff)
-} // surfaceContainerLowest
-fn border() -> u32 {
-    pick(0x434854, 0xc3c7d5)
-} // outlineVariant
-#[allow(dead_code)]
-fn outline() -> u32 {
-    pick(0x8d92a0, 0x737885)
-}
-fn text() -> u32 {
-    pick(0xe2e5ee, 0x191c22)
-} // onSurface
-fn muted() -> u32 {
-    pick(0xc3c7d5, 0x434854)
-} // onSurfaceVariant
-fn faint() -> u32 {
-    pick(0x8d92a0, 0x737885)
-} // outline
-fn blue() -> u32 {
-    pick(0xadc6ff, 0x1b5fd1)
-} // primary
-fn blue_bright() -> u32 {
-    pick(0xadc6ff, 0x1b5fd1)
-} // primary
-fn primary_container() -> u32 {
-    pick(0x004498, 0xd8e2ff)
-}
-fn on_primary_container() -> u32 {
-    pick(0xd8e2ff, 0x001a43)
-}
-/// 五步条/scope 选中浅底：primaryContainer 向 surface 稀释，
-/// 深色避免饱和蓝底（对齐 MD3 效果图），文字仍 onPrimaryContainer。
-fn primary_container_soft() -> u32 {
-    pick(0x1e3350, 0xd8e2ff)
-}
-fn selected() -> u32 {
-    pick(0x3c475b, 0xd7e2f9)
-} // secondaryContainer
-fn on_secondary_container() -> u32 {
-    pick(0xd7e2f9, 0x101c2d)
-}
-#[allow(dead_code)]
-fn tertiary_container() -> u32 {
-    pick(0x004d61, 0xc0ecff)
-}
-#[allow(dead_code)]
-fn on_tertiary_container() -> u32 {
-    pick(0xc0ecff, 0x001f29)
-}
-fn yellow() -> u32 {
-    pick(0xf7bd56, 0x8a5300)
-} // warning
-#[allow(dead_code)]
-fn warning_container() -> u32 {
-    pick(0x683d00, 0xffdead)
-}
-#[allow(dead_code)]
-fn on_warning_container() -> u32 {
-    pick(0xffdead, 0x2c1700)
-}
-fn soft_text() -> u32 {
-    pick(0xc3c7d5, 0x434854)
-} // onSurfaceVariant
-fn on_blue() -> u32 {
-    pick(0x002e6b, 0xffffff)
-} // onPrimary
-fn green() -> u32 {
-    pick(0x7fda9e, 0x176b3a)
-} // success
-#[allow(dead_code)]
-fn success_container() -> u32 {
-    pick(0x00522a, 0xc8f1d5)
-}
-#[allow(dead_code)]
-fn on_success_container() -> u32 {
-    pick(0xc8f1d5, 0x00210e)
-}
-fn error() -> u32 {
-    pick(0xffb4ab, 0xba1a1a)
-}
-#[allow(dead_code)]
-fn error_container() -> u32 {
-    pick(0x93000a, 0xffdad6)
-}
-#[allow(dead_code)]
-fn on_error_container() -> u32 {
-    pick(0xffdad6, 0x410002)
-}
-#[allow(dead_code)]
-fn info() -> u32 {
-    pick(0x93ccff, 0x006399)
-}
-fn ring_track() -> u32 {
-    pick(0x434854, 0xe1e4ee)
-} // surfaceVariant
-fn disabled_blue() -> u32 {
-    pick(0x313743, 0xe0e5ee)
-} // surfaceContainerHighest
-fn toggle_disabled() -> u32 {
-    pick(0x262b35, 0xe6eaf2)
-} // surfaceContainerHigh
-fn toggle_off() -> u32 {
-    pick(0x262b35, 0xe6eaf2)
-} // surfaceContainerHigh
-fn rgba_pick(color: u32, alpha: u32) -> gpui_kit::Rgba {
-    rgba((color << 8) | alpha)
-}
-
-/// MD3 state layer：把 overlay 按 alpha 混入底色（hover 8% / focus·pressed 10%）。
-/// 纯 u32 sRGB 混合，不假设 Hsla 字段公开。
-fn state_layer(base: u32, overlay: u32, alpha: f32) -> u32 {
-    let a = alpha.clamp(0.0, 1.0);
-    let mix = |shift: u32| {
-        let b = ((base >> shift) & 0xff) as f32;
-        let o = ((overlay >> shift) & 0xff) as f32;
-        (b + (o - b) * a).round() as u32
-    };
-    (mix(16) << 16) | (mix(8) << 8) | mix(0)
-}
-
-/// WCAG 相对亮度与对比度（token 配对回归用，见 md3_tests）。
-#[cfg(test)]
-fn relative_luminance(color: u32) -> f32 {
-    let lin = |shift: u32| {
-        let v = ((color >> shift) & 0xff) as f32 / 255.0;
-        if v <= 0.03928 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * lin(16) + 0.7152 * lin(8) + 0.0722 * lin(0)
-}
-
-#[cfg(test)]
-fn contrast_ratio(a: u32, b: u32) -> f32 {
-    let (x, y) = (relative_luminance(a), relative_luminance(b));
-    let (hi, lo) = if x >= y { (x, y) } else { (y, x) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
-fn knob_disabled() -> u32 {
-    pick(0x8d92a0, 0x737885)
-} // outline
+use theme::*;
+// 显式导入覆盖 gpui_kit::* 同名 Hsla 函数。
+use theme::{blue, green, yellow};
+use widgets::*;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -1480,156 +1296,6 @@ impl App {
             cx.notify();
         }
     }
-}
-
-// ---- 小组件 ----
-
-fn card() -> Div {
-    // MD3 Filled Card：surfaceContainerLow + outlineVariant，L0 无阴影。
-    div()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(rgb(border()))
-        .bg(rgb(panel()))
-        .p(px(10.))
-}
-
-fn toggle(on: bool, disabled: bool) -> Div {
-    // MD3 Switch：44x24，ON 轨 primary + onPrimary 滑块带 ✓；
-    // OFF 轨 surfaceContainerHigh + outline 描边 + outline 小滑块。
-    let track = if disabled {
-        toggle_disabled()
-    } else if on {
-        blue()
-    } else {
-        toggle_off()
-    };
-    div()
-        .w(px(44.))
-        .h(px(24.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(rgb(track))
-        .when(!on, |d| d.border_1().border_color(rgb(outline())))
-        .flex()
-        .flex_row()
-        .items_center()
-        .px(px(3.))
-        .when(on, |d| d.justify_end())
-        .child(
-            div()
-                .w(px(if on { 18. } else { 14. }))
-                .h(px(if on { 18. } else { 14. }))
-                .rounded_full()
-                .bg(rgb(if disabled {
-                    knob_disabled()
-                } else if on {
-                    on_blue()
-                } else {
-                    outline()
-                }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.))
-                .text_color(rgb(blue()))
-                .when(on && !disabled, |d| d.child("✓")),
-        )
-}
-
-fn badge(text: &str, color: u32, bg: u32) -> Div {
-    div()
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgba_pick(border(), 0x80))
-        .bg(rgb(bg))
-        .text_size(px(12.))
-        .text_color(rgb(color))
-        .child(text.to_string())
-}
-
-fn field(value: &str) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .h(px(32.))
-        .flex()
-        .items_center()
-        .px(px(10.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(rgb(border()))
-        .bg(rgb(inset()))
-        .text_size(px(12.))
-        .text_color(rgb(muted()))
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .child(value.to_string())
-}
-
-/// Material Symbols 形态静态图标：内嵌 SVG 路径（24 viewBox，currentColor），
-/// 不引入图标字体/大依赖；描边风格与 MD3 Rounded 一致的实心剪影。
-fn icon(name: &str, color: u32, size: f32) -> Svg {
-    let path = match name {
-        "shield" => "M12 1.8 20 4.8v6.4c0 5-3.4 9.3-8 11-4.6-1.7-8-6-8-11V4.8L12 1.8zm-1.2 14.6 6-6-1.4-1.4-4.6 4.6-2.2-2.2-1.4 1.4 3.6 3.6z",
-        "search" => "M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 5 1.5-1.5-5-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z",
-        "grid" => "M3 3h8v8H3V3zm10 0h8v8h-8V3zM3 13h8v8H3v-8zm10 0h8v8h-8v-8z",
-        "key" => "M12.65 10A6 6 0 1 0 7 18c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4h-10.35zM7 14a2 2 0 1 1 0-4 2 2 0 0 1 0 4z",
-        "chart" => "M4 20V10h3v10H4zm6.5 0V4h3v16h-3zM17 20v-7h3v7h-3zM2 22h20v-2H2v2z",
-        "chip" => "M9 2v3H7V2H5v3H2v2h3v2H2v2h3v2H2v2h3v3h2v-3h2v3h2v-3h2v3h2v-3h3v-2h-3v-2h3v-2h-3V9h3V7h-3V4h-2v3h-2V4h-2v3H9V4H7v3h2V4zM8 8h8v8H8V8z",
-        "tune" => "M3 6h9v2H3V6zm13 0h5v2h-5V6zM3 11h3v2H3v-2zm7 0h11v2H10v-2zM3 16h11v2H3v-2zm15 0h3v2h-3v-2zM14 4a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM8 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm12 5a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
-        "upload" => "M11 16V5.8L7.4 9.4 6 8l6-6 6 6-1.4 1.4L13 5.8V16h-2zM5 20h14v2H5v-2z",
-        _ => "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z",
-    };
-    let data = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='currentColor' d='{path}'/></svg>"
-    );
-    svg()
-        .data(data.as_bytes())
-        .w(px(size))
-        .h(px(size))
-        .flex_shrink_0()
-        .text_color(rgb(color))
-}
-
-fn ring(fraction: f32) -> AnyElement {
-    canvas(
-        |bounds, _window, _cx| bounds,
-        move |bounds, _prepaint, window, _cx| {
-            let cx0 = f32::from(bounds.origin.x) + f32::from(bounds.size.width) / 2.0;
-            let cy0 = f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.0;
-            let r = f32::from(bounds.size.width) / 2.0 - 7.0;
-            let arc = |from: f32, to: f32, color: u32, window: &mut Window| {
-                if to <= from {
-                    return;
-                }
-                let mut builder = PathBuilder::stroke(px(7.));
-                let steps = 72;
-                for i in 0..=steps {
-                    let t = from + (to - from) * (i as f32 / steps as f32);
-                    let a = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::TAU;
-                    let p = point(px(cx0 + r * a.cos()), px(cy0 + r * a.sin()));
-                    if i == 0 {
-                        builder.move_to(p);
-                    } else {
-                        builder.line_to(p);
-                    }
-                }
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, rgb(color));
-                }
-            };
-            arc(0.0, 1.0, ring_track(), window);
-            arc(0.0, fraction.clamp(0.0, 1.0), blue_bright(), window);
-        },
-    )
-    .w(px(84.))
-    .h(px(84.))
-    .flex_shrink_0()
-    .into_any_element()
 }
 
 enum GuiEvent {
@@ -4188,7 +3854,7 @@ impl Render for App {
             2 => window.appearance() == WindowAppearance::Light,
             _ => false,
         };
-        LIGHT.store(light, Ordering::Relaxed);
+        theme::set_light(light);
         if self.applied_light != Some(light) {
             self.applied_light = Some(light);
             Theme::change(
@@ -4396,51 +4062,6 @@ fn main() {
         .detach();
         cx.activate(true);
     });
-}
-
-#[cfg(test)]
-mod md3_tests {
-    use super::{contrast_ratio, state_layer};
-
-    #[test]
-    fn wcag_aa_contrast_both_themes() {
-        // (前景, 背景) 深/浅成对：正文与语义色须 >= 4.5:1。
-        let pairs = [
-            (0xe2e5ee, 0x101318),
-            (0x191c22, 0xf8f9fc),
-            (0x002e6b, 0xadc6ff),
-            (0xffffff, 0x1b5fd1),
-            (0xc3c7d5, 0x181c23),
-            (0x434854, 0xf2f4f9),
-            (0xf7bd56, 0x0b0e13),
-            (0x8a5300, 0xffffff),
-            (0xd8e2ff, 0x1e3350),
-            (0x001a43, 0xd8e2ff),
-            (0xd7e2f9, 0x3c475b),
-            (0x101c2d, 0xd7e2f9),
-            (0xffb4ab, 0x0b0e13),
-            (0xba1a1a, 0xffffff),
-            (0x7fda9e, 0x181c23),
-            (0x176b3a, 0xf2f4f9),
-        ];
-        for (fg, bg) in pairs {
-            assert!(
-                contrast_ratio(fg, bg) >= 4.5,
-                "{fg:06x} on {bg:06x} = {:.2}",
-                contrast_ratio(fg, bg)
-            );
-        }
-    }
-
-    #[test]
-    fn state_layer_blends_monotonically() {
-        let base = 0x181c23;
-        let hover = state_layer(base, 0xe2e5ee, 0.08);
-        let pressed = state_layer(base, 0xe2e5ee, 0.10);
-        assert_eq!(state_layer(base, 0xe2e5ee, 0.0), base);
-        assert_eq!(state_layer(base, 0xe2e5ee, 1.0), 0xe2e5ee);
-        assert!(hover > base && pressed > hover);
-    }
 }
 
 #[cfg(test)]
