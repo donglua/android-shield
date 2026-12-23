@@ -15,7 +15,6 @@ pub fn set_light(light: bool) {
     LIGHT.store(light, Ordering::Relaxed);
 }
 
-#[allow(dead_code)]
 pub fn is_light() -> bool {
     LIGHT.load(Ordering::Relaxed)
 }
@@ -116,12 +115,10 @@ pub fn yellow() -> u32 {
     pick(0xf7bd56, 0x8a5300)
 } // warning
 
-#[allow(dead_code)]
 pub fn warning_container() -> u32 {
     pick(0x683d00, 0xffdead)
 }
 
-#[allow(dead_code)]
 pub fn on_warning_container() -> u32 {
     pick(0xffdead, 0x2c1700)
 }
@@ -138,12 +135,10 @@ pub fn green() -> u32 {
     pick(0x7fda9e, 0x176b3a)
 } // success
 
-#[allow(dead_code)]
 pub fn success_container() -> u32 {
     pick(0x00522a, 0xc8f1d5)
 }
 
-#[allow(dead_code)]
 pub fn on_success_container() -> u32 {
     pick(0xc8f1d5, 0x00210e)
 }
@@ -152,17 +147,14 @@ pub fn error() -> u32 {
     pick(0xffb4ab, 0xba1a1a)
 }
 
-#[allow(dead_code)]
 pub fn error_container() -> u32 {
     pick(0x93000a, 0xffdad6)
 }
 
-#[allow(dead_code)]
 pub fn on_error_container() -> u32 {
     pick(0xffdad6, 0x410002)
 }
 
-#[allow(dead_code)]
 pub fn info() -> u32 {
     pick(0x93ccff, 0x006399)
 }

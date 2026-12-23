@@ -14,7 +14,6 @@ use shield_runner::{inspect_file, verify_file};
 use crate::settings::GuiSettings;
 
 /// 导入 APK 后提取的轻量元信息（不解压整包）。
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApkSummary {
     pub package_name: Option<String>,
@@ -109,7 +108,6 @@ pub struct InspectReportView {
 }
 
 /// 读取 APK 容器并仅按需解压 `AndroidManifest.xml`，解析失败填充 `parse_error`，不 panic。
-#[allow(dead_code)]
 pub fn inspect_apk_summary(path: &Path) -> ApkSummary {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -192,7 +190,6 @@ fn scan_native_abis(dir: &Path) -> Vec<String> {
 }
 
 /// 解析 `shield_runner::inspect_file` 输出的多行文本。
-#[allow(dead_code)]
 pub fn parse_inspect_output(raw: &str) -> ParsedInspect {
     let mut parsed = ParsedInspect::default();
     for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -299,7 +296,6 @@ fn parse_elf_line(value: &str) -> ElfAuditRow {
 }
 
 /// 解析 `shield_runner::verify_file` 的成功文本或错误消息。
-#[allow(dead_code)]
 pub fn parse_verify_output(result: &Result<String, String>) -> ParsedVerify {
     let raw = match result {
         Ok(raw) => raw,
@@ -343,7 +339,6 @@ pub fn parse_verify_output(result: &Result<String, String>) -> ParsedVerify {
 }
 
 /// 顺序执行 APK 元信息解析、`inspect_file` 与 `verify_file`，返回统一视图。
-#[allow(dead_code)]
 pub fn run_inspect_and_verify(
     path: &Path,
     expect_cert_sha256: Option<&str>,
@@ -369,7 +364,6 @@ pub fn run_inspect_and_verify(
 }
 
 /// 原子写回项目 YAML（同目录 `.yaml.tmp` 临时文件 + `rename`）。
-#[allow(dead_code)]
 pub fn save_yaml_atomic(path: &Path, config: &Config) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)
@@ -696,11 +690,6 @@ fn probe_bridge_dex_path(settings: &GuiSettings) -> Option<PathBuf> {
     }
 }
 
-/// 只查存在性（渲染/诊断用，不整读文件，避免每帧 IO）。
-pub fn probe_bridge_dex_exists(settings: &GuiSettings) -> bool {
-    probe_bridge_dex_path(settings).is_some()
-}
-
 pub fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
     probe_bridge_dex_path(settings).and_then(|p| std::fs::read(p).ok())
 }
@@ -732,14 +721,6 @@ fn probe_native_dir(settings: &GuiSettings) -> Option<PathBuf> {
         ProbeSource::Explicit(dir) | ProbeSource::Dist(dir) => Some(dir),
         ProbeSource::Missing => None,
     }
-}
-
-/// 只查存在性（渲染/诊断用，不整读 .so）。
-pub fn probe_native_libraries_exist(settings: &GuiSettings) -> bool {
-    let Some(dir) = probe_native_dir(settings) else {
-        return false;
-    };
-    !scan_native_abis(&dir).is_empty()
 }
 
 pub fn probe_native_libraries(settings: &GuiSettings) -> Vec<(String, Vec<u8>)> {

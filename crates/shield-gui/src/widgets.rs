@@ -16,7 +16,6 @@ pub trait WhenExt: Sized {
 }
 impl<T> WhenExt for T {}
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
     Primary,
@@ -25,7 +24,6 @@ pub enum ButtonVariant {
     Danger,
 }
 
-#[allow(dead_code)]
 pub fn pill_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -86,7 +84,6 @@ pub fn pill_button(
 }
 
 /// 中间省略长路径：保留首尾可读段（总字符数 <= max_chars）。
-#[allow(dead_code)]
 pub fn ellipsize_middle(raw: &str, max_chars: usize) -> String {
     let chars: Vec<char> = raw.chars().collect();
     if chars.len() <= max_chars || max_chars < 5 {
@@ -101,7 +98,6 @@ pub fn ellipsize_middle(raw: &str, max_chars: usize) -> String {
 }
 
 /// 单行路径展示字段：超长中间省略、悬停显示完整路径 Tooltip、右侧提供复制按钮。
-#[allow(dead_code)]
 pub fn path_field(
     id: impl Into<ElementId>,
     full_path: &str,

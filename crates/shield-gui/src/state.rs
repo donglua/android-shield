@@ -715,14 +715,6 @@ impl App {
             .unwrap_or(self.settings.default_scope)
     }
 
-    pub fn has_signing_material(&self) -> bool {
-        if self.sign_mode == 1 {
-            self.pem_cert.is_some() && self.pem_key.is_some()
-        } else {
-            self.keystore.is_some()
-        }
-    }
-
     pub fn sync_idle_state(&mut self) {
         match self.run_state {
             RunState::Empty | RunState::Ready => {
@@ -1910,6 +1902,12 @@ impl App {
         .detach();
     }
 
+    pub fn send_output_to_inspect(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.output_path.clone() {
+            self.send_to_inspect(path, cx);
+        }
+    }
+
     pub fn send_to_inspect(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let path = settings::absolutize(&path);
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -1971,6 +1969,40 @@ impl App {
             }
         })
         .detach();
+    }
+
+    pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        self.logs.clear();
+        self.selected_log_seq = None;
+        cx.notify();
+    }
+
+    pub fn copy_visible_logs(&mut self, cx: &mut Context<Self>) {
+        let lines: Vec<String> = self
+            .logs
+            .iter()
+            .filter(|e| !self.log_warn_only || e.warn)
+            .map(|e| format!("[{}] {}", if e.warn { "WARN" } else { "INFO" }, e.message))
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let count = lines.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+        self.show_toast(format!("已复制 {count} 条日志"), cx);
+    }
+
+    pub fn copy_single_log(&mut self, seq: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.logs.iter().find(|e| e.seq == seq) else {
+            return;
+        };
+        let text = format!(
+            "[{}] {}",
+            if entry.warn { "WARN" } else { "INFO" },
+            entry.message
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast("已复制日志行", cx);
     }
 
     pub fn log(&mut self, warn: bool, message: String) {

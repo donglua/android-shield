@@ -7,7 +7,6 @@ use std::path::PathBuf;
 
 use shield_runner::config::{format_method_pattern, Config, OptimizeLevel, Scope};
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct CliCommandInput {
     pub input_apk: Option<PathBuf>,
@@ -32,7 +31,6 @@ pub struct CliCommandInput {
     pub optimize_override: bool,
 }
 
-#[allow(dead_code)]
 pub fn shell_quote(raw: &str) -> String {
     if !raw.is_empty()
         && raw.chars().all(|c| {
@@ -45,7 +43,6 @@ pub fn shell_quote(raw: &str) -> String {
     format!("'{escaped}'")
 }
 
-#[allow(dead_code)]
 pub fn build_cli_command(input: &CliCommandInput) -> String {
     let mut parts: Vec<String> = vec!["shield-cli".into(), "protect".into()];
     let push_opt = |parts: &mut Vec<String>, flag: &str, value: &str| {
