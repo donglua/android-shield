@@ -10,9 +10,9 @@
 
 use std::fmt;
 
-use shield_apk::AbiFilter;
+pub use shield_apk::AbiFilter;
 use shield_dex::rules::{MethodPattern, RuleSet};
-use shield_optimize::OptimizeLevel;
+pub use shield_optimize::OptimizeLevel;
 
 /// Protection scope controlling the default baseline and built-in
 /// `core` UI/generated-code auto-exclusions.
@@ -651,6 +651,117 @@ impl Config {
         config.rules_source = RulesSource::Config;
         Ok(config)
     }
+
+    /// Serialize this configuration to the canonical YAML subset accepted
+    /// by [`Config::parse`].
+    pub fn to_yaml(&self) -> String {
+        let mut out = String::from("# android-shield configuration\nversion: 1\n");
+        let abi = match self.abi_filter {
+            AbiFilter::Auto => "auto",
+            AbiFilter::Arm64Only => "arm64-only",
+        };
+        let opt = match self.optimize {
+            OptimizeLevel::Off => "off",
+            OptimizeLevel::Conservative => "conservative",
+            OptimizeLevel::Strict => "strict",
+        };
+        out.push_str(&format!("abiFilter: {abi}\n"));
+        out.push_str(&format!("optimize: {opt}\n\n"));
+        out.push_str("vmp:\n");
+        out.push_str(&format!("  enabled: {}\n", self.vmp_enabled));
+        if let Some(scope) = self.scope {
+            out.push_str(&format!("  scope: {}\n", scope.as_str()));
+        }
+        let has_rules = !self.rules.annotations.is_empty()
+            || !self.rules.include.is_empty()
+            || !self.rules.exclude.is_empty();
+        if has_rules {
+            out.push_str("  rules:\n");
+            if !self.rules.annotations.is_empty() {
+                out.push_str("    annotations:\n");
+                for item in &self.rules.annotations {
+                    out.push_str(&format!("      - {}\n", yaml_scalar(item)));
+                }
+            }
+            if !self.rules.include.is_empty() {
+                out.push_str("    include:\n");
+                for pat in &self.rules.include {
+                    out.push_str(&format!(
+                        "      - {}\n",
+                        yaml_scalar(&format_method_pattern(pat))
+                    ));
+                }
+            }
+            if !self.rules.exclude.is_empty() {
+                out.push_str("    exclude:\n");
+                for pat in &self.rules.exclude {
+                    out.push_str(&format!(
+                        "      - {}\n",
+                        yaml_scalar(&format_method_pattern(pat))
+                    ));
+                }
+            }
+        }
+        out.push_str(&format!("  skipUnsupported: {}\n", self.skip_unsupported));
+        out.push_str(&format!("  skipTrivial: {}\n", self.skip_trivial));
+        out.push_str(&format!("  skipHotUi: {}\n", self.skip_hot_ui));
+        out.push_str(&format!("  skipThirdParty: {}\n\n", self.skip_third_party));
+        out.push_str("dexEncrypt:\n");
+        out.push_str(&format!("  enabled: {}\n", self.dex_encrypt_enabled));
+        if !self.dex_skip_processes.is_empty() {
+            out.push_str("  skipProcesses:\n");
+            for proc_name in &self.dex_skip_processes {
+                out.push_str(&format!("    - {}\n", yaml_scalar(proc_name)));
+            }
+        }
+        out
+    }
+}
+
+/// Format a [`MethodPattern`] back to canonical rule syntax accepted by
+/// [`MethodPattern::parse`].
+pub fn format_method_pattern(pat: &MethodPattern) -> String {
+    if pat.method_pattern == "*" && pat.params.is_none() && pat.return_type.is_none() {
+        return pat.class_pattern.clone();
+    }
+    let mut out = format!("{}#{}", pat.class_pattern, pat.method_pattern);
+    if let Some(params) = &pat.params {
+        out.push_str(params);
+    } else if pat.return_type.is_some() {
+        out.push_str("(*)");
+    }
+    if let Some(ret) = &pat.return_type {
+        out.push_str(ret);
+    }
+    out
+}
+
+fn yaml_scalar(value: &str) -> String {
+    let needs_quotes = value.is_empty()
+        || value.starts_with(':')
+        || value.starts_with('#')
+        || value.starts_with('*')
+        || value.starts_with('"')
+        || value.starts_with('\'')
+        || value.contains(": ")
+        || value.contains('#')
+        || value.contains('"')
+        || value.contains('\'')
+        || value.chars().any(|c| c.is_whitespace());
+    if !needs_quotes {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -1001,5 +1112,63 @@ vmp:
         assert!(
             Config::parse("dexEncrypt:\n  enabled: true\n  skipProcesses:\n    - a,b\n").is_err()
         );
+    }
+
+    #[test]
+    fn to_yaml_round_trip_default_and_full() {
+        let default_cfg = Config::default();
+        let parsed_default = Config::parse(&default_cfg.to_yaml()).unwrap();
+        assert_eq!(parsed_default.abi_filter, default_cfg.abi_filter);
+        assert_eq!(parsed_default.optimize, default_cfg.optimize);
+        assert_eq!(parsed_default.vmp_enabled, default_cfg.vmp_enabled);
+        assert_eq!(parsed_default.scope, default_cfg.scope);
+        assert_eq!(parsed_default.rules, default_cfg.rules);
+        assert_eq!(parsed_default.skip_unsupported, default_cfg.skip_unsupported);
+        assert_eq!(parsed_default.skip_trivial, default_cfg.skip_trivial);
+        assert_eq!(parsed_default.skip_hot_ui, default_cfg.skip_hot_ui);
+        assert_eq!(parsed_default.skip_third_party, default_cfg.skip_third_party);
+        assert_eq!(
+            parsed_default.dex_encrypt_enabled,
+            default_cfg.dex_encrypt_enabled
+        );
+        assert_eq!(
+            parsed_default.dex_skip_processes,
+            default_cfg.dex_skip_processes
+        );
+
+        let custom = Config {
+            abi_filter: AbiFilter::Arm64Only,
+            vmp_enabled: true,
+            scope: Some(Scope::All),
+            rules: RuleSet {
+                annotations: vec!["com.example.KeepVmp".into()],
+                include: vec![
+                    MethodPattern::parse("com.example.core.*").unwrap(),
+                    MethodPattern::parse("com.example.Auth#check(Ljava/lang/String;)Z").unwrap(),
+                    MethodPattern::parse("com.example.Auth#ping(*)V").unwrap(),
+                ],
+                exclude: vec![MethodPattern::parse("com.example.core.ui.*").unwrap()],
+            },
+            rules_source: RulesSource::Config,
+            skip_unsupported: false,
+            skip_trivial: false,
+            skip_hot_ui: false,
+            skip_third_party: false,
+            optimize: OptimizeLevel::Strict,
+            dex_encrypt_enabled: true,
+            dex_skip_processes: vec![":push".into(), "com.example.app:remote".into()],
+        };
+        let yaml = custom.to_yaml();
+        let parsed = Config::parse(&yaml).unwrap();
+        assert_eq!(parsed, custom);
+
+        let no_scope = Config {
+            scope: None,
+            optimize: OptimizeLevel::Conservative,
+            ..Config::default()
+        };
+        let parsed_no_scope = Config::parse(&no_scope.to_yaml()).unwrap();
+        assert_eq!(parsed_no_scope.scope, None);
+        assert_eq!(parsed_no_scope.optimize, OptimizeLevel::Conservative);
     }
 }
