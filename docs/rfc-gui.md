@@ -1,6 +1,6 @@
 # RFC: GUI 桌面端（shield-gui）
 
-- 状态：实现中；runner 解耦与 GUI 两页已落地，偏离处须先修订本文
+- 状态：已实现；runner 解耦与 GUI 三页桌面端已落地，实机人工冒烟待完成，偏离处须先修订本文
 - 适用范围：桌面 GUI、执行层解耦（shield-runner）、配置与口令边界
 - 关联文档：`docs/architecture.md`、`docs/rules.md`、`shield-config.example.yaml`
 
@@ -24,7 +24,8 @@ GUI：选包、配规则、看进度与报告、处理签名，都应在图形�
 非目标（v1）：
 
 - 批量任务、密钥管理中心、授权/账号体系。
-- 代码混淆等未实现能力的入口（实现后再加，不预留禁用占位）。
+- 策略区未实现能力（代码混淆、RASP）仅以禁用「规划中」徽章标示，不可点击；
+  主导航不预留空壳占位页。
 - 暂停任务：流水线只有协作式取消，不做暂停。
 
 ## 2. 架构契约
@@ -76,56 +77,85 @@ runner 模块，以实现时依赖关系为准），GUI 与 CLI 均调用同一�
 依赖；路径类设置保存时归一化为绝对路径。设置页有未保存改动时，
 离开页面须三选一拦截：保存 / 放弃 / 取消。
 
-## 3. 信息架构（v1 两页）
+## 3. 信息架构（三页原生桌面端）
 
-v1 只有两页：「加固控制台」与「全局设置」。默认窗口约 1280×800，
-紧凑密度（字号/间距/卡片内边距压一档，内容靠滚动）；视觉采用
-Material Design 3：种子色 #1B6EF3 的深/浅双主题色彩角色
-（primary / secondaryContainer / primaryContainer / surface 五级
-container 层级，success / warning / info 扩展角色，深色主按钮为
-浅蓝底深字），tonal container 为主、阴影为辅，不用窗口毛玻璃
-以免破坏表面明度阶梯；导航 pill 全圆角、Filled Card 圆角 12、
-按钮全圆角、MD3 开关（滑块带勾选标记）、scope 单选卡 primary
-描边、对话框圆角 28，深浅同布局。视觉按已确认的 MD3 设计稿：
-顶部菜单栏、左侧导航、控制台五步流程条与进度圆环保留；未实现页面
-在导航中标「规划中」且不可点，不做空壳页面。圆环百分比只由 runner
-阶段事件推导（已完成阶段 / 6），不做伪精确 ETA。
+应用采用三页工作台布局：「加固控制台（Protect Workbench）」「检查与审计（Inspect & Verify）」
+与「全局系统设置（Settings）」，配合系统原生菜单栏（`android-shield` / `文件` / `操作` / `视图`
+及全局快捷键 `⌘1/2/3`、`⌘E`、`⌘R` 等）与极简 36px 标题栏（含 macOS 红绿灯留白、运行阶段/忙碌/未保存徽章、
+短提示 toast 与「复制 CLI 命令」快捷入口），不保留不可用占位页。默认窗口 1280×800，
+紧凑密度（内容区独立滚动）；视觉采用 Material Design 3：种子色 #1B6EF3 的深/浅双主题色彩角色
+（primary / secondaryContainer / primaryContainer / surface 五级 container 层级，
+success / warning / info 扩展角色，深色主按钮为浅蓝底深字），tonal container 为主、
+阴影为辅，不用窗口毛玻璃以免破坏表面明度阶梯；导航 pill 全圆角、Filled Card 圆角 12、
+按钮全圆角、MD3 开关（滑块带勾选标记）、scope 单选卡 primary 描边、对话框圆角 28，
+深浅同布局。左侧 220px 导航栏底部实时展示运行环境与桥接 DEX / native ABI 探测状态。
+控制台顶部五步流程条与进度圆环由 runner 阶段事件推导（已完成阶段 / 6），不做伪精确 ETA。
 
-### 3.1 加固控制台
+### 3.1 加固控制台（Protect Workbench）
 
-单页完成输入闭环：
+单页完成从选包、配规则、签名到执行与报告复核的闭环：
 
-- 输入 APK、输出路径（默认同目录 `<输入>-protected.apk`）。
-- 项目 YAML 挂载与 scope（core / app / all）联动：
-  include / exclude / annotations 规则编辑与 YAML 双向一致；
-  `scope: all` 且规则为空表示整包选中，界面以黄色非阻断提示
-  明示该语义，不静默。
-- R8 `mapping.txt` 挂载（可选），用于还原原名后匹配跳过规则。
-- DEX 加密开关（默认关）与桥接 DEX / native 库目录探测：
-  显式指定 > 随包分发目录 > 构建产物目录 > 报错要求指定，
-  探测结果在界面明示来源，不猜测。
-- 签名配置：JKS / PKCS#12 密钥库文件选择 + alias 输入（单条目
-  可留空）+ 双口令掩码输入（见 §2.3）；口令取走后立即清空输入框，
-  加载后清零。PEM 证书/私钥选择与 JKS/PKCS#12 alias 枚举已落地：
-  枚举用密钥库口令读取私钥条目别名，点击填入，口令副本清零。
-- 签名档案：多档案持久化到 `gui-settings.toml` 的 `[[signing_profiles]]`
-  （档案名、模式、密钥库/PEM 路径、alias、
-  输出目录、口令环境变量名），控制台内选择/新建/改名/删除/保存，
-  上次选中启动自动带出，路径失效明示警告；口令本身永不落盘，
-  运行时输入或按 `env:VAR` 读取。
-- ABI 过滤按输入包实际 ABI 动态校验，不预置与包无关的警告。
-- 运行区：五步流程条、进度圆环（阶段事件推导）+ 真实计数 +
-  已耗时（不做伪精确 ETA）、六阶段列表、日志控制台、取消按钮。
-  「开始加固」在进程内调用 shield-runner 后台线程，事件以约 40ms
-  节流合并回界面；「终止加固」走协作式取消。
-- 结果区：见 §5。
+- 输入 APK 与实时元信息解析：支持选择或整页拖放 `.apk`，后台异步解析并即时展示
+  包名、`minSdk`、DEX 数量、原生 ABI 列表、Split APK 告警及二次加固
+  （已含 `assets/shield.dat`）提示；输出路径默认同目录 `<输入>-protected.apk`（可指定输出目录）。
+- 项目 YAML 挂载、scope 联动与规则编辑抽屉：支持挂载 `shield-config.yaml` 与 scope
+  （`core` / `app` / `all`）联动；点击「规则编辑与预览」（或 `⌘E`）滑出 540px 右侧抽屉，
+  可在线增删 `include` / `exclude` / `annotations`、调整 `optimize` 与 `abiFilter`，
+  并实时预览 `Config::resolve_effective_rules` 生效规则、第 4 层覆盖标示、包名漂移提示与
+  `scope: all` 且规则为空的黄色整包提示。支持通过 `Config::to_yaml` 原子写回
+  （`save_yaml_atomic`）到已挂载 YAML 或另存为，并对不可解析 YAML 执行防误覆盖保护，
+  同时提供「放弃覆盖」还原基线。
+- R8 `mapping.txt` 挂载（可选）：支持手动挂载或随设置自动关联同目录 `mapping.txt`，
+  用于还原原名后匹配跳过规则。
+- 策略与运行时探测：VMP 与 DEX 加密开关（默认关），顶部动态状态栏实时显示桥接 DEX /
+  native 库探测来源（显式指定 > 随包 `dist/` > 未就绪）与 APK 缺失 ABI 缺口警告，
+  不猜测、不预置与当前包无关的告警。
+- 签名与多档案管理：支持 JKS / PKCS#12 密钥库（含基于密钥库口令的私钥条目 alias 枚举，
+  口令由 `SecretBuf` 持有并在使用/丢弃时自动清零）与 PEM 证书/私钥两种模式，双口令掩码输入
+  取走后立即清空输入框；支持在控制台内选择/新建/改名/删除/保存多套签名档案至
+  `gui-settings.toml` 的 `[[signing_profiles]]`（仅存路径、alias、输出目录与口令环境变量名，
+  口令永不落盘）。
+- 执行与 2000 行可滚动日志控制台：顶部动态五步流程条 + 进度圆环（阶段事件推导）+ 已耗时 +
+  六阶段状态列表；下方提供最多保留 2000 条的独立可滚动日志列表，支持「全部 / 警告」过滤、
+  点击单行展开完整详情栏（长行不截断）并支持单行/全量复制与清空。「开始加固」在进程内调用
+  `shield-runner` 后台线程，事件以约 40ms 节流合并回界面；「终止加固」走协作式取消。
+- 同源 `ProtectReport` 结构化结果卡与等价命令复制：完成后直接渲染与 `report.json` 同源的
+  结构化结果卡，包含自有代码虚拟化率主数字、整包参考占比、三段式覆盖条（自有虚拟化 /
+  自有仅加密 / 自有明文）与框架桶计数、体积拆分（输入/输出/增量/载荷 `assets/shield.dat`/注入 native）、
+  按需显隐的运行告警与跳过原因 Top 3，以及「显示产物」「送入检查与审计」「查看磁盘报告」快捷动作；
+  标题栏与状态栏均提供「复制 CLI 命令」，通过 `cli_cmd::build_cli_command` 生成等价
+  `shield-cli protect` 命令，口令一律输出为 `env:VAR`，绝不含明文。
 
-### 3.2 全局设置
+### 3.2 全局系统设置（Settings）
 
-- 新建任务默认值（scope、dexEncrypt、optimize 等，默认与 CLI 一致）。
-- 主题（深/浅/跟随系统）、界面语言。
-- 工具链状态徽章只报告真实探测结果（桥接/native 产物是否就绪），
-  不展示开发态路径（如 `cargo run`）与虚构授权状态。
+- 工具链探测状态与路径配置：后台异步探测桥接 DEX 与 native 库目录及可用 ABI（支持「重新检测」，
+  渲染期不做同步 IO；草稿与已保存配置不一致时明示提示重新探测），支持显式指定或开启
+  `dist/` 自动探测。
+- 新建任务默认值：默认加固范围（`core` / `app` / `all`）、默认配置文件（`--config`）、
+  默认 DEX 加密开关、选包自动关联 `mapping.txt`。
+- 外观与交互、输出与审计：深色 / 浅色 / 跟随系统三模式主题切换（设置页实时预览草稿主题）、
+  执行加固前汇总确认、完成自动导出 `report.json` 与 `vmp-mapping.txt`、严格校验生成产物与
+  防二次加固（`strict_verify`）。
+- 持久化与未保存拦截：`gui-settings.toml` 原子写入 `dirs::config_dir()/android-shield/`
+  （测试可通过 `SHIELD_GUI_SETTINGS` 覆盖），路径归一化为绝对路径；有未保存改动时切页或关窗
+  触发「保存 / 放弃 / 取消」三选一弹窗。
+
+### 3.3 检查与审计（Inspect & Verify）
+
+独立只读审计工作台，复用 `shield_runner::inspect_file` 与 `shield_runner::verify_file`，
+可在不启动加固流水线的前提下独立核验任意原包或加固产物：
+
+- 输入与导入：支持整页拖放 `.apk`、系统文件弹窗选择，或从控制台 / 结果卡一键
+  「载入控制台 APK / 送入检查与审计」导入并自动触发检查。
+- 校验选项：提供 `strict 16KB` 开关与可选的「预期叶子证书 SHA-256」输入框。
+- 四张结构化审计卡（解析失败时如实显示 `—` / `未知`，不以 `0` 伪装正常）：
+  1. **签名与对齐结论**：验签通过/失败、16KB/ZIP 对齐结论（优先采用 `verify` 结果，失败时回退
+     `inspect` 对齐结果，均缺失时标「对齐状态未知」）、V2/V3 签名者数量、预期证书匹配与叶子证书 SHA-256 列表。
+  2. **APK 与 DEX 结构**：包名、`minSdk`、Split APK 状态、条目总数、签名块状态、DEX 文件芯片列表与原生 ABI 芯片列表。
+  3. **SHLD 载荷与区段明细**：`assets/shield.dat` 存在性、是否为 `STORED`（非 `STORED` 标红黄警告）、
+     SHLD 容器合法性、版本号/目录区段数/加密 DEX 区段数与区段明细表（类型 / Crypto / Offset / Raw / Enc）。
+  4. **64 位 ELF 16KB 审计**：逐条目展示 64 位 `STORED` `.so` 的 16KB 页对齐与 LOAD 段审计结论（通过 / 异常 / 审计失败）。
+- 可折叠原始输出：默认折叠，支持展开查看合并后的 `inspect` / `verify` 原始文本并一键复制。
 
 ## 4. 状态机
 
@@ -133,14 +163,14 @@ container 层级，success / warning / info 扩展角色，深色主按钮为
 
 | 状态 | 表单 | 主按钮 | 说明 |
 | --- | --- | --- | --- |
-| Empty | 可编辑 | 禁用 | 未选输入包 |
-| Ready | 可编辑 | 开始加固 | 输入与必填项齐备 |
-| Confirming | 锁定 | 确认 / 返回 | 运行前摘要确认（含当次覆盖清单） |
-| Running | 锁定 | 取消 | 事件流驱动进度与日志 |
-| Cancelling | 锁定 | 禁用 | 已发取消，等待 runner 干净停机 |
-| Succeeded | 可编辑 | 再次运行 | 结果区展示报告摘要 |
-| Failed | 可编辑 | 再次运行 | 失败原因与日志定位 |
-| Cancelled | 可编辑 | 再次运行 | 无半成品产物 |
+| Empty | 可编辑 | 开始加固（禁用） | 未选输入包 |
+| Ready | 可编辑 | 开始加固（可点） | 输入包已就绪 |
+| Confirming | 锁定 | 确认中…（禁用）；弹窗提供「确认执行 / 返回修改」 | 运行前摘要确认（含当次覆盖清单） |
+| Running | 锁定 | 加固中…（禁用）；独立「终止加固」按钮可点 | 事件流驱动进度与日志 |
+| Cancelling | 锁定 | 取消中…（禁用）；「终止加固」禁用 | 已发取消，等待 runner 干净停机 |
+| Succeeded | 可编辑 | 再次运行（可点） | 结果区展示结构化报告摘要 |
+| Failed | 可编辑 | 再次运行（可点） | 失败原因与日志定位 |
+| Cancelled | 可编辑 | 再次运行（可点） | 无半成品产物 |
 
 窗口关闭守卫：Running / Cancelling 时关闭窗口须二次确认，
 确认后先取消并等待停机完成再退出；设置页有未保存改动时
@@ -177,8 +207,9 @@ container 层级，success / warning / info 扩展角色，深色主按钮为
 - 定制组件控制在小集合内（按钮、开关、输入框、下拉、徽章、
   进度条、日志控制台、抽屉、对话框、路径选择、阶段列表），
   不引入重型组件库。
-- 日志控制台：虚拟列表 + 横向滚动，长行点击展开详情栏；
-  事件以约 40ms 节流合并刷新，避免高频事件打爆界面线程。
+- 日志控制台：独立可滚动列表（上限 2000 条）+「全部 / 警告」过滤，
+  点击单行展开完整详情栏（支持单行/全量复制）；事件以约 40ms
+  节流合并刷新，避免高频事件打爆界面线程。
 - 路径展示中间省略 + Tooltip 全路径 + 一键复制。
 - 键盘基线：焦点可见、常用快捷键、日志与报告文本可复制。
 - 冒烟门禁（开工前与发版前各一轮）：中文输入与 IME、文件弹窗、
@@ -189,21 +220,27 @@ container 层级，success / warning / info 扩展角色，深色主按钮为
 1. 本 RFC 冻结（本文）。✅
 2. shield-runner 解耦：CLI 先切到 runner 入口并全量回归，
    证明事件流与取消语义等价，再接 GUI。✅
-3. GUI v1 两页按设计稿落地，「开始/终止」接 runner 事件流与
-   协作式取消。✅ 设置持久化（`gui-settings.toml` 原子写、未保存
-   改动拦截）、YAML/mapping 挂载（四层优先级与当次覆盖明示）、
-   PEM 与 alias 枚举、浅色主题、配置检查诊断与报告三桶摘要
-   均已落地；真实 APK + 密钥库整轮点验与 §6 冒烟门禁
-   （IME/拖拽/剪贴板/Windows 核显）仍待实机。
+3. 三页桌面端全面落地与架构拆分：✅
+   - 模块化拆分为 `main.rs`（221 行入口/渲染根/无头 `--smoke-protect`）、`state.rs`、`backend.rs`、
+     `chrome.rs`、`modals.rs`、`actions.rs`、`cli_cmd.rs`、`theme.rs`、`widgets.rs`、
+     `settings.rs` 与 `pages/{console,inspect,settings}.rs`；
+   - 控制台闭环（动态五步流程条、实时 APK 元信息、540px 规则编辑与 Effective Rules 预览抽屉、
+     `Config::to_yaml` 原子写回、2000 行可滚动可展开日志、同源 `ProtectReport` 结构化结果卡、
+     无口令等价 CLI 命令复制、八态锁定与 `SecretBuf` 口令清零）已落地；
+   - 独立「检查与审计」页（整页拖放、`strict 16KB`、预期证书 SHA-256、4 张结构化卡片与
+     解析失败真实未知态处理）与「全局系统设置」页（异步探测、草稿预览、未保存离开拦截）已落地；
+   - 自动化单测全绿（`shield-runner` 43 passed + `shield-gui` 47 passed，含口令零落盘、
+     八态锁定矩阵、三桶口径、WCAG AA 深浅对比度）；
+   - 待完成：真实 APK + 密钥库点验及 §6 实机人工冒烟门禁（IME / 文件弹窗 / 长日志 / Windows 核显）。
 4. 真机矩阵与等价 harness 仍优先于 GUI 功能扩张；
    GUI 不得阻塞兼容性验证排期。
 
-## 8. 开工前验收清单
+## 8. 验收清单
 
 - [x] runner 入口与事件流类型定义评审通过，CLI 回归全绿
 - [x] 配置四层优先级与当次覆盖标示有界面稿对照
-- [ ] 口令零落盘路径逐项核对（设置/YAML/日志/报告/复制命令）
-- [ ] 八态状态机逐状态按钮/表单锁定表与实现一致
-- [ ] 语义色与三桶口径与 `report.json` 字段逐项映射
-- [ ] 深浅主题对比度 AA 校验
-- [ ] GPUI 冒烟：IME、文件弹窗、长日志、Windows 核显
+- [x] 口令零落盘路径逐项核对（设置 `no_password_fields_in_serialized_form` / YAML / 日志 / 报告 / 复制命令 `cli_cmd::tests` / `SecretBuf` 与 `backend::tests::loaders_zeroize_password_buffers_on_ok_and_err`）
+- [x] 八态状态机逐状态按钮/表单锁定表与实现一致（`state::tests::eight_state_lock_matrix`、`pages::console::tests::primary_button_spec_matches_eight_state_matrix`、`step_statuses_follow_all_eight_run_states`）
+- [x] 语义色与三桶口径与 `report.json` 字段逐项映射（`backend::tests::three_bucket_summary`、`pages::console::tests::runtime_indicator_and_report_badge_stay_truthful`）
+- [x] 深浅主题对比度 AA 校验（`theme::md3_tests::wcag_aa_contrast_both_themes`）
+- [ ] GPUI 实机人工冒烟：IME、文件弹窗、长日志、Windows 核显
