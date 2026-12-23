@@ -42,6 +42,79 @@ pub(crate) fn payload_is_invalid_container(summary: &str) -> bool {
     summary == "not a SHLD container"
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifyCountsDisplay {
+    pub v2_signers: String,
+    pub v3_signers: String,
+    pub cert_count: String,
+    pub known: bool,
+}
+
+pub(crate) fn resolve_verify_counts(report: &InspectReportView) -> VerifyCountsDisplay {
+    if report.verify_raw.is_ok() {
+        let verify = &report.parsed_verify;
+        VerifyCountsDisplay {
+            v2_signers: verify.v2_signers.to_string(),
+            v3_signers: verify.v3_signers.to_string(),
+            cert_count: verify.cert_sha256.len().to_string(),
+            known: true,
+        }
+    } else {
+        VerifyCountsDisplay {
+            v2_signers: "—".into(),
+            v3_signers: "—".into(),
+            cert_count: "—".into(),
+            known: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StructureView {
+    pub is_split: Option<bool>,
+    pub signing_block_present: Option<bool>,
+    pub entries_label: String,
+    pub entries_known: bool,
+    pub dex_count_label: String,
+    pub abi_count_label: String,
+    pub abis_known: bool,
+}
+
+pub(crate) fn resolve_structure_view(report: &InspectReportView) -> StructureView {
+    let summary = &report.summary;
+    let insp = report.parsed_inspect.as_ref();
+    let has_clean_summary = summary.parse_error.is_none();
+
+    let is_split = has_clean_summary.then_some(summary.is_split);
+    let signing_block_present = insp
+        .map(|i| i.signing_block_present)
+        .or_else(|| has_clean_summary.then_some(summary.has_signing_block));
+    let entries = insp.and_then(|i| i.entries);
+    let dex_count = insp
+        .map(|i| i.dex_files.len())
+        .or_else(|| has_clean_summary.then_some(summary.dex_count));
+    let abis_known = insp.is_some() || has_clean_summary;
+    let abi_count = insp
+        .map(|i| i.abis.len())
+        .or_else(|| has_clean_summary.then_some(summary.abis.len()));
+
+    StructureView {
+        is_split,
+        signing_block_present,
+        entries_label: entries
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "—".into()),
+        entries_known: entries.is_some(),
+        dex_count_label: dex_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "—".into()),
+        abi_count_label: abi_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "—".into()),
+        abis_known,
+    }
+}
+
 pub(crate) fn resolve_alignment_view(report: &InspectReportView) -> AlignmentView<'_> {
     if report.verify_raw.is_ok() {
         let verify = &report.parsed_verify;
@@ -173,6 +246,12 @@ fn card_verify(report: &InspectReportView, cx: &mut Context<App>) -> Div {
         _ => &[],
     };
     let alignment_from_inspect = matches!(alignment, AlignmentView::Issues { from_inspect: true, .. });
+    let verify_counts = resolve_verify_counts(report);
+    let verify_count_color = if verify_counts.known {
+        theme::text()
+    } else {
+        theme::muted()
+    };
     let report_name = backend::file_name(&report.path);
 
     card()
@@ -220,12 +299,12 @@ fn card_verify(report: &InspectReportView, cx: &mut Context<App>) -> Div {
                 .flex_row()
                 .flex_wrap()
                 .gap(px(8.))
-                .child(kv_stat("v2 signers", verify.v2_signers.to_string(), theme::text()))
-                .child(kv_stat("v3 signers", verify.v3_signers.to_string(), theme::text()))
+                .child(kv_stat("v2 signers", verify_counts.v2_signers, verify_count_color))
+                .child(kv_stat("v3 signers", verify_counts.v3_signers, verify_count_color))
                 .child(kv_stat(
                     "叶子证书数量",
-                    verify.cert_sha256.len().to_string(),
-                    theme::text(),
+                    verify_counts.cert_count,
+                    verify_count_color,
                 )),
         )
         .when(!verify.cert_sha256.is_empty(), |d| {
@@ -344,13 +423,7 @@ fn card_verify(report: &InspectReportView, cx: &mut Context<App>) -> Div {
 fn card_structure(report: &InspectReportView) -> Div {
     let summary = &report.summary;
     let insp = report.parsed_inspect.as_ref();
-    let entries_label = insp
-        .and_then(|i| i.entries)
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "—".into());
-    let signing_block_present = insp
-        .map(|i| i.signing_block_present)
-        .unwrap_or(summary.has_signing_block);
+    let structure = resolve_structure_view(report);
     let dex_files: Vec<String> = match insp {
         Some(i) => i.dex_files.clone(),
         None => Vec::new(),
@@ -358,6 +431,17 @@ fn card_structure(report: &InspectReportView) -> Div {
     let abis: &[String] = match insp {
         Some(i) => &i.abis,
         None => &summary.abis,
+    };
+    let (signing_badge_text, signing_badge_color, signing_stat_text) =
+        match structure.signing_block_present {
+            Some(true) => ("签名块: 存在", theme::green(), "存在"),
+            Some(false) => ("签名块: 缺失", theme::yellow(), "缺失"),
+            None => ("签名块: 未知", theme::muted(), "未知"),
+        };
+    let (split_text, split_color) = match structure.is_split {
+        Some(true) => ("是", theme::yellow()),
+        Some(false) => ("否", theme::text()),
+        None => ("未知", theme::muted()),
     };
 
     card()
@@ -377,7 +461,7 @@ fn card_structure(report: &InspectReportView) -> Div {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("2. APK 与 DEX 结构"),
                 )
-                .when(summary.is_split, |d| {
+                .when(structure.is_split == Some(true), |d| {
                     d.child(badge(
                         "Split APK",
                         theme::on_warning_container(),
@@ -385,16 +469,8 @@ fn card_structure(report: &InspectReportView) -> Div {
                     ))
                 })
                 .child(badge(
-                    if signing_block_present {
-                        "签名块: 存在"
-                    } else {
-                        "签名块: 缺失"
-                    },
-                    if signing_block_present {
-                        theme::green()
-                    } else {
-                        theme::yellow()
-                    },
+                    signing_badge_text,
+                    signing_badge_color,
                     theme::panel_2(),
                 )),
         )
@@ -407,7 +483,11 @@ fn card_structure(report: &InspectReportView) -> Div {
                 .child(kv_stat(
                     "包名",
                     summary.package_name.as_deref().unwrap_or("未知"),
-                    theme::text(),
+                    if summary.package_name.is_some() {
+                        theme::text()
+                    } else {
+                        theme::muted()
+                    },
                 ))
                 .child(kv_stat(
                     "minSdk",
@@ -415,31 +495,23 @@ fn card_structure(report: &InspectReportView) -> Div {
                         .min_sdk
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "未知".into()),
-                    theme::text(),
-                ))
-                .child(kv_stat(
-                    "Split APK",
-                    if summary.is_split { "是" } else { "否" },
-                    if summary.is_split {
-                        theme::yellow()
-                    } else {
+                    if summary.min_sdk.is_some() {
                         theme::text()
+                    } else {
+                        theme::muted()
                     },
                 ))
-                .child(kv_stat("条目总数", entries_label, theme::text()))
+                .child(kv_stat("Split APK", split_text, split_color))
                 .child(kv_stat(
-                    "签名块状态",
-                    if signing_block_present {
-                        "存在"
+                    "条目总数",
+                    structure.entries_label,
+                    if structure.entries_known {
+                        theme::text()
                     } else {
-                        "缺失"
+                        theme::muted()
                     },
-                    if signing_block_present {
-                        theme::green()
-                    } else {
-                        theme::yellow()
-                    },
-                )),
+                ))
+                .child(kv_stat("签名块状态", signing_stat_text, signing_badge_color)),
         )
         .when(summary.parse_error.is_some(), |d| {
             let err = summary.parse_error.clone().unwrap_or_default();
@@ -465,14 +537,7 @@ fn card_structure(report: &InspectReportView) -> Div {
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(theme::muted()))
-                        .child(format!(
-                            "DEX 文件列表 ({})",
-                            if dex_files.is_empty() {
-                                summary.dex_count
-                            } else {
-                                dex_files.len()
-                            }
-                        )),
+                        .child(format!("DEX 文件列表 ({})", structure.dex_count_label)),
                 )
                 .child(
                     div()
@@ -491,12 +556,23 @@ fn card_structure(report: &InspectReportView) -> Div {
                                     .child("未检测到 classes*.dex"),
                             )
                         })
-                        .when(insp.is_none(), |d| {
+                        .when(insp.is_none() && summary.parse_error.is_none(), |d| {
                             d.child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme::faint()))
-                                    .child(format!("未获取完整列表（摘要计数 {} 个 DEX）", summary.dex_count)),
+                                    .child(format!(
+                                        "未获取完整列表（摘要计数 {} 个 DEX）",
+                                        summary.dex_count
+                                    )),
+                            )
+                        })
+                        .when(insp.is_none() && summary.parse_error.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child("结构解析失败，无法获取 DEX 列表。"),
                             )
                         }),
                 ),
@@ -510,7 +586,7 @@ fn card_structure(report: &InspectReportView) -> Div {
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(theme::muted()))
-                        .child(format!("原生 ABI ({})", abis.len())),
+                        .child(format!("原生 ABI ({})", structure.abi_count_label)),
                 )
                 .child(
                     div()
@@ -518,15 +594,23 @@ fn card_structure(report: &InspectReportView) -> Div {
                         .flex_row()
                         .flex_wrap()
                         .gap(px(6.))
-                        .when(!abis.is_empty(), |d| {
+                        .when(structure.abis_known && !abis.is_empty(), |d| {
                             d.children(abis.iter().cloned().map(chip))
                         })
-                        .when(abis.is_empty(), |d| {
+                        .when(structure.abis_known && abis.is_empty(), |d| {
                             d.child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme::faint()))
                                     .child("无原生 ABI"),
+                            )
+                        })
+                        .when(!structure.abis_known, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::muted()))
+                                    .child("结构解析失败，无法获取 ABI 列表。"),
                             )
                         }),
                 ),
@@ -543,6 +627,26 @@ fn card_shld_payload(report: &InspectReportView) -> Div {
         }
         None => report.summary.has_existing_payload,
     };
+
+    if insp.is_none() && report.summary.parse_error.is_some() {
+        return card()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("3. SHLD 载荷与区段明细"),
+            )
+            .child(badge(
+                "载荷状态未知（结构解析失败）",
+                theme::muted(),
+                theme::panel_2(),
+            ));
+    }
 
     if !has_payload {
         return card()
@@ -1236,7 +1340,8 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Stateful<Div> {
 mod tests {
     use super::{
         classify_elf_row, format_combined_raw, inspect_button_label, payload_is_invalid_container,
-        payload_is_non_stored, resolve_alignment_view, AlignmentView, ElfRowStatus,
+        payload_is_non_stored, resolve_alignment_view, resolve_structure_view,
+        resolve_verify_counts, AlignmentView, ElfRowStatus, StructureView, VerifyCountsDisplay,
     };
     use crate::backend::{ApkSummary, ElfAuditRow, InspectReportView, ParsedInspect, ParsedVerify};
     use std::path::PathBuf;
@@ -1371,6 +1476,119 @@ mod tests {
                 detail: "audit failed: truncated header".into(),
             }),
             (ElfRowStatus::AuditFailed, "审计失败")
+        );
+    }
+
+    #[test]
+    fn resolve_verify_counts_shows_dashes_on_verify_error() {
+        let ok_report = sample_report(
+            Ok("entries: 3".into()),
+            None,
+            Ok("verify: ok".into()),
+            ParsedVerify {
+                ok: true,
+                v2_signers: 1,
+                v3_signers: 2,
+                cert_sha256: vec!["deadbeef".into()],
+                ..ParsedVerify::default()
+            },
+        );
+        assert_eq!(
+            resolve_verify_counts(&ok_report),
+            VerifyCountsDisplay {
+                v2_signers: "1".into(),
+                v3_signers: "2".into(),
+                cert_count: "1".into(),
+                known: true,
+            }
+        );
+
+        let err_report = sample_report(
+            Ok("entries: 3".into()),
+            None,
+            Err("strict 16kb failed".into()),
+            ParsedVerify::default(),
+        );
+        assert_eq!(
+            resolve_verify_counts(&err_report),
+            VerifyCountsDisplay {
+                v2_signers: "—".into(),
+                v3_signers: "—".into(),
+                cert_count: "—".into(),
+                known: false,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_structure_view_reports_unknown_when_parse_failed() {
+        let mut failed = sample_report(
+            Err("invalid zip".into()),
+            None,
+            Err("invalid zip".into()),
+            ParsedVerify::default(),
+        );
+        failed.summary.parse_error = Some("invalid zip".into());
+        assert_eq!(
+            resolve_structure_view(&failed),
+            StructureView {
+                is_split: None,
+                signing_block_present: None,
+                entries_label: "—".into(),
+                entries_known: false,
+                dex_count_label: "—".into(),
+                abi_count_label: "—".into(),
+                abis_known: false,
+            }
+        );
+
+        let mut manifest_err_with_inspect = sample_report(
+            Ok("entries: 5".into()),
+            Some(ParsedInspect {
+                entries: Some(5),
+                dex_files: vec!["classes.dex".into()],
+                abis: vec!["arm64-v8a".into()],
+                signing_block_present: true,
+                ..ParsedInspect::default()
+            }),
+            Ok("verify: ok".into()),
+            ParsedVerify::default(),
+        );
+        manifest_err_with_inspect.summary.parse_error = Some("manifest inflate failed".into());
+        assert_eq!(
+            resolve_structure_view(&manifest_err_with_inspect),
+            StructureView {
+                is_split: None,
+                signing_block_present: Some(true),
+                entries_label: "5".into(),
+                entries_known: true,
+                dex_count_label: "1".into(),
+                abi_count_label: "1".into(),
+                abis_known: true,
+            }
+        );
+
+        let mut clean_summary_only = sample_report(
+            Err("inspect failed".into()),
+            None,
+            Ok("verify: ok".into()),
+            ParsedVerify::default(),
+        );
+        clean_summary_only.summary.is_split = false;
+        clean_summary_only.summary.has_signing_block = false;
+        clean_summary_only.summary.dex_count = 2;
+        clean_summary_only.summary.abis = vec!["arm64-v8a".into()];
+        assert_eq!(
+            resolve_structure_view(&clean_summary_only),
+            StructureView {
+                is_split: Some(false),
+                signing_block_present: Some(false),
+                entries_label: "—".into(),
+                entries_known: false,
+                dex_count_label: "2".into(),
+                abi_count_label: "1".into(),
+                abis_known: true,
+            }
         );
     }
 
