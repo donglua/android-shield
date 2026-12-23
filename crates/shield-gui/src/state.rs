@@ -936,6 +936,9 @@ impl App {
             if let Ok(Ok(Some(path))) = rx.await {
                 let path = settings::absolutize(&path);
                 let _ = this.update(cx, |app, cx| {
+                    if app.is_form_locked() {
+                        return;
+                    }
                     if blocked_path.as_deref() == Some(path.as_path()) {
                         let msg = "不能直接覆盖解析失败的原 YAML，请另选文件名或先修复原文件".to_string();
                         app.log(true, msg.clone());
@@ -2016,6 +2019,9 @@ impl App {
             });
             let notes = self.override_notes();
             self.run_state = RunState::Confirming;
+            self.rules_drawer_open = false;
+            self.rules_draft.error = None;
+            self.rules_draft.error_kind = None;
             self.log(
                 false,
                 format!(
@@ -2103,6 +2109,9 @@ impl App {
         let cancel = CancelToken::default();
         self.cancel = Some(cancel.clone());
         self.run_state = RunState::Running;
+        self.rules_drawer_open = false;
+        self.rules_draft.error = None;
+        self.rules_draft.error_kind = None;
         self.pending_close_running = false;
         self.quit_after_cancel = false;
         self.current_step = None;
