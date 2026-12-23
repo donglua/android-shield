@@ -1,0 +1,975 @@
+//! 后台能力模块：APK 元信息解析、运行时探测、配置诊断、
+//! Inspect/Verify 结构化解析、原子 YAML 写回与签名材料加载。
+
+use std::path::{Path, PathBuf};
+
+use shield_apk::axml::manifest_info;
+use shield_apk::deflate::inflate;
+use shield_apk::workspace::SHIELD_DAT_PATH;
+use shield_apk::{CompressionMethod, ZipArchive};
+use shield_dex::rules::R8Mapping;
+use shield_runner::config::Config;
+use shield_runner::{inspect_file, verify_file};
+
+use crate::settings::GuiSettings;
+
+/// 导入 APK 后提取的轻量元信息（不解压整包）。
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApkSummary {
+    pub package_name: Option<String>,
+    pub min_sdk: Option<u32>,
+    pub dex_count: usize,
+    pub abis: Vec<String>,
+    pub is_split: bool,
+    pub has_signing_block: bool,
+    pub has_existing_payload: bool,
+    pub parse_error: Option<String>,
+}
+
+/// 桥接 DEX / native 库探测来源。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProbeSource {
+    Explicit(PathBuf),
+    Dist(PathBuf),
+    #[default]
+    Missing,
+}
+
+/// 运行时依赖探测缓存。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeProbeStatus {
+    pub bridge_source: ProbeSource,
+    pub native_source: ProbeSource,
+    pub native_abis: Vec<String>,
+}
+
+/// SHLD 载荷区段目录明细行。
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShldSectionRow {
+    pub section_type: String,
+    pub crypto: String,
+    pub offset: u64,
+    pub raw_size: u64,
+    pub enc_size: u64,
+}
+
+/// 64 位 ELF 16KB 审计行。
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElfAuditRow {
+    pub entry: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// `shield_runner::inspect_file` 输出的结构化视图。
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedInspect {
+    pub entries: Option<usize>,
+    pub dex_files: Vec<String>,
+    pub abis: Vec<String>,
+    pub signing_block_present: bool,
+    pub alignment_ok: bool,
+    pub alignment_issues: Vec<String>,
+    pub payload_summary: Option<String>,
+    pub warnings: Vec<String>,
+    pub shld_version: Option<u32>,
+    pub shld_section_count: Option<usize>,
+    pub shld_sections: Vec<ShldSectionRow>,
+    pub encrypted_dex_sections: Option<usize>,
+    pub elf_rows: Vec<ElfAuditRow>,
+}
+
+/// `shield_runner::verify_file` 输出的结构化视图。
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedVerify {
+    pub ok: bool,
+    pub v2_signers: usize,
+    pub v3_signers: usize,
+    pub cert_sha256: Vec<String>,
+    pub alignment_ok: bool,
+    pub alignment_issues: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// 检查与审计页一次完整执行的结果快照。
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct InspectReportView {
+    pub path: PathBuf,
+    pub summary: ApkSummary,
+    pub inspect_raw: Result<String, String>,
+    pub parsed_inspect: Option<ParsedInspect>,
+    pub verify_raw: Result<String, String>,
+    pub parsed_verify: ParsedVerify,
+}
+
+/// 读取 APK 容器并仅按需解压 `AndroidManifest.xml`，解析失败填充 `parse_error`，不 panic。
+#[allow(dead_code)]
+pub fn inspect_apk_summary(path: &Path) -> ApkSummary {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return ApkSummary {
+                parse_error: Some(format!("无法读取 APK: {err}")),
+                ..ApkSummary::default()
+            };
+        }
+    };
+    let archive = match ZipArchive::parse(&bytes) {
+        Ok(archive) => archive,
+        Err(err) => {
+            return ApkSummary {
+                parse_error: Some(err.to_string()),
+                ..ApkSummary::default()
+            };
+        }
+    };
+    let mut summary = ApkSummary {
+        dex_count: archive.dex_entries().len(),
+        abis: archive.native_abis().into_iter().map(str::to_string).collect(),
+        has_signing_block: archive.signing_block.is_some(),
+        has_existing_payload: archive.entry(SHIELD_DAT_PATH).is_some(),
+        ..ApkSummary::default()
+    };
+    if let Some(entry) = archive.entry("AndroidManifest.xml") {
+        let raw = &bytes[entry.data_range()];
+        let decoded = match entry.method {
+            CompressionMethod::Stored => Ok(raw.to_vec()),
+            CompressionMethod::Deflated => inflate(raw, entry.uncompressed_size as usize)
+                .map_err(|err| format!("AndroidManifest.xml 解压失败: {err}")),
+            CompressionMethod::Other(method) => Err(format!(
+                "AndroidManifest.xml 使用不支持的压缩方式: {method}"
+            )),
+        };
+        match decoded {
+            Ok(manifest_bytes) => {
+                let info = manifest_info(&manifest_bytes);
+                summary.is_split = info.is_split();
+                summary.package_name = info.package;
+                summary.min_sdk = info.min_sdk_version;
+            }
+            Err(err) => {
+                summary.parse_error = Some(err);
+            }
+        }
+    }
+    summary
+}
+
+/// 探测桥接 DEX 与 native 库来源及可用 ABI 列表（仅查目录与文件存在性，不整读内容）。
+pub fn probe_runtime_status(settings: &GuiSettings) -> RuntimeProbeStatus {
+    let bridge_source = probe_bridge_source(settings);
+    let native_source = probe_native_source(settings);
+    let native_abis = match &native_source {
+        ProbeSource::Explicit(dir) | ProbeSource::Dist(dir) => scan_native_abis(dir),
+        ProbeSource::Missing => Vec::new(),
+    };
+    RuntimeProbeStatus {
+        bridge_source,
+        native_source,
+        native_abis,
+    }
+}
+
+/// 扫描 native 目录下含 `libshield.so` 的 ABI 子目录（按名称排序）。
+fn scan_native_abis(dir: &Path) -> Vec<String> {
+    let mut abis = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let so = entry.path().join("libshield.so");
+            if so.is_file() {
+                abis.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    abis.sort();
+    abis
+}
+
+/// 解析 `shield_runner::inspect_file` 输出的多行文本。
+#[allow(dead_code)]
+pub fn parse_inspect_output(raw: &str) -> ParsedInspect {
+    let mut parsed = ParsedInspect::default();
+    for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "entries" => parsed.entries = value.parse().ok(),
+            "dex" => {
+                parsed.dex_files = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "abis" => {
+                if value != "(none)" {
+                    parsed.abis = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
+            }
+            "signing_block" => parsed.signing_block_present = value == "present",
+            "alignment" => {
+                if value == "ok" {
+                    parsed.alignment_ok = parsed.alignment_issues.is_empty();
+                } else {
+                    parsed.alignment_ok = false;
+                    parsed.alignment_issues.push(value.to_string());
+                }
+            }
+            "payload" => {
+                if value == "absent" {
+                    parsed.payload_summary = None;
+                } else if value == "not a SHLD container" {
+                    parsed.warnings.push(value.to_string());
+                    if parsed.payload_summary.is_none() {
+                        parsed.payload_summary = Some(value.to_string());
+                    }
+                } else {
+                    parsed.payload_summary = Some(value.to_string());
+                }
+            }
+            "warning" => parsed.warnings.push(value.to_string()),
+            "shld" => parse_shld_line(value, &mut parsed),
+            "elf" => parsed.elf_rows.push(parse_elf_line(value)),
+            _ => {}
+        }
+    }
+    parsed
+}
+
+fn parse_shld_line(value: &str, parsed: &mut ParsedInspect) {
+    if let Some(rest) = value.strip_prefix("version ") {
+        let mut parts = rest.split(',');
+        if let Some(ver) = parts.next() {
+            parsed.shld_version = ver.trim().parse().ok();
+        }
+        if let Some(sec) = parts.next() {
+            parsed.shld_section_count = sec.split_whitespace().next().and_then(|n| n.parse().ok());
+        }
+    } else if let Some(rest) = value.strip_prefix("section type ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() >= 9
+            && tokens[1] == "crypto"
+            && tokens[3] == "offset"
+            && tokens[5] == "raw_size"
+            && tokens[7] == "enc_size"
+        {
+            parsed.shld_sections.push(ShldSectionRow {
+                section_type: tokens[0].to_string(),
+                crypto: tokens[2].to_string(),
+                offset: tokens[4].parse().unwrap_or(0),
+                raw_size: tokens[6].parse().unwrap_or(0),
+                enc_size: tokens[8].parse().unwrap_or(0),
+            });
+        }
+    } else if let Some(rest) = value.strip_prefix("encrypted dex section(s):") {
+        parsed.encrypted_dex_sections = rest.trim().parse().ok();
+    } else if value == "section directory truncated" {
+        parsed.warnings.push(format!("shld: {value}"));
+    }
+}
+
+fn parse_elf_line(value: &str) -> ElfAuditRow {
+    if let Some(entry) = value.strip_suffix(" ok") {
+        return ElfAuditRow {
+            entry: entry.trim().to_string(),
+            ok: true,
+            detail: "ok".into(),
+        };
+    }
+    let (entry, detail) = value.split_once(' ').unwrap_or((value, ""));
+    ElfAuditRow {
+        entry: entry.trim().to_string(),
+        ok: false,
+        detail: detail.trim().to_string(),
+    }
+}
+
+/// 解析 `shield_runner::verify_file` 的成功文本或错误消息。
+#[allow(dead_code)]
+pub fn parse_verify_output(result: &Result<String, String>) -> ParsedVerify {
+    let raw = match result {
+        Ok(raw) => raw,
+        Err(err) => {
+            return ParsedVerify {
+                ok: false,
+                error: Some(err.clone()),
+                ..ParsedVerify::default()
+            };
+        }
+    };
+    let mut parsed = ParsedVerify::default();
+    let mut saw_ok = false;
+    for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "v2 signers" => parsed.v2_signers = value.parse().unwrap_or(0),
+            "v3 signers" => parsed.v3_signers = value.parse().unwrap_or(0),
+            "leaf certificate sha256" => {
+                if !value.is_empty() {
+                    parsed.cert_sha256.push(value.to_string());
+                }
+            }
+            "alignment" => {
+                if value == "ok" {
+                    parsed.alignment_ok = parsed.alignment_issues.is_empty();
+                } else {
+                    parsed.alignment_ok = false;
+                    parsed.alignment_issues.push(value.to_string());
+                }
+            }
+            "verify" if value == "ok" => saw_ok = true,
+            _ => {}
+        }
+    }
+    parsed.ok = saw_ok;
+    parsed
+}
+
+/// 顺序执行 APK 元信息解析、`inspect_file` 与 `verify_file`，返回统一视图。
+#[allow(dead_code)]
+pub fn run_inspect_and_verify(
+    path: &Path,
+    expect_cert_sha256: Option<&str>,
+    strict_16kb: bool,
+) -> InspectReportView {
+    let summary = inspect_apk_summary(path);
+    let path_buf = path.to_path_buf();
+    let inspect_raw = inspect_file(&path_buf).map_err(|err| err.to_string());
+    let parsed_inspect = inspect_raw.as_deref().ok().map(parse_inspect_output);
+    let expect = expect_cert_sha256
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty());
+    let verify_raw = verify_file(&path_buf, expect, strict_16kb).map_err(|err| err.to_string());
+    let parsed_verify = parse_verify_output(&verify_raw);
+    InspectReportView {
+        path: path_buf,
+        summary,
+        inspect_raw,
+        parsed_inspect,
+        verify_raw,
+        parsed_verify,
+    }
+}
+
+/// 原子写回项目 YAML（同目录 `.yaml.tmp` 临时文件 + `rename`）。
+#[allow(dead_code)]
+pub fn save_yaml_atomic(path: &Path, config: &Config) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .map_err(|err| format!("无法创建目录 {}: {err}", dir.display()))?;
+    }
+    let tmp = path.with_extension("yaml.tmp");
+    std::fs::write(&tmp, config.to_yaml())
+        .map_err(|err| format!("无法写入临时文件 {}: {err}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|err| format!("无法保存到 {}: {err}", path.display()))?;
+    Ok(())
+}
+
+/// 从 report.json 提取三桶口径摘要（框架 / 自有虚拟化 / 自有明文）。
+/// 只取 coverage 段的计数字段，不依赖完整 JSON 解析。
+pub fn summarize_report_json(text: &str) -> Vec<String> {
+    fn num(text: &str, key: &str) -> Option<f64> {
+        let pat = format!("\"{key}\"");
+        let start = text.find(&pat)? + pat.len();
+        let rest = text[start..].trim_start_matches([' ', ':', '\t']);
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    }
+    let total = num(text, "total_methods");
+    let framework = num(text, "framework_methods");
+    let own = num(text, "own_methods");
+    let own_virt = num(text, "own_virtualized_methods");
+    let own_plain = num(text, "own_plaintext_methods");
+    let own_extracted = num(text, "own_extracted_methods");
+    let pct = num(text, "own_virtualized_percent_of_own");
+    match (total, framework, own, own_virt, own_plain) {
+        (Some(t), Some(f), Some(o), Some(v), Some(pl)) => vec![
+            format!("总方法 {t:.0} · 框架桶 {f:.0} · 自有 {o:.0}"),
+            format!(
+                "自有虚拟化 {v:.0}（{:.1}%）· 自有仅 DEX 加密 {:.0} · 自有明文 {pl:.0}",
+                pct.unwrap_or(0.0),
+                own_extracted.unwrap_or(0.0)
+            ),
+            if pl == 0.0 {
+                "自有明文为 0".into()
+            } else {
+                "自有仍有明文方法，效果看自有明文剩多少".into()
+            },
+        ],
+        _ => vec!["report.json 缺少 coverage 三桶字段，无法摘要".into()],
+    }
+}
+
+pub fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+pub fn default_output(input: &Path) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "app".into());
+    input.with_file_name(format!("{stem}-protected.apk"))
+}
+
+/// 配置检查输入快照（后台线程用，避免借用 UI 状态）。
+pub struct CheckSnapshot {
+    pub apk: Option<(PathBuf, u64)>,
+    pub config_yaml: Option<PathBuf>,
+    pub yaml_parsed: bool,
+    pub yaml_include_empty: bool,
+    pub r8_mapping_path: Option<PathBuf>,
+    pub scope: usize,
+    pub sign_mode: usize,
+    pub keystore: Option<PathBuf>,
+    pub pem_cert: Option<PathBuf>,
+    pub pem_key: Option<PathBuf>,
+    pub dex_encrypt: bool,
+    pub vmp: bool,
+    pub settings: GuiSettings,
+    pub apk_abis: Vec<String>,
+}
+
+/// 配置检查诊断（后台执行）：mapping 解析与桥接/native 探测
+/// 只做存在性检查，不整读文件内容。
+pub fn compute_diagnostics(snap: &CheckSnapshot) -> Vec<(u8, String)> {
+    let mut d: Vec<(u8, String)> = Vec::new();
+    match &snap.apk {
+        Some((path, size)) if path.is_file() => d.push((
+            0,
+            format!(
+                "APK 已选择: {} ({:.1} MB)",
+                file_name(path),
+                *size as f64 / 1_048_576.0
+            ),
+        )),
+        Some((path, _)) => d.push((2, format!("APK 文件不存在: {}", path.display()))),
+        None => d.push((2, "未选择 APK".into())),
+    }
+    match (&snap.config_yaml, snap.yaml_parsed) {
+        (Some(path), true) => d.push((0, format!("项目 YAML 已挂载并解析: {}", file_name(path)))),
+        (Some(path), false) => d.push((2, format!("项目 YAML 解析失败: {}", file_name(path)))),
+        (None, _) => d.push((1, "未挂载项目 YAML，按全局默认 + 控制台选择生效".into())),
+    }
+    match &snap.r8_mapping_path {
+        Some(path) if path.is_file() => match load_r8_mapping(path) {
+            Ok(_) => d.push((0, format!("R8 mapping 可解析: {}", file_name(path)))),
+            Err(e) => d.push((2, format!("R8 mapping 解析失败: {e}"))),
+        },
+        Some(path) => d.push((2, format!("R8 mapping 不存在: {}", path.display()))),
+        None => d.push((1, "未挂载 R8 mapping，混淆类名按包名前缀规则匹配".into())),
+    }
+    if snap.scope == 2 {
+        if snap.yaml_include_empty {
+            d.push((1, "scope=all 且 include 规则为空，将选中整包方法".into()));
+        } else {
+            d.push((0, "scope=all 已配置 include 规则".into()));
+        }
+    }
+    if snap.sign_mode == 0 {
+        match &snap.keystore {
+            Some(path) if path.is_file() => {
+                d.push((0, format!("签名密钥库已选择: {}", file_name(path))))
+            }
+            Some(path) => d.push((2, format!("密钥库不存在: {}", path.display()))),
+            None => d.push((2, "未选择签名密钥库（JKS / PKCS#12）".into())),
+        }
+    } else {
+        match (&snap.pem_cert, &snap.pem_key) {
+            (Some(c), Some(k)) if c.is_file() && k.is_file() => {
+                d.push((0, "PEM 证书与私钥已选择".into()))
+            }
+            (Some(c), Some(_)) if !c.is_file() => {
+                d.push((2, format!("PEM 证书文件不存在: {}", c.display())))
+            }
+            (Some(_), Some(k)) if !k.is_file() => {
+                d.push((2, format!("PEM 私钥文件不存在: {}", k.display())))
+            }
+            (Some(_), None) => d.push((2, "PEM 签名缺少私钥文件".into())),
+            (None, Some(_)) => d.push((2, "PEM 签名缺少证书文件".into())),
+            _ => d.push((2, "PEM 签名需要同时选择证书与私钥文件".into())),
+        }
+    }
+    if snap.dex_encrypt {
+        let runtime = probe_runtime_status(&snap.settings);
+        if matches!(runtime.bridge_source, ProbeSource::Missing) {
+            d.push((2, "DEX 加密已开但未探测到桥接 DEX".into()));
+        } else {
+            d.push((0, "桥接 DEX 已探测到".into()));
+        }
+        if matches!(runtime.native_source, ProbeSource::Missing) || runtime.native_abis.is_empty() {
+            d.push((2, "DEX 加密已开但未探测到 native 库".into()));
+        } else {
+            d.push((
+                0,
+                format!("native 库已探测到（{}）", runtime.native_abis.join(", ")),
+            ));
+            for abi in &snap.apk_abis {
+                if !runtime.native_abis.iter().any(|found| found == abi) {
+                    d.push((1, format!("缺少 {abi} native 库（libshield.so）")));
+                }
+            }
+        }
+    } else {
+        d.push((
+            0,
+            "DEX 加密关（默认），未被虚拟化覆盖的方法仍为明文 dex".into(),
+        ));
+    }
+    if !snap.vmp {
+        d.push((1, "VMP 已关，本次仅做 DEX 加密/重打包/签名".into()));
+    }
+    d
+}
+
+pub fn load_signing(
+    keystore: &Path,
+    ks_pass: &mut [u8],
+    key_pass: &mut [u8],
+    alias: &str,
+) -> Result<shield_apk::keystore::SigningKey, String> {
+    let bytes =
+        std::fs::read(keystore).map_err(|e| format!("无法读取 {}: {e}", keystore.display()))?;
+    let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
+    let key = if key_pass.is_empty() {
+        None
+    } else {
+        Some(&*key_pass)
+    };
+    let alias = if alias.is_empty() { None } else { Some(alias) };
+    let result = if is_jks {
+        shield_apk::keystore::load_jks(&bytes, ks_pass, key, alias)
+    } else {
+        shield_apk::keystore::load_pkcs12(&bytes, ks_pass, key, alias)
+    };
+    result.map_err(|e| e.to_string())
+}
+
+pub fn load_yaml_config(path: &Path) -> Result<Config, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+    Config::parse(&text).map_err(|e| e.to_string())
+}
+
+pub fn load_r8_mapping(path: &Path) -> Result<R8Mapping, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+    R8Mapping::parse(&text).map_err(|e| e.to_string())
+}
+
+pub fn load_signing_pem(
+    cert: &Path,
+    key: &Path,
+    key_pass: &[u8],
+) -> Result<shield_apk::keystore::SigningKey, String> {
+    let cert_pem = std::fs::read_to_string(cert)
+        .map_err(|e| format!("无法读取证书 {}: {e}", cert.display()))?;
+    let key_pem =
+        std::fs::read_to_string(key).map_err(|e| format!("无法读取私钥 {}: {e}", key.display()))?;
+    let password = if key_pass.is_empty() {
+        None
+    } else {
+        Some(key_pass)
+    };
+    shield_apk::keystore::load_pem_with_password(&cert_pem, &key_pem, password)
+        .map_err(|e| e.to_string())
+}
+
+/// 枚举密钥库私钥 alias（JKS 私钥条目 / PKCS#12 key bag
+/// friendlyName）。需要密钥库口令校验完整性；口令副本由
+/// 调用方清零，本函数不保存任何口令。
+pub fn list_keystore_aliases(
+    keystore: &Path,
+    ks_pass: &[u8],
+    key_pass: &[u8],
+) -> Result<Vec<String>, String> {
+    let bytes =
+        std::fs::read(keystore).map_err(|e| format!("无法读取 {}: {e}", keystore.display()))?;
+    let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
+    if is_jks {
+        let entries =
+            shield_apk::keystore::parse_jks(&bytes, ks_pass).map_err(|e| e.to_string())?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| match entry {
+                shield_apk::keystore::JksEntry::PrivateKey(private) => Some(private.alias.clone()),
+                shield_apk::keystore::JksEntry::TrustedCert(_) => None,
+            })
+            .collect())
+    } else {
+        let key = if key_pass.is_empty() {
+            None
+        } else {
+            Some(key_pass)
+        };
+        let contents =
+            shield_apk::pkcs12::parse_pkcs12(&bytes, ks_pass, key).map_err(|e| e.to_string())?;
+        Ok(contents
+            .key_bags
+            .into_iter()
+            .filter_map(|bag| bag.alias)
+            .collect())
+    }
+}
+
+fn probe_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    dirs
+}
+
+fn probe_bridge_source(settings: &GuiSettings) -> ProbeSource {
+    if let Some(path) = &settings.bridge_dex {
+        return if path.is_file() {
+            ProbeSource::Explicit(path.clone())
+        } else {
+            ProbeSource::Missing
+        };
+    }
+    if let Ok(path) = std::env::var("SHIELD_BRIDGE_DEX") {
+        let path = PathBuf::from(path);
+        return if path.is_file() {
+            ProbeSource::Dist(path)
+        } else {
+            ProbeSource::Missing
+        };
+    }
+    if !settings.auto_detect_dist {
+        return ProbeSource::Missing;
+    }
+    probe_dirs()
+        .iter()
+        .map(|d| d.join("dist/bridge/vmp-bridge.dex"))
+        .find(|p| p.is_file())
+        .map(ProbeSource::Dist)
+        .unwrap_or(ProbeSource::Missing)
+}
+
+fn probe_bridge_dex_path(settings: &GuiSettings) -> Option<PathBuf> {
+    match probe_bridge_source(settings) {
+        ProbeSource::Explicit(path) | ProbeSource::Dist(path) => Some(path),
+        ProbeSource::Missing => None,
+    }
+}
+
+/// 只查存在性（渲染/诊断用，不整读文件，避免每帧 IO）。
+pub fn probe_bridge_dex_exists(settings: &GuiSettings) -> bool {
+    probe_bridge_dex_path(settings).is_some()
+}
+
+pub fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
+    probe_bridge_dex_path(settings).and_then(|p| std::fs::read(p).ok())
+}
+
+fn probe_native_source(settings: &GuiSettings) -> ProbeSource {
+    if let Some(dir) = settings.native_lib_dir.as_ref().filter(|p| p.is_dir()) {
+        return ProbeSource::Explicit(dir.clone());
+    }
+    if let Ok(dir) = std::env::var("SHIELD_NATIVE_LIB_DIR") {
+        let dir = PathBuf::from(dir);
+        if dir.is_dir() {
+            return ProbeSource::Dist(dir);
+        }
+    }
+    if settings.auto_detect_dist {
+        if let Some(dir) = probe_dirs()
+            .iter()
+            .map(|d| d.join("dist/native"))
+            .find(|p| p.is_dir())
+        {
+            return ProbeSource::Dist(dir);
+        }
+    }
+    ProbeSource::Missing
+}
+
+fn probe_native_dir(settings: &GuiSettings) -> Option<PathBuf> {
+    match probe_native_source(settings) {
+        ProbeSource::Explicit(dir) | ProbeSource::Dist(dir) => Some(dir),
+        ProbeSource::Missing => None,
+    }
+}
+
+/// 只查存在性（渲染/诊断用，不整读 .so）。
+pub fn probe_native_libraries_exist(settings: &GuiSettings) -> bool {
+    let Some(dir) = probe_native_dir(settings) else {
+        return false;
+    };
+    !scan_native_abis(&dir).is_empty()
+}
+
+pub fn probe_native_libraries(settings: &GuiSettings) -> Vec<(String, Vec<u8>)> {
+    let Some(dir) = probe_native_dir(settings) else {
+        return Vec::new();
+    };
+    let mut libraries = Vec::new();
+    for abi in scan_native_abis(&dir) {
+        let so = dir.join(&abi).join("libshield.so");
+        if let Ok(bytes) = std::fs::read(&so) {
+            libraries.push((abi, bytes));
+        }
+    }
+    libraries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shield_apk::zip_writer::{write_zip, WriteEntry};
+    use shield_dex::rules::MethodPattern;
+    use shield_runner::config::{OptimizeLevel, Scope};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "shield-gui-backend-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_inspect_output_extracts_sections_and_elf() {
+        let raw = "\
+entries: 12
+dex: classes.dex, classes2.dex
+abis: arm64-v8a, armeabi-v7a
+signing_block: present
+alignment: lib/arm64-v8a/libshield.so data offset 100 is not 16384-byte aligned
+payload: assets/shield.dat (4096 bytes, Deflated)
+warning: payload is not STORED; native mmap loading will fail
+shld: version 2, 2 section(s)
+shld: section type 0x0001 crypto 1 offset 96 raw_size 512 enc_size 540
+shld: section type 0x0003 crypto 1 offset 640 raw_size 2048 enc_size 2076
+shld: encrypted dex section(s): 1
+elf: lib/arm64-v8a/libshield.so ok
+elf: lib/arm64-v8a/libfoo.so 1 finding(s): [SegmentAlignment]
+";
+        let parsed = parse_inspect_output(raw);
+        assert_eq!(parsed.entries, Some(12));
+        assert_eq!(parsed.dex_files, vec!["classes.dex", "classes2.dex"]);
+        assert_eq!(parsed.abis, vec!["arm64-v8a", "armeabi-v7a"]);
+        assert!(parsed.signing_block_present);
+        assert!(!parsed.alignment_ok);
+        assert_eq!(parsed.alignment_issues.len(), 1);
+        assert_eq!(
+            parsed.payload_summary.as_deref(),
+            Some("assets/shield.dat (4096 bytes, Deflated)")
+        );
+        assert_eq!(
+            parsed.warnings,
+            vec!["payload is not STORED; native mmap loading will fail"]
+        );
+        assert_eq!(parsed.shld_version, Some(2));
+        assert_eq!(parsed.shld_section_count, Some(2));
+        assert_eq!(parsed.encrypted_dex_sections, Some(1));
+        assert_eq!(
+            parsed.shld_sections,
+            vec![
+                ShldSectionRow {
+                    section_type: "0x0001".into(),
+                    crypto: "1".into(),
+                    offset: 96,
+                    raw_size: 512,
+                    enc_size: 540,
+                },
+                ShldSectionRow {
+                    section_type: "0x0003".into(),
+                    crypto: "1".into(),
+                    offset: 640,
+                    raw_size: 2048,
+                    enc_size: 2076,
+                },
+            ]
+        );
+        assert_eq!(
+            parsed.elf_rows,
+            vec![
+                ElfAuditRow {
+                    entry: "lib/arm64-v8a/libshield.so".into(),
+                    ok: true,
+                    detail: "ok".into(),
+                },
+                ElfAuditRow {
+                    entry: "lib/arm64-v8a/libfoo.so".into(),
+                    ok: false,
+                    detail: "1 finding(s): [SegmentAlignment]".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_verify_output_handles_ok_and_error() {
+        let ok_raw = Ok("\
+v2 signers: 1
+v3 signers: 2
+leaf certificate sha256: abcdef0123456789
+leaf certificate sha256: 0011223344556677
+alignment: ok
+verify: ok
+"
+        .to_string());
+        let ok = parse_verify_output(&ok_raw);
+        assert!(ok.ok);
+        assert_eq!(ok.v2_signers, 1);
+        assert_eq!(ok.v3_signers, 2);
+        assert_eq!(
+            ok.cert_sha256,
+            vec!["abcdef0123456789", "0011223344556677"]
+        );
+        assert!(ok.alignment_ok);
+        assert!(ok.alignment_issues.is_empty());
+        assert!(ok.error.is_none());
+
+        let err = parse_verify_output(&Err("signature mismatch".into()));
+        assert!(!err.ok);
+        assert_eq!(err.error.as_deref(), Some("signature mismatch"));
+    }
+
+    #[test]
+    fn save_yaml_atomic_round_trips() {
+        let dir = temp_dir("yaml");
+        let path = dir.join("nested").join("shield-config.yaml");
+        let mut cfg = Config::default();
+        cfg.scope = Some(Scope::App);
+        cfg.dex_encrypt_enabled = true;
+        cfg.optimize = OptimizeLevel::Conservative;
+        cfg.rules
+            .include
+            .push(MethodPattern::parse("com.demo.core.*").unwrap());
+
+        save_yaml_atomic(&path, &cfg).unwrap();
+        let reloaded = load_yaml_config(&path).unwrap();
+        assert_eq!(reloaded.scope, cfg.scope);
+        assert_eq!(reloaded.dex_encrypt_enabled, cfg.dex_encrypt_enabled);
+        assert_eq!(reloaded.optimize, cfg.optimize);
+        assert_eq!(reloaded.rules.include, cfg.rules.include);
+        assert!(!path.with_extension("yaml.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_bucket_summary() {
+        let text = r#"{"coverage":{"total_methods":100,"framework_methods":20,"own_methods":80,"own_virtualized_methods":40,"own_extracted_methods":40,"own_plaintext_methods":0,"own_virtualized_percent_of_own":50.0}}"#;
+        let lines = summarize_report_json(text);
+        assert!(lines[0].contains("框架桶 20"));
+        assert!(lines[2].contains("自有明文为 0"));
+    }
+
+    #[test]
+    fn diagnostics_detects_missing_pem_and_abi_gap() {
+        let dir = temp_dir("diag");
+        let cert = dir.join("cert.pem");
+        let bridge = dir.join("vmp-bridge.dex");
+        let native_dir = dir.join("native");
+        let arm64 = native_dir.join("arm64-v8a");
+        std::fs::create_dir_all(&arm64).unwrap();
+        std::fs::write(&cert, "CERT").unwrap();
+        std::fs::write(&bridge, "DEX").unwrap();
+        std::fs::write(arm64.join("libshield.so"), "ELF").unwrap();
+
+        let snap = CheckSnapshot {
+            apk: None,
+            config_yaml: None,
+            yaml_parsed: false,
+            yaml_include_empty: true,
+            r8_mapping_path: None,
+            scope: 0,
+            sign_mode: 1,
+            keystore: None,
+            pem_cert: Some(cert),
+            pem_key: None,
+            dex_encrypt: true,
+            vmp: true,
+            settings: GuiSettings {
+                auto_detect_dist: false,
+                bridge_dex: Some(bridge),
+                native_lib_dir: Some(native_dir),
+                ..GuiSettings::default()
+            },
+            apk_abis: vec!["arm64-v8a".into(), "armeabi-v7a".into()],
+        };
+        let diags = compute_diagnostics(&snap);
+        assert!(
+            diags
+                .iter()
+                .any(|(sev, msg)| *sev == 2 && msg.contains("PEM") && msg.contains("私钥")),
+            "expected PEM missing key error, got {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|(sev, msg)| *sev == 1 && msg.contains("armeabi-v7a")),
+            "expected armeabi-v7a warning, got {diags:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_apk_summary_reads_zip_and_handles_missing() {
+        let dir = temp_dir("apk-summary");
+        let missing = inspect_apk_summary(&dir.join("missing.apk"));
+        assert!(missing.parse_error.is_some());
+
+        let apk_path = dir.join("sample.apk");
+        let bytes = write_zip(&[
+            WriteEntry::new(
+                "classes.dex",
+                CompressionMethod::Stored,
+                b"dex\n035\0".to_vec(),
+            ),
+            WriteEntry::new(
+                "lib/arm64-v8a/libapp.so",
+                CompressionMethod::Stored,
+                vec![0x7f, b'E', b'L', b'F'],
+            ),
+            WriteEntry::new(SHIELD_DAT_PATH, CompressionMethod::Stored, b"SHLD".to_vec()),
+        ])
+        .unwrap();
+        std::fs::write(&apk_path, bytes).unwrap();
+        let summary = inspect_apk_summary(&apk_path);
+        assert!(summary.parse_error.is_none());
+        assert_eq!(summary.dex_count, 1);
+        assert_eq!(summary.abis, vec!["arm64-v8a"]);
+        assert!(!summary.has_signing_block);
+        assert!(summary.has_existing_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
