@@ -44,7 +44,6 @@ pub struct RuntimeProbeStatus {
 }
 
 /// SHLD 载荷区段目录明细行。
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShldSectionRow {
     pub section_type: String,
@@ -55,7 +54,6 @@ pub struct ShldSectionRow {
 }
 
 /// 64 位 ELF 16KB 审计行。
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElfAuditRow {
     pub entry: String,
@@ -64,7 +62,6 @@ pub struct ElfAuditRow {
 }
 
 /// `shield_runner::inspect_file` 输出的结构化视图。
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedInspect {
     pub entries: Option<usize>,
@@ -83,7 +80,6 @@ pub struct ParsedInspect {
 }
 
 /// `shield_runner::verify_file` 输出的结构化视图。
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedVerify {
     pub ok: bool,
@@ -96,7 +92,6 @@ pub struct ParsedVerify {
 }
 
 /// 检查与审计页一次完整执行的结果快照。
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct InspectReportView {
     pub path: PathBuf,

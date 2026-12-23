@@ -109,7 +109,6 @@ pub struct InspectState {
     pub running: bool,
     pub report: Option<InspectReportView>,
     pub show_raw: bool,
-    #[allow(dead_code)]
     pub drag_over: bool,
 }
 
@@ -1883,7 +1882,22 @@ impl App {
         self.show_toast("已复制 CLI 命令", cx);
     }
 
-    pub fn pick_inspect_apk(&mut self, cx: &mut Context<Self>) {
+    pub fn inspect_import_apk(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.inspect.running {
+            self.show_toast("检查与审计正在执行中，请稍候", cx);
+            return;
+        }
+        let path = settings::absolutize(&path);
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        self.inspect.apk = Some((path, size));
+        self.inspect.report = None;
+        self.run_inspect_page(cx);
+    }
+
+    pub fn inspect_pick_apk(&mut self, cx: &mut Context<Self>) {
+        if self.inspect.running {
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1893,37 +1907,53 @@ impl App {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
-                    let path = settings::absolutize(&path);
-                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    let _ = this.update(cx, |app, cx| {
-                        app.inspect.apk = Some((path, size));
-                        app.inspect.report = None;
-                        cx.notify();
-                    });
+                    let _ = this.update(cx, |app, cx| app.inspect_import_apk(path, cx));
                 }
             }
         })
         .detach();
     }
 
-    pub fn send_output_to_inspect(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.output_path.clone() {
-            self.send_to_inspect(path, cx);
+    /// 检查与审计页文件拖放：仅接受 `.apk`，其余明示反馈不静默忽略。
+    pub fn inspect_drop_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.inspect.drag_over = false;
+        if self.inspect.running {
+            self.show_toast("检查与审计正在执行中，请稍候", cx);
+            return;
+        }
+        match paths
+            .iter()
+            .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")))
+        {
+            Some(path) => self.inspect_import_apk(path.clone(), cx),
+            None => {
+                self.log(true, "检查与审计页：拖入的文件不是 APK，已忽略".into());
+                self.show_toast("拖入的文件不是 APK，已忽略", cx);
+            }
         }
     }
 
-    pub fn send_to_inspect(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let path = settings::absolutize(&path);
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        self.inspect.apk = Some((path, size));
-        self.inspect.report = None;
+    pub fn send_output_to_inspect(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.output_path.clone() else {
+            return;
+        };
+        if !path.is_file() {
+            let msg = format!("输出 APK 不存在，无法送入检查与审计: {}", path.display());
+            self.log(true, msg);
+            self.show_toast("输出 APK 不存在", cx);
+            return;
+        }
+        if self.inspect.running {
+            self.show_toast("检查与审计正在执行中，请稍候", cx);
+            return;
+        }
         self.navigate(Page::Inspect, cx);
         if self.page == Page::Inspect {
-            self.run_inspect(cx);
+            self.inspect_import_apk(path, cx);
         }
     }
 
-    pub fn run_inspect(&mut self, cx: &mut Context<Self>) {
+    pub fn run_inspect_page(&mut self, cx: &mut Context<Self>) {
         if self.inspect.running {
             return;
         }
@@ -1966,7 +1996,7 @@ impl App {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     let _ = this.update(cx, |app, cx| {
                         app.inspect.running = false;
-                        cx.notify();
+                        app.show_toast("检查与审计后台任务异常结束", cx);
                     });
                     break;
                 }
