@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use shield_dex::rules::MethodPattern;
-use shield_runner::config::{Config, Scope};
+use shield_runner::config::{format_method_pattern, AbiFilter, Config, OptimizeLevel, Scope};
 use shield_runner::{
     run_protect, CancelToken, PipelineEvent, PipelineStep, ProtectReport, ProtectRequest,
 };
@@ -76,12 +76,29 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// 规则抽屉中的三类规则分组。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleKind {
+    Include,
+    Exclude,
+    Annotation,
+}
+
 /// 规则抽屉草稿输入状态。
 pub struct RuleDraft {
     pub include_input: Entity<InputState>,
     pub exclude_input: Entity<InputState>,
     pub annotation_input: Entity<InputState>,
     pub error: Option<String>,
+    pub error_kind: Option<RuleKind>,
+}
+
+/// 写回项目 YAML 时的安全策略。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum YamlWriteTarget {
+    Overwrite(PathBuf),
+    SaveAs,
+    BlockUnparseableAndSaveAs(PathBuf),
 }
 
 /// 检查与审计页状态。
@@ -199,7 +216,11 @@ pub struct App {
     pub busy_gen: u64,
     /// 文件拖入窗口悬停中（APK 投放区高亮）。
     pub drag_over: bool,
+    /// 标题栏短提示（例如复制 CLI 命令成功反馈）。
+    pub toast: Option<String>,
+    toast_gen: u64,
     runtime_probe_gen: u64,
+    _subscriptions: Vec<Subscription>,
 }
 
 pub fn scope_from_index(idx: usize) -> Scope {
@@ -259,12 +280,10 @@ pub fn override_notes_between(baseline: &Config, working: &Config) -> Vec<&'stat
     notes
 }
 
-#[allow(dead_code)]
 pub fn validate_rule_pattern(raw: &str) -> Result<MethodPattern, String> {
     MethodPattern::parse(raw).map_err(|e| e.to_string())
 }
 
-#[allow(dead_code)]
 pub fn validate_annotation_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -291,6 +310,75 @@ pub fn validate_annotation_name(raw: &str) -> Result<String, String> {
         return Err(format!("注解类名包含非法字符: {trimmed}"));
     }
     Ok(normalized)
+}
+
+pub fn add_rule_to_config(
+    config: &mut Config,
+    kind: RuleKind,
+    raw: &str,
+) -> Result<String, String> {
+    match kind {
+        RuleKind::Include | RuleKind::Exclude => {
+            let pat = validate_rule_pattern(raw)?;
+            let formatted = format_method_pattern(&pat);
+            let target = match kind {
+                RuleKind::Include => &mut config.rules.include,
+                RuleKind::Exclude => &mut config.rules.exclude,
+                RuleKind::Annotation => unreachable!(),
+            };
+            if target.contains(&pat) {
+                return Err(format!("规则已存在: {formatted}"));
+            }
+            target.push(pat);
+            Ok(formatted)
+        }
+        RuleKind::Annotation => {
+            let normalized = validate_annotation_name(raw)?;
+            if config.rules.annotations.contains(&normalized) {
+                return Err(format!("注解规则已存在: {normalized}"));
+            }
+            config.rules.annotations.push(normalized.clone());
+            Ok(normalized)
+        }
+    }
+}
+
+pub fn remove_rule_from_config(
+    config: &mut Config,
+    kind: RuleKind,
+    index: usize,
+) -> Option<String> {
+    match kind {
+        RuleKind::Include => {
+            if index < config.rules.include.len() {
+                Some(format_method_pattern(&config.rules.include.remove(index)))
+            } else {
+                None
+            }
+        }
+        RuleKind::Exclude => {
+            if index < config.rules.exclude.len() {
+                Some(format_method_pattern(&config.rules.exclude.remove(index)))
+            } else {
+                None
+            }
+        }
+        RuleKind::Annotation => {
+            if index < config.rules.annotations.len() {
+                Some(config.rules.annotations.remove(index))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn plan_yaml_write(config_yaml: Option<&Path>, yaml_parsed: bool) -> YamlWriteTarget {
+    match (config_yaml, yaml_parsed) {
+        (Some(path), true) => YamlWriteTarget::Overwrite(path.to_path_buf()),
+        (Some(path), false) => YamlWriteTarget::BlockUnparseableAndSaveAs(path.to_path_buf()),
+        (None, _) => YamlWriteTarget::SaveAs,
+    }
 }
 
 fn pattern_overlaps_package(class_pattern: &str, package: &str) -> bool {
@@ -401,6 +489,30 @@ impl App {
         let rule_annotation_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("例: com.example.VmpProtect")
         });
+        let subscriptions = [
+            (&rule_include_input, RuleKind::Include),
+            (&rule_exclude_input, RuleKind::Exclude),
+            (&rule_annotation_input, RuleKind::Annotation),
+        ]
+        .into_iter()
+        .map(|(entity, kind)| {
+            cx.subscribe_in(entity, window, move |app, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        app.add_rule_from_draft(kind, window, cx);
+                    }
+                    InputEvent::Change
+                        if app.rules_draft.error_kind == Some(kind) =>
+                    {
+                        app.rules_draft.error = None;
+                        app.rules_draft.error_kind = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            })
+        })
+        .collect();
         let cert_sha256_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("可选：期望证书 SHA-256（十六进制）")
         });
@@ -555,6 +667,7 @@ impl App {
                 exclude_input: rule_exclude_input,
                 annotation_input: rule_annotation_input,
                 error: None,
+                error_kind: None,
             },
             inspect: InspectState {
                 apk: None,
@@ -568,7 +681,10 @@ impl App {
             busy: None,
             busy_gen: 0,
             drag_over: false,
+            toast: None,
+            toast_gen: 0,
             runtime_probe_gen: 0,
+            _subscriptions: subscriptions,
         };
         app.refresh_runtime_probe(cx);
         app
@@ -648,13 +764,121 @@ impl App {
         override_notes_between(&self.baseline_config(), &self.working_config)
     }
 
+    pub fn current_stage_label(&self) -> &'static str {
+        if self.run_state == RunState::Cancelling {
+            return "取消中";
+        }
+        self.current_step
+            .and_then(|idx| PipelineStep::ALL.get(idx))
+            .map(|step| step.label())
+            .unwrap_or("准备中")
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_gen += 1;
+        let gen = self.toast_gen;
+        self.toast = Some(msg.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast_gen == gen {
+                    app.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn discard_config_overrides(&mut self, cx: &mut Context<Self>) {
         if self.is_form_locked() {
             return;
         }
         self.working_config = self.baseline_config();
+        self.rules_draft.error = None;
+        self.rules_draft.error_kind = None;
         self.sync_idle_state();
         self.log(false, "已丢弃控制台当次配置覆盖，回到基线".into());
+        cx.notify();
+    }
+
+    pub fn add_rule_from_draft(
+        &mut self,
+        kind: RuleKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_form_locked() {
+            return;
+        }
+        let input = match kind {
+            RuleKind::Include => self.rules_draft.include_input.clone(),
+            RuleKind::Exclude => self.rules_draft.exclude_input.clone(),
+            RuleKind::Annotation => self.rules_draft.annotation_input.clone(),
+        };
+        let raw = input.read(cx).value().to_string();
+        match add_rule_to_config(&mut self.working_config, kind, &raw) {
+            Ok(added) => {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+                self.rules_draft.error = None;
+                self.rules_draft.error_kind = None;
+                let group = match kind {
+                    RuleKind::Include => "include",
+                    RuleKind::Exclude => "exclude",
+                    RuleKind::Annotation => "annotations",
+                };
+                self.log(false, format!("已添加 {group} 规则: {added}"));
+            }
+            Err(err) => {
+                self.rules_draft.error = Some(err);
+                self.rules_draft.error_kind = Some(kind);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remove_rule(&mut self, kind: RuleKind, index: usize, cx: &mut Context<Self>) {
+        if self.is_form_locked() {
+            return;
+        }
+        if let Some(removed) = remove_rule_from_config(&mut self.working_config, kind, index) {
+            if self.rules_draft.error_kind == Some(kind) {
+                self.rules_draft.error = None;
+                self.rules_draft.error_kind = None;
+            }
+            let group = match kind {
+                RuleKind::Include => "include",
+                RuleKind::Exclude => "exclude",
+                RuleKind::Annotation => "annotations",
+            };
+            self.log(false, format!("已移除 {group} 规则: {removed}"));
+            cx.notify();
+        }
+    }
+
+    pub fn set_optimize_level(&mut self, level: OptimizeLevel, cx: &mut Context<Self>) {
+        if self.is_form_locked() {
+            return;
+        }
+        self.working_config.optimize = level;
+        cx.notify();
+    }
+
+    pub fn set_abi_filter(&mut self, filter: AbiFilter, cx: &mut Context<Self>) {
+        if self.is_form_locked() {
+            return;
+        }
+        self.working_config.abi_filter = filter;
+        cx.notify();
+    }
+
+    pub fn close_rules_drawer(&mut self, cx: &mut Context<Self>) {
+        self.rules_drawer_open = false;
+        self.rules_draft.error = None;
+        self.rules_draft.error_kind = None;
         cx.notify();
     }
 
@@ -663,25 +887,63 @@ impl App {
             return;
         }
         let config = self.working_config.clone();
-        if let Some(path) = self.config_yaml.clone() {
-            self.run_bg("写入项目 YAML 中…", cx, move || BgResult::YamlSaved {
-                result: backend::save_yaml_atomic(&path, &config),
-                path,
-                config,
-            });
-            return;
-        }
-        let default_dir = self
-            .apk
-            .as_ref()
-            .and_then(|(p, _)| p.parent().map(Path::to_path_buf))
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let rx = cx.prompt_for_new_path(&default_dir, Some("shield-config.yaml"));
+        let (default_dir, suggested_name, blocked_path) = match plan_yaml_write(
+            self.config_yaml.as_deref(),
+            self.yaml_config.is_some(),
+        ) {
+            YamlWriteTarget::Overwrite(path) => {
+                self.run_bg("写入项目 YAML 中…", cx, move || BgResult::YamlSaved {
+                    result: backend::save_yaml_atomic(&path, &config),
+                    path,
+                    config,
+                });
+                return;
+            }
+            YamlWriteTarget::BlockUnparseableAndSaveAs(broken_path) => {
+                let msg = format!(
+                    "当前挂载的 {} 解析失败，已阻止覆盖原文件；请另存为新 YAML",
+                    backend::file_name(&broken_path)
+                );
+                self.log(true, msg.clone());
+                self.rules_draft.error = Some(msg);
+                self.rules_draft.error_kind = None;
+                cx.notify();
+                let dir = broken_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .or_else(|| {
+                        self.apk
+                            .as_ref()
+                            .and_then(|(p, _)| p.parent().map(Path::to_path_buf))
+                    })
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                (dir, "shield-config-fixed.yaml", Some(broken_path))
+            }
+            YamlWriteTarget::SaveAs => {
+                let dir = self
+                    .apk
+                    .as_ref()
+                    .and_then(|(p, _)| p.parent().map(Path::to_path_buf))
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                (dir, "shield-config.yaml", None)
+            }
+        };
+        let rx = cx.prompt_for_new_path(&default_dir, Some(suggested_name));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 let path = settings::absolutize(&path);
                 let _ = this.update(cx, |app, cx| {
+                    if blocked_path.as_deref() == Some(path.as_path()) {
+                        let msg = "不能直接覆盖解析失败的原 YAML，请另选文件名或先修复原文件".to_string();
+                        app.log(true, msg.clone());
+                        app.rules_draft.error = Some(msg);
+                        app.rules_draft.error_kind = None;
+                        cx.notify();
+                        return;
+                    }
                     app.run_bg("保存项目 YAML 中…", cx, move || BgResult::YamlSaved {
                         result: backend::save_yaml_atomic(&path, &config),
                         path,
@@ -752,7 +1014,7 @@ impl App {
                     let _ = this.update(cx, |app, cx| {
                         if app.busy_gen == gen {
                             app.busy = None;
-                            app.apply_bg(result);
+                            app.apply_bg(result, cx);
                         }
                         cx.notify();
                     });
@@ -775,7 +1037,7 @@ impl App {
         true
     }
 
-    fn apply_bg(&mut self, result: BgResult) {
+    fn apply_bg(&mut self, result: BgResult, cx: &mut Context<Self>) {
         match result {
             BgResult::Yaml { path, result } => self.apply_yaml_result(path, result),
             BgResult::YamlSaved {
@@ -784,11 +1046,20 @@ impl App {
                 result,
             } => match result {
                 Ok(()) => {
-                    self.log(false, format!("已写入项目 YAML: {}", backend::file_name(&path)));
+                    let name = backend::file_name(&path);
+                    self.log(false, format!("已写入项目 YAML: {name}"));
                     self.yaml_config = Some(config);
                     self.config_yaml = Some(path);
+                    self.rules_draft.error = None;
+                    self.rules_draft.error_kind = None;
+                    self.show_toast(format!("已写入 {name}"), cx);
                 }
-                Err(e) => self.log(true, format!("项目 YAML 写入失败: {e}")),
+                Err(e) => {
+                    let msg = format!("项目 YAML 写入失败: {e}");
+                    self.log(true, msg.clone());
+                    self.rules_draft.error = Some(msg);
+                    self.rules_draft.error_kind = None;
+                }
             },
             BgResult::Mapping { path, result } => match result {
                 Ok(()) => {
@@ -944,15 +1215,13 @@ impl App {
         } else if self.run_state == RunState::Confirming {
             self.cancel_confirm(cx);
         } else if self.rules_drawer_open {
-            self.rules_drawer_open = false;
-            cx.notify();
+            self.close_rules_drawer(cx);
         }
     }
 
     pub fn toggle_rules_drawer(&mut self, cx: &mut Context<Self>) {
         if self.rules_drawer_open {
-            self.rules_drawer_open = false;
-            cx.notify();
+            self.close_rules_drawer(cx);
             return;
         }
         if self.is_form_locked() {
@@ -1111,6 +1380,9 @@ impl App {
     /// 控制台当次签名配置保存回档案（同名更新，改名即新档案；
     /// 口令永不写入，只存环境变量名）。
     pub fn save_profile(&mut self, cx: &mut Context<Self>) {
+        if self.is_form_locked() {
+            return;
+        }
         let name = self.profile_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
             self.profile_status = Some("先填档案名再保存".into());
@@ -1609,7 +1881,7 @@ impl App {
         let cmd = self.build_cli_command_text(cx);
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
         self.log(false, "已复制等价 CLI 命令（不含口令）".into());
-        cx.notify();
+        self.show_toast("已复制 CLI 命令", cx);
     }
 
     pub fn pick_inspect_apk(&mut self, cx: &mut Context<Self>) {
@@ -2028,11 +2300,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_package_drift, override_notes_between, resolve_run_err_outcome,
-        validate_annotation_name, validate_rule_pattern, RunState,
+        add_rule_to_config, detect_package_drift, override_notes_between, plan_yaml_write,
+        remove_rule_from_config, resolve_run_err_outcome, validate_annotation_name,
+        validate_rule_pattern, RuleKind, RunState, YamlWriteTarget,
     };
     use shield_dex::rules::MethodPattern;
     use shield_runner::config::{AbiFilter, Config, OptimizeLevel, Scope};
+    use std::path::Path;
 
     #[test]
     fn eight_state_lock_matrix() {
@@ -2148,5 +2422,62 @@ mod tests {
             resolve_run_err_outcome(RunState::Cancelling, "签名材料加载失败: bad password"),
             (RunState::Cancelled, true)
         );
+    }
+
+    #[test]
+    fn drawer_rule_add_remove_rejects_invalid_and_duplicates() {
+        let mut cfg = Config::default();
+
+        assert!(add_rule_to_config(&mut cfg, RuleKind::Include, "").is_err());
+        assert!(add_rule_to_config(&mut cfg, RuleKind::Include, "#sign(*)").is_err());
+        assert!(cfg.rules.include.is_empty());
+
+        let added =
+            add_rule_to_config(&mut cfg, RuleKind::Include, "com.demo.core.*#sign(*)").unwrap();
+        assert_eq!(added, "com.demo.core.*#sign");
+        assert!(
+            add_rule_to_config(&mut cfg, RuleKind::Include, "com.demo.core.*#sign(*)").is_err()
+        );
+        assert!(add_rule_to_config(&mut cfg, RuleKind::Include, "com.demo.core.*#sign").is_err());
+
+        let ex = add_rule_to_config(&mut cfg, RuleKind::Exclude, "com.demo.ui.*").unwrap();
+        assert_eq!(ex, "com.demo.ui.*");
+
+        assert!(add_rule_to_config(&mut cfg, RuleKind::Annotation, "com.demo.*").is_err());
+        let ann =
+            add_rule_to_config(&mut cfg, RuleKind::Annotation, "Lcom/demo/VmpProtect;").unwrap();
+        assert_eq!(ann, "com.demo.VmpProtect");
+        assert!(
+            add_rule_to_config(&mut cfg, RuleKind::Annotation, "com.demo.VmpProtect").is_err()
+        );
+
+        assert_eq!(
+            remove_rule_from_config(&mut cfg, RuleKind::Include, 0),
+            Some("com.demo.core.*#sign".into())
+        );
+        assert_eq!(remove_rule_from_config(&mut cfg, RuleKind::Include, 0), None);
+        assert_eq!(
+            remove_rule_from_config(&mut cfg, RuleKind::Exclude, 0),
+            Some("com.demo.ui.*".into())
+        );
+        assert_eq!(
+            remove_rule_from_config(&mut cfg, RuleKind::Annotation, 0),
+            Some("com.demo.VmpProtect".into())
+        );
+    }
+
+    #[test]
+    fn yaml_write_plan_guards_unparseable_file() {
+        let p = Path::new("/tmp/shield-config.yaml");
+        assert_eq!(
+            plan_yaml_write(Some(p), true),
+            YamlWriteTarget::Overwrite(p.to_path_buf())
+        );
+        assert_eq!(
+            plan_yaml_write(Some(p), false),
+            YamlWriteTarget::BlockUnparseableAndSaveAs(p.to_path_buf())
+        );
+        assert_eq!(plan_yaml_write(None, false), YamlWriteTarget::SaveAs);
+        assert_eq!(plan_yaml_write(None, true), YamlWriteTarget::SaveAs);
     }
 }

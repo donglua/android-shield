@@ -1,31 +1,42 @@
-//! 窗口外框：透明标题栏与三页侧边栏导航。
+//! 窗口外框：36px 极简标题栏与三页侧边栏导航。
 
 use gpui_kit::*;
 
+use crate::backend::ProbeSource;
 use crate::state::{App, Page};
 use crate::theme;
-use crate::widgets::{badge, icon, WhenExt};
+use crate::widgets::{badge, icon, pill_button, ButtonVariant, WhenExt};
 
 pub fn titlebar(app: &App, cx: &mut Context<App>) -> Div {
-    let page_title = match app.page {
-        Page::Console => "加固控制台",
-        Page::Inspect => "检查与审计",
-        Page::Settings => "全局系统设置",
+    let (page_title, page_sub) = match app.page {
+        Page::Console => ("加固控制台", "Protect Workbench"),
+        Page::Inspect => ("检查与审计", "Inspect & Verify"),
+        Page::Settings => ("全局系统设置", "Settings"),
     };
-    let quick: [(&str, usize); 4] = [
-        ("打开 APK", 0),
-        ("配置检查", 1),
-        ("复制 CLI", 2),
-        (if app.log_warn_only { "显示全部日志" } else { "仅看警告" }, 3),
-    ];
+    let theme_choice = if app.page == Page::Settings {
+        app.settings_draft.theme
+    } else {
+        app.settings.theme
+    };
+    let theme_label = match theme_choice {
+        1 => "浅色",
+        2 => {
+            if theme::is_light() {
+                "跟随系统 · 浅色"
+            } else {
+                "跟随系统 · 深色"
+            }
+        }
+        _ => "深色",
+    };
     div()
-        .h(px(40.))
+        .h(px(36.))
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.))
-        .px(px(14.))
+        .gap(px(8.))
+        .px(px(12.))
         // 透明标题栏下给 macOS 红绿灯留位（其余平台不留）。
         .when(cfg!(target_os = "macos"), |d| d.pl(px(78.)))
         .border_b_1()
@@ -35,33 +46,84 @@ pub fn titlebar(app: &App, cx: &mut Context<App>) -> Div {
         .text_color(rgb(theme::muted()))
         .child(
             div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::text()))
-                .child(format!("android-shield · {page_title}")),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::text()))
+                        .child(page_title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::faint()))
+                        .child(page_sub),
+                ),
         )
-        .child(div().flex_1())
-        .children(quick.into_iter().map(|(label, idx)| {
-            div()
-                .id(("titlebar-quick", idx))
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(theme::selected())))
-                .on_click(cx.listener(move |app, _, _, cx| match idx {
-                    0 => app.pick_apk(cx),
-                    1 => app.check_config(cx),
-                    2 => app.copy_cli_command(cx),
-                    _ => {
-                        app.log_warn_only = !app.log_warn_only;
-                        cx.notify();
-                    }
-                }))
-                .child(label)
-        }))
+        .when(app.run_state.is_active_run(), |d| {
+            d.child(
+                div()
+                    .px(px(9.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(rgb(theme::primary_container()))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::on_primary_container()))
+                    .child(format!("运行中 · {}", app.current_stage_label())),
+            )
+        })
+        .when(app.busy.is_some(), |d| {
+            d.child(
+                div()
+                    .px(px(9.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(rgb(theme::selected()))
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::on_secondary_container()))
+                    .child(app.busy.unwrap_or_default()),
+            )
+        })
         .when(app.settings_dirty(), |d| {
             d.child(badge("未保存", theme::yellow(), theme::panel_2()))
         })
+        .child(div().flex_1())
+        .when(app.toast.is_some(), |d| {
+            d.child(
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(rgb(theme::success_container()))
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::on_success_container()))
+                    .child(app.toast.clone().unwrap_or_default()),
+            )
+        })
+        .when(app.page == Page::Console, |d| {
+            d.child(
+                pill_button(
+                    "titlebar-copy-cli",
+                    "复制 CLI 命令",
+                    ButtonVariant::Outlined,
+                    false,
+                )
+                .px(px(11.))
+                .py(px(3.))
+                .text_size(px(11.))
+                .on_click(cx.listener(|app, _, _, cx| app.copy_cli_command(cx))),
+            )
+        })
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(theme::faint()))
+                .child(theme_label),
+        )
 }
 
 pub fn sidebar(app: &App, cx: &mut Context<App>) -> Div {
@@ -70,6 +132,16 @@ pub fn sidebar(app: &App, cx: &mut Context<App>) -> Div {
         ("search", "检查与审计", "Inspect & Verify", Page::Inspect),
         ("tune", "全局系统设置", "Settings", Page::Settings),
     ];
+    let bridge_status = match &app.runtime_probe.bridge_source {
+        ProbeSource::Explicit(_) => "桥接 DEX: 自定义",
+        ProbeSource::Dist(_) => "桥接 DEX: 随包",
+        ProbeSource::Missing => "桥接 DEX: 未探测",
+    };
+    let native_status = match &app.runtime_probe.native_source {
+        ProbeSource::Missing => "Native: 未探测".to_string(),
+        _ if app.runtime_probe.native_abis.is_empty() => "Native: 空目录".to_string(),
+        _ => format!("Native: {}", app.runtime_probe.native_abis.join("/")),
+    };
     div()
         .w(px(220.))
         .flex_shrink_0()
@@ -188,6 +260,13 @@ pub fn sidebar(app: &App, cx: &mut Context<App>) -> Div {
                 .text_size(px(11.))
                 .text_color(rgb(theme::faint()))
                 .child("运行环境: Rust + C++17")
-                .child("主机端不用 Java · 稳定优先"),
+                .child(bridge_status)
+                .child(native_status)
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .text_color(rgb(theme::muted()))
+                        .child("⌘1/2/3 切页 · ⌘E 规则 · ⌘R 加固"),
+                ),
         )
 }
