@@ -550,21 +550,26 @@ pub fn load_signing(
     key_pass: &mut [u8],
     alias: &str,
 ) -> Result<shield_apk::keystore::SigningKey, String> {
-    let bytes =
-        std::fs::read(keystore).map_err(|e| format!("无法读取 {}: {e}", keystore.display()))?;
-    let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
-    let key = if key_pass.is_empty() {
-        None
-    } else {
-        Some(&*key_pass)
-    };
-    let alias = if alias.is_empty() { None } else { Some(alias) };
-    let result = if is_jks {
-        shield_apk::keystore::load_jks(&bytes, ks_pass, key, alias)
-    } else {
-        shield_apk::keystore::load_pkcs12(&bytes, ks_pass, key, alias)
-    };
-    result.map_err(|e| e.to_string())
+    let result = (|| {
+        let bytes =
+            std::fs::read(keystore).map_err(|e| format!("无法读取 {}: {e}", keystore.display()))?;
+        let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
+        let key = if key_pass.is_empty() {
+            None
+        } else {
+            Some(&*key_pass)
+        };
+        let alias = if alias.is_empty() { None } else { Some(alias) };
+        let loaded = if is_jks {
+            shield_apk::keystore::load_jks(&bytes, ks_pass, key, alias)
+        } else {
+            shield_apk::keystore::load_pkcs12(&bytes, ks_pass, key, alias)
+        };
+        loaded.map_err(|e| e.to_string())
+    })();
+    ks_pass.fill(0);
+    key_pass.fill(0);
+    result
 }
 
 pub fn load_yaml_config(path: &Path) -> Result<Config, String> {
@@ -598,40 +603,47 @@ pub fn load_signing_pem(
 }
 
 /// 枚举密钥库私钥 alias（JKS 私钥条目 / PKCS#12 key bag
-/// friendlyName）。需要密钥库口令校验完整性；口令副本由
-/// 调用方清零，本函数不保存任何口令。
+/// friendlyName）。需要密钥库口令校验完整性；无论成功或失败，
+/// 返回前都会清零 `ks_pass` 与 `key_pass`。
 pub fn list_keystore_aliases(
     keystore: &Path,
-    ks_pass: &[u8],
-    key_pass: &[u8],
+    ks_pass: &mut [u8],
+    key_pass: &mut [u8],
 ) -> Result<Vec<String>, String> {
-    let bytes =
-        std::fs::read(keystore).map_err(|e| format!("无法读取 {}: {e}", keystore.display()))?;
-    let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
-    if is_jks {
-        let entries =
-            shield_apk::keystore::parse_jks(&bytes, ks_pass).map_err(|e| e.to_string())?;
-        Ok(entries
-            .iter()
-            .filter_map(|entry| match entry {
-                shield_apk::keystore::JksEntry::PrivateKey(private) => Some(private.alias.clone()),
-                shield_apk::keystore::JksEntry::TrustedCert(_) => None,
-            })
-            .collect())
-    } else {
-        let key = if key_pass.is_empty() {
-            None
+    let result = (|| {
+        let bytes =
+            std::fs::read(keystore).map_err(|e| format!("无法读取 {}: {e}", keystore.display()))?;
+        let is_jks = bytes.len() >= 4 && bytes[..4] == [0xfe, 0xed, 0xfe, 0xed];
+        if is_jks {
+            let entries =
+                shield_apk::keystore::parse_jks(&bytes, ks_pass).map_err(|e| e.to_string())?;
+            Ok(entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    shield_apk::keystore::JksEntry::PrivateKey(private) => {
+                        Some(private.alias.clone())
+                    }
+                    shield_apk::keystore::JksEntry::TrustedCert(_) => None,
+                })
+                .collect())
         } else {
-            Some(key_pass)
-        };
-        let contents =
-            shield_apk::pkcs12::parse_pkcs12(&bytes, ks_pass, key).map_err(|e| e.to_string())?;
-        Ok(contents
-            .key_bags
-            .into_iter()
-            .filter_map(|bag| bag.alias)
-            .collect())
-    }
+            let key = if key_pass.is_empty() {
+                None
+            } else {
+                Some(&*key_pass)
+            };
+            let contents =
+                shield_apk::pkcs12::parse_pkcs12(&bytes, ks_pass, key).map_err(|e| e.to_string())?;
+            Ok(contents
+                .key_bags
+                .into_iter()
+                .filter_map(|bag| bag.alias)
+                .collect())
+        }
+    })();
+    ks_pass.fill(0);
+    key_pass.fill(0);
+    result
 }
 
 fn probe_dirs() -> Vec<PathBuf> {
@@ -969,6 +981,97 @@ verify: ok
         assert_eq!(summary.abis, vec!["arm64-v8a"]);
         assert!(!summary.has_signing_block);
         assert!(summary.has_existing_payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn decode_b64(input: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = 0u32;
+        let mut bits = 0u32;
+        for b in input.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => (b - b'A') as u32,
+                b'a'..=b'z' => (b - b'a' + 26) as u32,
+                b'0'..=b'9' => (b - b'0' + 52) as u32,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+                other => panic!("unexpected base64 byte: {other}"),
+            };
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn loaders_zeroize_password_buffers_on_ok_and_err() {
+        let dir = temp_dir("zeroize");
+        let missing = dir.join("missing.jks");
+
+        let mut ks = b"secret-store".to_vec();
+        let mut key = b"secret-key".to_vec();
+        assert!(load_signing(&missing, &mut ks, &mut key, "").is_err());
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(key.iter().all(|&b| b == 0));
+
+        let mut ks = b"secret-store".to_vec();
+        let mut key = b"secret-key".to_vec();
+        assert!(list_keystore_aliases(&missing, &mut ks, &mut key).is_err());
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(key.iter().all(|&b| b == 0));
+
+        let bad_jks = dir.join("bad.jks");
+        std::fs::write(&bad_jks, [0xfe, 0xed, 0xfe, 0xed, 0, 0, 0, 2]).unwrap();
+        let mut ks = b"secret-store".to_vec();
+        let mut key = b"secret-key".to_vec();
+        assert!(load_signing(&bad_jks, &mut ks, &mut key, "").is_err());
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(key.iter().all(|&b| b == 0));
+
+        let mut ks = b"secret-store".to_vec();
+        let mut key = b"secret-key".to_vec();
+        assert!(list_keystore_aliases(&bad_jks, &mut ks, &mut key).is_err());
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(key.iter().all(|&b| b == 0));
+
+        let bad_p12 = dir.join("bad.p12");
+        std::fs::write(&bad_p12, b"not-a-pkcs12").unwrap();
+        let mut ks = b"secret-store".to_vec();
+        let mut key = b"secret-key".to_vec();
+        assert!(load_signing(&bad_p12, &mut ks, &mut key, "").is_err());
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(key.iter().all(|&b| b == 0));
+
+        let mut ks = b"secret-store".to_vec();
+        let mut key = b"secret-key".to_vec();
+        assert!(list_keystore_aliases(&bad_p12, &mut ks, &mut key).is_err());
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(key.iter().all(|&b| b == 0));
+
+        let valid_jks = dir.join("diff-keypass.jks");
+        let jks_bytes = decode_b64(include_str!(
+            "../../shield-apk/src/test_fixtures/keytool-diff-keypass.jks.b64.txt"
+        ));
+        std::fs::write(&valid_jks, jks_bytes).unwrap();
+
+        let mut ks = b"shield-store-pass".to_vec();
+        let mut key = b"shield-key-pass".to_vec();
+        let aliases = list_keystore_aliases(&valid_jks, &mut ks, &mut key).unwrap();
+        assert!(!aliases.is_empty());
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(key.iter().all(|&b| b == 0));
+
+        let mut ks = b"shield-store-pass".to_vec();
+        let mut key = b"shield-key-pass".to_vec();
+        assert!(load_signing(&valid_jks, &mut ks, &mut key, &aliases[0]).is_ok());
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(key.iter().all(|&b| b == 0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

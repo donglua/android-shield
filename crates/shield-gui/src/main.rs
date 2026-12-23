@@ -884,7 +884,7 @@ impl App {
         self.alias_status = Some("枚举别名中…".into());
         // 密钥库解密枚举走后台；口令副本在后台用后清零，不落盘不进日志。
         self.run_bg("枚举别名中…", cx, move || {
-            let result = list_keystore_aliases(&keystore, &ks_pass, &key_pass);
+            let result = list_keystore_aliases(&keystore, &mut ks_pass, &mut key_pass);
             ks_pass.fill(0);
             key_pass.fill(0);
             BgResult::Aliases(result)
@@ -3644,18 +3644,20 @@ fn smoke_protect(args: &[String]) -> i32 {
         .unwrap_or_default()
         .into_bytes();
     if ks_pass.is_empty() {
+        key_pass.fill(0);
         eprintln!("smoke: SHIELD_SMOKE_KS_PASS 未设置");
         return 2;
     }
-    let signing = match load_signing(&keystore, &mut ks_pass, &mut key_pass, &alias) {
+    let signing_result = load_signing(&keystore, &mut ks_pass, &mut key_pass, &alias);
+    ks_pass.fill(0);
+    key_pass.fill(0);
+    let signing = match signing_result {
         Ok(k) => k,
         Err(e) => {
             eprintln!("smoke: 签名材料加载失败: {e}");
             return 1;
         }
     };
-    ks_pass.fill(0);
-    key_pass.fill(0);
     let settings = GuiSettings::default();
     let dir = output.parent().map(|d| d.to_path_buf());
     let request = ProtectRequest {
