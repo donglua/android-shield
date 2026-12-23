@@ -331,6 +331,25 @@ pub fn detect_package_drift(package: Option<&str>, config: &Config) -> Option<St
     }
 }
 
+/// 退出作用域时自动清零口令字节，确保未执行的闭包丢弃路径也不会残留明文。
+struct SecretBuf(Vec<u8>);
+
+impl Drop for SecretBuf {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+pub fn resolve_run_err_outcome(prev: RunState, message: &str) -> (RunState, bool) {
+    let is_cancelled = message.contains("cancelled");
+    let next_state = if prev == RunState::Cancelling || is_cancelled {
+        RunState::Cancelled
+    } else {
+        RunState::Failed
+    };
+    (next_state, !is_cancelled)
+}
+
 pub fn format_elapsed(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
     format!("{:02}:{:02}", secs / 60, secs % 60)
@@ -846,6 +865,9 @@ impl App {
     }
 
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page == page {
+            return;
+        }
         if self.page == Page::Settings && page != Page::Settings && self.settings_dirty() {
             self.pending_leave_settings = Some(LeaveTarget::Page(page));
             cx.notify();
@@ -1422,27 +1444,36 @@ impl App {
     /// 用当前输入的密钥库口令枚举 alias。口令副本用后清零，
     /// 输入框保留（掩码）以便随后开始加固时取走清空。
     pub fn list_aliases(&mut self, cx: &mut Context<Self>) {
+        if self.is_form_locked() || self.busy.is_some() {
+            return;
+        }
         let Some(keystore) = self.keystore.clone() else {
             self.alias_status = Some("先选择密钥库".into());
             cx.notify();
             return;
         };
-        let mut ks_pass = self.resolve_pass(&self.ks_pass_input, &self.ks_env_input, cx);
-        let mut key_pass = self.resolve_pass(&self.key_pass_input, &self.key_env_input, cx);
-        if ks_pass.is_empty() {
-            key_pass.fill(0);
+        let ks_pass = SecretBuf(self.resolve_pass(&self.ks_pass_input, &self.ks_env_input, cx));
+        let key_pass = SecretBuf(self.resolve_pass(&self.key_pass_input, &self.key_env_input, cx));
+        if ks_pass.0.is_empty() {
+            drop(key_pass);
+            drop(ks_pass);
             self.alias_status =
                 Some("先输入密钥库口令（或填口令环境变量 env:VAR）再列出别名".into());
             cx.notify();
             return;
         }
-        self.alias_status = Some("枚举别名中…".into());
-        self.run_bg("枚举别名中…", cx, move || {
-            let result = backend::list_keystore_aliases(&keystore, &mut ks_pass, &mut key_pass);
-            ks_pass.fill(0);
-            key_pass.fill(0);
+        let started = self.run_bg("枚举别名中…", cx, move || {
+            let mut ks_pass = ks_pass;
+            let mut key_pass = key_pass;
+            let result = backend::list_keystore_aliases(&keystore, &mut ks_pass.0, &mut key_pass.0);
+            ks_pass.0.fill(0);
+            key_pass.0.fill(0);
             BgResult::Aliases(result)
         });
+        if started {
+            self.alias_status = Some("枚举别名中…".into());
+            cx.notify();
+        }
     }
 
     pub fn pick_keystore(&mut self, cx: &mut Context<Self>) {
@@ -1800,6 +1831,8 @@ impl App {
         let cancel = CancelToken::default();
         self.cancel = Some(cancel.clone());
         self.run_state = RunState::Running;
+        self.pending_close_running = false;
+        self.quit_after_cancel = false;
         self.current_step = None;
         self.result = None;
         self.last_report = None;
@@ -1946,12 +1979,10 @@ impl App {
                         }
                         GuiEvent::Done(Err(message)) => {
                             app.finished_elapsed = app.started.map(|t| t.elapsed());
-                            if app.run_state == RunState::Cancelling
-                                || message.contains("cancelled")
-                            {
-                                app.run_state = RunState::Cancelled;
-                            } else {
-                                app.run_state = RunState::Failed;
+                            let (next_state, should_log) =
+                                resolve_run_err_outcome(app.run_state, &message);
+                            app.run_state = next_state;
+                            if should_log {
                                 app.log(true, message);
                             }
                             finished = true;
@@ -1960,9 +1991,9 @@ impl App {
                 }
                 if finished {
                     app.cancel = None;
+                    app.pending_close_running = false;
                     if app.quit_after_cancel {
                         app.quit_after_cancel = false;
-                        app.pending_close_running = false;
                         app.allow_immediate_close = true;
                         should_quit = true;
                     }
@@ -1997,8 +2028,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_package_drift, override_notes_between, validate_annotation_name,
-        validate_rule_pattern, RunState,
+        detect_package_drift, override_notes_between, resolve_run_err_outcome,
+        validate_annotation_name, validate_rule_pattern, RunState,
     };
     use shield_dex::rules::MethodPattern;
     use shield_runner::config::{AbiFilter, Config, OptimizeLevel, Scope};
@@ -2097,5 +2128,25 @@ mod tests {
         let drift = detect_package_drift(Some("com.demo.app"), &cfg).unwrap();
         assert!(drift.contains("com.demo.app"));
         assert!(drift.contains("com.other.legacy.*"));
+    }
+
+    #[test]
+    fn resolve_run_err_logs_non_cancel_errors_while_cancelling() {
+        assert_eq!(
+            resolve_run_err_outcome(RunState::Running, "io error"),
+            (RunState::Failed, true)
+        );
+        assert_eq!(
+            resolve_run_err_outcome(RunState::Running, "cancelled"),
+            (RunState::Cancelled, false)
+        );
+        assert_eq!(
+            resolve_run_err_outcome(RunState::Cancelling, "cancelled"),
+            (RunState::Cancelled, false)
+        );
+        assert_eq!(
+            resolve_run_err_outcome(RunState::Cancelling, "签名材料加载失败: bad password"),
+            (RunState::Cancelled, true)
+        );
     }
 }

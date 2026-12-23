@@ -132,11 +132,12 @@ pub fn sidebar(app: &App, cx: &mut Context<App>) -> Div {
                 .rounded_full()
                 .when(active, |d| d.bg(rgb(theme::selected())))
                 .when(!active, |d| {
-                    d.cursor_pointer().hover(|s| {
-                        s.bg(rgb(theme::state_layer(theme::panel(), theme::text(), 0.08)))
-                    })
+                    d.cursor_pointer()
+                        .hover(|s| {
+                            s.bg(rgb(theme::state_layer(theme::panel(), theme::text(), 0.08)))
+                        })
+                        .on_click(cx.listener(move |app, _, _, cx| app.navigate(page, cx)))
                 })
-                .on_click(cx.listener(move |app, _, _, cx| app.navigate(page, cx)))
                 .child(icon(
                     icon_name,
                     if active {

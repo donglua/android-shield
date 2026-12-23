@@ -128,9 +128,15 @@ fn close_running_modal(cx: &mut Context<App>) -> Div {
                         .child(
                             pill_button("close-cancel-quit", "取消并退出", ButtonVariant::Danger, false)
                                 .on_click(cx.listener(|app, _, _, cx| {
+                                    app.pending_close_running = false;
+                                    if !app.run_state.is_active_run() {
+                                        app.quit_after_cancel = false;
+                                        app.allow_immediate_close = true;
+                                        cx.quit();
+                                        return;
+                                    }
                                     app.quit_after_cancel = true;
                                     app.cancel_run(cx);
-                                    app.pending_close_running = false;
                                     cx.notify();
                                 })),
                         ),
