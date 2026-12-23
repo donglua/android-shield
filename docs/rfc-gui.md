@@ -107,7 +107,7 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
   同时提供「放弃覆盖」还原基线。
 - R8 `mapping.txt` 挂载（可选）：支持手动挂载或随设置自动关联同目录 `mapping.txt`，
   用于还原原名后匹配跳过规则。
-- 策略与运行时探测：VMP 与 DEX 加密开关（默认关），顶部动态状态栏实时显示桥接 DEX /
+- 策略与运行时探测：VMP 开关（默认开）与 DEX 加密开关（默认关），顶部动态状态栏实时显示桥接 DEX /
   native 库探测来源（显式指定 > 随包 `dist/` > 未就绪）与 APK 缺失 ABI 缺口警告，
   不猜测、不预置与当前包无关的告警。
 - 签名与多档案管理：支持 JKS / PKCS#12 密钥库（含基于密钥库口令的私钥条目 alias 枚举，
@@ -124,7 +124,7 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
   自有仅加密 / 自有明文）与框架桶计数、体积拆分（输入/输出/增量/载荷 `assets/shield.dat`/注入 native）、
   按需显隐的运行告警与跳过原因 Top 3，以及「显示产物」「送入检查与审计」「查看磁盘报告」快捷动作；
   标题栏与状态栏均提供「复制 CLI 命令」，通过 `cli_cmd::build_cli_command` 生成等价
-  `shield-cli protect` 命令，口令一律输出为 `env:VAR`，绝不含明文。
+  `shield-cli protect` 命令，口令一律输出为 `env:VAR`，绝不含明文（`annotations` / `abi_filter` / `vmp_enabled` 无对应 CLI 参数，且覆盖 YAML 时 `--exclude` 为追加语义）。
 
 ### 3.2 全局系统设置（Settings）
 
@@ -134,8 +134,8 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
 - 新建任务默认值：默认加固范围（`core` / `app` / `all`）、默认配置文件（`--config`）、
   默认 DEX 加密开关、选包自动关联 `mapping.txt`。
 - 外观与交互、输出与审计：深色 / 浅色 / 跟随系统三模式主题切换（设置页实时预览草稿主题）、
-  执行加固前汇总确认、完成自动导出 `report.json` 与 `vmp-mapping.txt`、严格校验生成产物与
-  防二次加固（`strict_verify`）。
+  执行加固前汇总确认、完成自动导出 `report.json` 与 `vmp-mapping.txt`、严格校验生成产物
+  （签名与对齐，`strict_verify`）。
 - 持久化与未保存拦截：`gui-settings.toml` 原子写入 `dirs::config_dir()/android-shield/`
   （测试可通过 `SHIELD_GUI_SETTINGS` 覆盖），路径归一化为绝对路径；有未保存改动时切页或关窗
   触发「保存 / 放弃 / 取消」三选一弹窗。

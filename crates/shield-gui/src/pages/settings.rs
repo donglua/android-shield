@@ -621,7 +621,7 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Div {
                                     cx,
                                     "set-strict",
                                     app.settings_draft.strict_verify,
-                                    "严格校验生成产物与防二次加固",
+                                    "严格校验生成产物（签名与对齐）",
                                 )),
                         ),
                 ),

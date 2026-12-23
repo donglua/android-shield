@@ -690,8 +690,12 @@ pub fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
 }
 
 fn probe_native_source(settings: &GuiSettings) -> ProbeSource {
-    if let Some(dir) = settings.native_lib_dir.as_ref().filter(|p| p.is_dir()) {
-        return ProbeSource::Explicit(dir.clone());
+    if let Some(dir) = &settings.native_lib_dir {
+        return if dir.is_dir() {
+            ProbeSource::Explicit(dir.clone())
+        } else {
+            ProbeSource::Missing
+        };
     }
     if let Ok(dir) = std::env::var("SHIELD_NATIVE_LIB_DIR") {
         let dir = PathBuf::from(dir);
@@ -1049,6 +1053,19 @@ verify: ok
         assert!(ks.iter().all(|&b| b == 0));
         assert!(key.iter().all(|&b| b == 0));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_native_source_missing_when_explicit_dir_invalid() {
+        let dir = temp_dir("probe-native-explicit");
+        let missing = dir.join("does-not-exist");
+        let settings = GuiSettings {
+            auto_detect_dist: true,
+            native_lib_dir: Some(missing),
+            ..GuiSettings::default()
+        };
+        assert_eq!(probe_native_source(&settings), ProbeSource::Missing);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

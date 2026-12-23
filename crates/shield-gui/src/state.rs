@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use shield_dex::rules::MethodPattern;
-use shield_runner::config::{format_method_pattern, AbiFilter, Config, OptimizeLevel, Scope};
+use shield_runner::config::{
+    format_method_pattern, AbiFilter, Config, OptimizeLevel, RulesSource, Scope,
+};
 use shield_runner::{
     run_protect, CancelToken, PipelineEvent, PipelineStep, ProtectReport, ProtectRequest,
 };
@@ -1039,13 +1041,15 @@ impl App {
             BgResult::Yaml { path, result } => self.apply_yaml_result(path, result),
             BgResult::YamlSaved {
                 path,
-                config,
+                mut config,
                 result,
             } => match result {
                 Ok(()) => {
                     let name = backend::file_name(&path);
                     self.log(false, format!("已写入项目 YAML: {name}"));
+                    config.rules_source = RulesSource::Config;
                     self.yaml_config = Some(config);
+                    self.working_config.rules_source = RulesSource::Config;
                     self.config_yaml = Some(path);
                     self.rules_draft.error = None;
                     self.rules_draft.error_kind = None;

@@ -66,7 +66,10 @@ pub fn build_cli_command(input: &CliCommandInput) -> String {
     let no_yaml = input.config_yaml.is_none();
     if no_yaml || input.scope_override {
         if let Some(scope) = input.effective.scope {
-            if scope != Scope::Core || input.scope_override {
+            if scope != Scope::Core
+                || input.scope_override
+                || (no_yaml && !input.effective.rules.include.is_empty())
+            {
                 push_opt(&mut parts, "--scope", scope.as_str());
             }
         }
@@ -244,5 +247,21 @@ mod tests {
         assert!(overridden.contains("--exclude 'com.demo.exc.*'"));
         assert!(overridden.contains("--optimize strict"));
         assert!(overridden.contains("--dex-encrypt"));
+    }
+
+    #[test]
+    fn no_yaml_core_scope_with_include_emits_scope_core() {
+        let mut cfg = Config::default();
+        cfg.scope = Some(Scope::Core);
+        cfg.rules
+            .include
+            .push(MethodPattern::parse("com.demo.core.*").unwrap());
+        let cmd = build_cli_command(&CliCommandInput {
+            input_apk: Some(PathBuf::from("/tmp/a.apk")),
+            effective: cfg,
+            ..CliCommandInput::default()
+        });
+        assert!(cmd.contains("--scope core"), "expected --scope core in: {cmd}");
+        assert!(cmd.contains("--include 'com.demo.core.*'"));
     }
 }
