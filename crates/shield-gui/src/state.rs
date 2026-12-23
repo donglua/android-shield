@@ -188,6 +188,8 @@ pub struct App {
     pub started: Option<Instant>,
     pub finished_elapsed: Option<Duration>,
     pub last_report: Option<Box<ProtectReport>>,
+    /// 最近一次已完成运行在执行时是否开启并成功通过 `strict_verify`。
+    pub last_report_strict_verified: bool,
     pub result: Option<String>,
     pub output_path: Option<PathBuf>,
     /// 已保存的全局设置（新建任务默认值，优先级第 2 层）。
@@ -649,6 +651,7 @@ impl App {
             started: None,
             finished_elapsed: None,
             last_report: None,
+            last_report_strict_verified: false,
             result: None,
             output_path: None,
             settings_draft: settings.clone(),
@@ -1094,6 +1097,7 @@ impl App {
                 self.current_step = None;
                 self.result = None;
                 self.last_report = None;
+                self.last_report_strict_verified = false;
                 self.finished_elapsed = None;
                 self.run_state = RunState::Ready;
             }
@@ -2149,6 +2153,7 @@ impl App {
         self.current_step = None;
         self.result = None;
         self.last_report = None;
+        self.last_report_strict_verified = false;
         self.output_path = Some(output.clone());
         self.started = Some(Instant::now());
         self.finished_elapsed = None;
@@ -2288,6 +2293,7 @@ impl App {
                             app.current_step = Some(PipelineStep::ALL.len());
                             app.result = Some(summarize_protect_report(&report, strict_verify));
                             app.last_report = Some(report);
+                            app.last_report_strict_verified = strict_verify;
                             finished = true;
                         }
                         GuiEvent::Done(Err(message)) => {

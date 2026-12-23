@@ -62,30 +62,50 @@ pub(crate) fn derive_step_statuses(
                 };
             }
         }
-        RunState::Failed => {
-            let failed = pipeline_to_ui_step(current_step);
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = if i < failed {
-                    (StepVisual::Done, "[已完成]")
-                } else if i == failed {
-                    (StepVisual::Failed, "[失败]")
-                } else {
-                    (StepVisual::Pending, "[待执行]")
-                };
+        RunState::Failed => match current_step {
+            Some(step) => {
+                let failed = pipeline_to_ui_step(Some(step));
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = if i < failed {
+                        (StepVisual::Done, "[已完成]")
+                    } else if i == failed {
+                        (StepVisual::Failed, "[失败]")
+                    } else {
+                        (StepVisual::Pending, "[待执行]")
+                    };
+                }
             }
-        }
-        RunState::Cancelled => {
-            let cancelled = pipeline_to_ui_step(current_step);
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = if i < cancelled {
-                    (StepVisual::Done, "[已完成]")
-                } else if i == cancelled {
-                    (StepVisual::Cancelled, "[已取消]")
+            None => {
+                if has_apk {
+                    out[0] = (StepVisual::Done, "[已完成]");
+                    out[1] = (StepVisual::Failed, "[失败]");
                 } else {
-                    (StepVisual::Pending, "[待执行]")
-                };
+                    out[0] = (StepVisual::Failed, "[失败]");
+                }
             }
-        }
+        },
+        RunState::Cancelled => match current_step {
+            Some(step) => {
+                let cancelled = pipeline_to_ui_step(Some(step));
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = if i < cancelled {
+                        (StepVisual::Done, "[已完成]")
+                    } else if i == cancelled {
+                        (StepVisual::Cancelled, "[已取消]")
+                    } else {
+                        (StepVisual::Pending, "[待执行]")
+                    };
+                }
+            }
+            None => {
+                if has_apk {
+                    out[0] = (StepVisual::Done, "[已完成]");
+                    out[1] = (StepVisual::Cancelled, "[已取消]");
+                } else {
+                    out[0] = (StepVisual::Cancelled, "[已取消]");
+                }
+            }
+        },
         RunState::Empty | RunState::Ready | RunState::Confirming => {
             if has_apk {
                 out[0] = (StepVisual::Done, "[已完成]");
@@ -106,26 +126,16 @@ pub(crate) fn derive_pipeline_stage_status(
 ) -> (&'static str, &'static str, u32) {
     match run_state {
         RunState::Succeeded => ("✓", "[已完成]", green()),
-        RunState::Failed => {
-            let cur = current_step.unwrap_or(0);
-            if index < cur {
-                ("✓", "[已完成]", green())
-            } else if index == cur {
-                ("✕", "[失败]", error())
-            } else {
-                ("○", "[等待中]", faint())
-            }
-        }
-        RunState::Cancelled => {
-            let cur = current_step.unwrap_or(0);
-            if index < cur {
-                ("✓", "[已完成]", green())
-            } else if index == cur {
-                ("!", "[已取消]", yellow())
-            } else {
-                ("○", "[等待中]", faint())
-            }
-        }
+        RunState::Failed => match current_step {
+            Some(cur) if index < cur => ("✓", "[已完成]", green()),
+            Some(cur) if index == cur => ("✕", "[失败]", error()),
+            _ => ("○", "[等待中]", faint()),
+        },
+        RunState::Cancelled => match current_step {
+            Some(cur) if index < cur => ("✓", "[已完成]", green()),
+            Some(cur) if index == cur => ("!", "[已取消]", yellow()),
+            _ => ("○", "[等待中]", faint()),
+        },
         RunState::Running | RunState::Cancelling => match current_step {
             Some(cur) if index < cur => ("✓", "[已完成]", green()),
             Some(cur) if index == cur => {
@@ -217,6 +227,25 @@ pub(crate) fn top_skip_reasons(reasons: &[SkipReasonCount], limit: usize) -> &[S
     &reasons[..end]
 }
 
+pub(crate) fn runtime_status_indicator(
+    runtime_ready: bool,
+    has_missing_abis: bool,
+) -> (&'static str, u32) {
+    if runtime_ready && !has_missing_abis {
+        ("✓", green())
+    } else {
+        ("⚠", yellow())
+    }
+}
+
+pub(crate) fn report_completion_badge(strict_verified: bool) -> &'static str {
+    if strict_verified {
+        "严格校验通过"
+    } else {
+        "已完成"
+    }
+}
+
 fn compact_pill(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -254,12 +283,8 @@ fn status_bar(app: &App, cx: &mut Context<App>) -> Div {
         app.pem_cert.is_some(),
         app.pem_key.is_some(),
     );
-    let runtime_color = if runtime_ready && missing_abis.is_empty() {
-        green()
-    } else {
-        yellow()
-    };
-    let runtime_mark = if runtime_ready { "✓" } else { "⚠" };
+    let (runtime_mark, runtime_color) =
+        runtime_status_indicator(runtime_ready, !missing_abis.is_empty());
 
     div()
         .min_h(px(34.))
@@ -373,7 +398,7 @@ fn profile_row(app: &App, cx: &mut Context<App>) -> Div {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&app.profile_name_input)),
+                        .child(Input::new(&app.profile_name_input).disabled(locked)),
                 )
                 .child(
                     compact_pill("save-profile", "保存档案", ButtonVariant::Tonal, locked).when(
@@ -405,13 +430,13 @@ fn profile_row(app: &App, cx: &mut Context<App>) -> Div {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&app.ks_env_input)),
+                        .child(Input::new(&app.ks_env_input).disabled(locked)),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&app.key_env_input)),
+                        .child(Input::new(&app.key_env_input).disabled(locked)),
                 ),
         )
         .when(app.profile_status.is_some(), |d| {
@@ -515,7 +540,7 @@ fn signing_body(app: &App, cx: &mut Context<App>) -> Div {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&app.key_pass_input)),
+                            .child(Input::new(&app.key_pass_input).disabled(locked)),
                     )
                     .child(
                         div()
@@ -585,19 +610,19 @@ fn signing_body(app: &App, cx: &mut Context<App>) -> Div {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&app.alias_input)),
+                        .child(Input::new(&app.alias_input).disabled(locked)),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&app.ks_pass_input)),
+                        .child(Input::new(&app.ks_pass_input).disabled(locked)),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&app.key_pass_input)),
+                        .child(Input::new(&app.key_pass_input).disabled(locked)),
                 ),
         )
         .when(
@@ -655,24 +680,13 @@ fn mount_rows(app: &App, cx: &mut Context<App>) -> Div {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let overrides = app.override_notes();
-    let rules_summary = match &app.yaml_config {
-        Some(config) => format!(
-            "YAML scope={} · include {} · exclude {} · annotations {}",
-            config
-                .scope
-                .map(|s| s.as_str())
-                .unwrap_or("未指定(仅rules)"),
-            app.working_config.rules.include.len(),
-            app.working_config.rules.exclude.len(),
-            app.working_config.rules.annotations.len(),
-        ),
-        None => format!(
-            "未挂载 YAML（默认 + 控制台）· include {} · exclude {} · annotations {}",
-            app.working_config.rules.include.len(),
-            app.working_config.rules.exclude.len(),
-            app.working_config.rules.annotations.len(),
-        ),
-    };
+    let effective_scope = scope_from_index(app.scope_index()).as_str();
+    let rules_summary = format!(
+        "生效 scope={effective_scope} · include {} · exclude {} · annotations {}",
+        app.working_config.rules.include.len(),
+        app.working_config.rules.exclude.len(),
+        app.working_config.rules.annotations.len(),
+    );
     let scope_all_empty = app.scope_index() == 2
         && app.working_config.rules.include.is_empty()
         && app.working_config.rules.annotations.is_empty();
@@ -954,11 +968,7 @@ fn report_result_card(app: &App, report: &ProtectReport, cx: &mut Context<App>) 
                         .child("加固结果报告"),
                 )
                 .child(badge(
-                    if app.settings.strict_verify {
-                        "严格校验通过"
-                    } else {
-                        "已完成"
-                    },
+                    report_completion_badge(app.last_report_strict_verified),
                     green(),
                     panel_2(),
                 )),
@@ -1223,6 +1233,7 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Stateful<Div> {
         RunState::Cancelling => "取消中: 等待阶段边界停机".to_string(),
         RunState::Confirming => "待确认: 请核对执行前汇总弹窗".to_string(),
         RunState::Succeeded => "加固完成".to_string(),
+        RunState::Failed if app.current_step.is_none() => "启动前失败: 见下方日志".to_string(),
         RunState::Failed => "加固失败: 见下方日志".to_string(),
         RunState::Cancelled => "已取消（未写出半成品）".to_string(),
         RunState::Ready => "待执行: 配置签名后开始加固".to_string(),
@@ -2272,8 +2283,8 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Stateful<Div> {
 mod tests {
     use super::{
         derive_pipeline_stage_status, derive_step_statuses, format_bytes, format_bytes_delta,
-        missing_native_abis, primary_button_spec, signing_status_text, top_skip_reasons,
-        StepVisual,
+        missing_native_abis, primary_button_spec, report_completion_badge,
+        runtime_status_indicator, signing_status_text, top_skip_reasons, StepVisual,
     };
     use crate::state::RunState;
     use crate::theme::{error, faint, green, yellow};
@@ -2312,13 +2323,39 @@ mod tests {
         assert_eq!(failed_sign[3], (StepVisual::Failed, "[失败]"));
         assert_eq!(failed_sign[4], (StepVisual::Pending, "[待执行]"));
 
+        let failed_pre = derive_step_statuses(RunState::Failed, true, None);
+        assert_eq!(failed_pre[0], (StepVisual::Done, "[已完成]"));
+        assert_eq!(failed_pre[1], (StepVisual::Failed, "[失败]"));
+        assert_eq!(failed_pre[2], (StepVisual::Pending, "[待执行]"));
+        assert_eq!(failed_pre[3], (StepVisual::Pending, "[待执行]"));
+        assert_eq!(failed_pre[4], (StepVisual::Pending, "[待执行]"));
+
+        let failed_pre_no_apk = derive_step_statuses(RunState::Failed, false, None);
+        assert_eq!(failed_pre_no_apk[0], (StepVisual::Failed, "[失败]"));
+        assert_eq!(failed_pre_no_apk[1], (StepVisual::Pending, "[待执行]"));
+
         let cancelled_report = derive_step_statuses(RunState::Cancelled, true, Some(5));
         assert_eq!(cancelled_report[3], (StepVisual::Done, "[已完成]"));
         assert_eq!(cancelled_report[4], (StepVisual::Cancelled, "[已取消]"));
+
+        let cancelled_pre = derive_step_statuses(RunState::Cancelled, true, None);
+        assert_eq!(cancelled_pre[0], (StepVisual::Done, "[已完成]"));
+        assert_eq!(cancelled_pre[1], (StepVisual::Cancelled, "[已取消]"));
+        assert_eq!(cancelled_pre[2], (StepVisual::Pending, "[待执行]"));
     }
 
     #[test]
     fn pipeline_stage_status_marks_failed_and_cancelled_correctly() {
+        for idx in 0..6 {
+            assert_eq!(
+                derive_pipeline_stage_status(RunState::Failed, None, idx),
+                ("○", "[等待中]", faint())
+            );
+            assert_eq!(
+                derive_pipeline_stage_status(RunState::Cancelled, None, idx),
+                ("○", "[等待中]", faint())
+            );
+        }
         assert_eq!(
             derive_pipeline_stage_status(RunState::Failed, Some(3), 2),
             ("✓", "[已完成]", green())
@@ -2405,6 +2442,16 @@ mod tests {
         assert_eq!(primary_button_spec(RunState::Succeeded), ("再次运行", false));
         assert_eq!(primary_button_spec(RunState::Failed), ("再次运行", false));
         assert_eq!(primary_button_spec(RunState::Cancelled), ("再次运行", false));
+    }
+
+    #[test]
+    fn runtime_indicator_and_report_badge_stay_truthful() {
+        assert_eq!(runtime_status_indicator(true, false), ("✓", green()));
+        assert_eq!(runtime_status_indicator(true, true), ("⚠", yellow()));
+        assert_eq!(runtime_status_indicator(false, false), ("⚠", yellow()));
+        assert_eq!(runtime_status_indicator(false, true), ("⚠", yellow()));
+        assert_eq!(report_completion_badge(true), "严格校验通过");
+        assert_eq!(report_completion_badge(false), "已完成");
     }
 
     #[test]
