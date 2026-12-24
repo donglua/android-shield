@@ -238,6 +238,18 @@ fn protect_end_to_end() {
     assert!(report.payload_injected);
     assert_eq!(report.protected[0].method_name, "add");
     assert_eq!(report.protected[1].method_name, "twice");
+    // Default (zero) pepper must be disclosed in report warnings,
+    // which CLI and GUI both surface.
+    if super::crypto::private_pepper_digest() == [0u8; 32] {
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("default pepper in use")),
+            "{:?}",
+            report.warnings
+        );
+    }
 
     // Signed output verifies and inspects with a payload.
     let verify_text = verify(&signed, Some(&report.signer_certificate_sha256), false).unwrap();

@@ -1027,6 +1027,15 @@ impl<'a> ProtectContext<'a> {
                 }
                 verify_pepper_fingerprint(abi, bytes, &pepper_digest_check)?;
             }
+            if pepper_digest_check == [0u8; 32] {
+                report.warnings.push(
+                    "default pepper in use (SHIELD_PRIVATE_PEPPER unset): per-APK key shares \
+                     are reconstructible from the libshield.so slot alone; set \
+                     SHIELD_PRIVATE_PEPPER and rebuild libshield.so for the stronger \
+                     protection tier"
+                        .to_string(),
+                );
+            }
             let (perm, mut stream) = match options.seed {
                 Some(seed) => {
                     let mut s = seed;
