@@ -6339,14 +6339,14 @@ dependencies = [
 
 [[package]]
 name = "shield-apk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "p256",
 ]
 
 [[package]]
 name = "shield-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "shield-apk",
  "shield-dex",
@@ -6356,18 +6356,18 @@ dependencies = [
 
 [[package]]
 name = "shield-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "shield-dex"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "shield-core",
 ]
 
 [[package]]
 name = "shield-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
@@ -6378,14 +6378,14 @@ dependencies = [
 
 [[package]]
 name = "shield-optimize"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "shield-dex",
 ]
 
 [[package]]
 name = "shield-runner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

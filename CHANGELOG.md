@@ -4,10 +4,26 @@ All notable changes to `android-shield` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to Semantic Versioning.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-24
 
-### Removed
-- The deprecated `provider` DEX-extraction entry mode, together with the `dexEncrypt.entryMode` / `dexEncrypt.minRatio` config keys, the `--dex-entry-mode` CLI flag, the `ShieldProvider` bridge class, and the `entry_mode` / `exempted` / `provider_authority` report fields. `dexEncrypt` always uses the dual-entry standalone shell; configs still carrying the removed keys fail with an unknown-key error.
+### Added
+- Desktop GUI (GPUI console) with structured protect progress and cancellation, signing profiles, and Inspect & Verify views.
+- Embedded default runtime in the GUI binary (`vmp-bridge.dex` plus `arm64-v8a` / `armeabi-v7a` `libshield.so`) for zero-configuration protection, with explicit runtime paths still available to override it with a privately rebuilt runtime.
+- Preflight validation before protect starts, with Chinese GUI error presentation for missing or mismatched runtime components.
+
+### Changed
+- Protection scope options now state what each scope includes before what it excludes (`core` / `app` / `all`).
+- Fixed console log rows being compressed into unreadable stripes; log lists now keep readable row height and scroll normally.
+
+### Security
+- Fail-closed payload encryption: a missing key slot, missing native runtime, or pepper fingerprint mismatch now aborts protection instead of falling back to a fixed root key.
+- Default zero-pepper runtime use is disclosed in the GUI, with guidance to set `SHIELD_PRIVATE_PEPPER` and rebuild `libshield.so` for the stronger protection tier.
+
+### Known Limitations
+- The macOS arm64 GUI is ad-hoc signed and not notarized; clear quarantine attributes with `xattr -cr Shield.app` if macOS blocks first launch.
+- The embedded default runtime uses zero pepper; use a privately rebuilt runtime via explicit paths for the stronger protection tier.
+- The device-side equivalence matrix (multiple Android versions and 16 KB page-size devices) is not yet automated in CI.
+- `invoke-custom` / `invoke-polymorphic` methods are skipped and reported in `report.json`.
 
 ## [0.1.0] - 2026-12-19
 
