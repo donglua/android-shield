@@ -62,6 +62,14 @@ runner 模块，以实现时依赖关系为准），GUI 与 CLI 均调用同一�
 `rules_source` / `scope` 同口径），零命中、包名漂移等告警在运行前
 与运行后同一口径呈现。
 
+配置序列化契约：`Config::to_yaml()` 输出 `Config::parse` 接受的规范
+YAML 子集并覆盖全部字段，须满足往返等价
+`Config::parse(&cfg.to_yaml()) == Ok(cfg)`（含默认配置、全字段自定义、
+非空规则列表与 `dexEncrypt.skipProcesses`）；`scope` 未设置时省略
+`vmp.scope` 行，与解析语义一致。写回 YAML 与保存全局设置均采用
+同目录临时文件 + `rename` 的原子写，写失败保留原文件，不静默落盘；
+目标 YAML 不可解析时拒绝覆盖，防止误毁用户配置。
+
 ### 2.3 口令与敏感信息
 
 - 口令零明文落盘：不写入全局设置、项目 YAML、日志与报告。
@@ -89,6 +97,12 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
 阴影为辅，不用窗口毛玻璃以免破坏表面明度阶梯；导航 pill 全圆角、Filled Card 圆角 12、
 按钮全圆角、MD3 开关（滑块带勾选标记）、scope 单选卡 primary 描边、对话框圆角 28，
 深浅同布局。左侧 220px 导航栏底部实时展示运行环境与桥接 DEX / native ABI 探测状态。
+原生菜单与快捷键为固定契约（macOS `⌘`、Windows/Linux `Ctrl`，下以 `⌘` 记）：
+应用菜单（全局设置 `⌘,`、退出 `⌘Q`）；文件（打开 APK `⌘O`、挂载项目 YAML、
+挂载 R8 mapping、选择输出目录）；操作（开始加固 `⌘R`、终止加固 `⌘.`、
+配置检查 `⌘⇧K`、规则编辑与预览 `⌘E`、复制等价 CLI 命令 `⌘⇧C`）；
+视图（三页切换 `⌘1/2/3`、仅看警告日志）；`Esc` 关闭非强制抽屉与弹窗。
+窗口内不另绘文字菜单栏。
 控制台顶部五步流程条与进度圆环由 runner 阶段事件推导（已完成阶段 / 6），不做伪精确 ETA。
 
 ### 3.1 加固控制台（Protect Workbench）
@@ -105,6 +119,15 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
   `scope: all` 且规则为空的黄色整包提示。支持通过 `Config::to_yaml` 原子写回
   （`save_yaml_atomic`）到已挂载 YAML 或另存为，并对不可解析 YAML 执行防误覆盖保护，
   同时提供「放弃覆盖」还原基线。
+- 覆盖追踪与抽屉校验：当次覆盖按字段与基准（已挂载 YAML 或全局默认）
+  逐项比对，追踪范围为 `scope`、`vmp_enabled`、`dex_encrypt_enabled`、
+  `optimize`、`abi_filter` 与 `rules.{include,exclude,annotations}`；
+  存在差异才显示覆盖角标与「写回 YAML」/「放弃改动」。抽屉内规则即时校验：
+  `include` / `exclude` 须通过方法模式解析，`annotations` 须为合法类名
+  （非空、无空白与控制字符），不合法行内标红且不得应用。抽屉底部三动作
+  语义固定：「应用到本次」仅提交为第 4 层当次覆盖不写盘；「写回 YAML」
+  原子写回已挂载文件（未挂载时另存为并自动挂载）并清除覆盖标记；
+  「放弃改动」恢复基准。运行中（Running / Cancelling）不得打开抽屉。
 - R8 `mapping.txt` 挂载（可选）：支持手动挂载或随设置自动关联同目录 `mapping.txt`，
   用于还原原名后匹配跳过规则。
 - 策略与运行时探测：VMP 开关（默认开）与 DEX 加密开关（默认关），顶部动态状态栏实时显示桥接 DEX /
@@ -125,6 +148,9 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
   按需显隐的运行告警与跳过原因 Top 3，以及「显示产物」「送入检查与审计」「查看磁盘报告」快捷动作；
   标题栏与状态栏均提供「复制 CLI 命令」，通过 `cli_cmd::build_cli_command` 生成等价
   `shield-cli protect` 命令，口令一律输出为 `env:VAR`，绝不含明文（`annotations` / `abi_filter` / `vmp_enabled` 无对应 CLI 参数，且覆盖 YAML 时 `--exclude` 为追加语义）。
+  命令构造器为纯函数、只接收路径/配置字段/环境变量名，输出经 shell 安全转义；
+  未填口令环境变量名时以 `env:SHIELD_KS_PASS` 等占位符代替；存在当次覆盖时
+  自动附加对应参数，使 CLI 复现行为与 GUI 一致。
 
 ### 3.2 全局系统设置（Settings）
 
@@ -136,6 +162,7 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
 - 外观与交互、输出与审计：深色 / 浅色 / 跟随系统三模式主题切换（设置页实时预览草稿主题）、
   执行加固前汇总确认、完成自动导出 `report.json` 与 `vmp-mapping.txt`、严格校验生成产物
   （签名与对齐，`strict_verify`）。
+- 恢复内置默认：仅改设置草稿，须显式保存才生效，不直接写盘。
 - 持久化与未保存拦截：`gui-settings.toml` 原子写入 `dirs::config_dir()/android-shield/`
   （测试可通过 `SHIELD_GUI_SETTINGS` 覆盖），路径归一化为绝对路径；有未保存改动时切页或关窗
   触发「保存 / 放弃 / 取消」三选一弹窗。
@@ -172,9 +199,19 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
 | Failed | 可编辑 | 再次运行（可点） | 失败原因与日志定位 |
 | Cancelled | 可编辑 | 再次运行（可点） | 无半成品产物 |
 
-窗口关闭守卫：Running / Cancelling 时关闭窗口须二次确认，
-确认后先取消并等待停机完成再退出；设置页有未保存改动时
-同样拦截（见 §2.4）。
+状态迁移与锁定范围：选入输入包 Empty → Ready、清除回到 Empty；
+Confirming 仅在开启「执行前汇总确认」时进入，弹窗展示目标包、输出路径、
+生效 scope、策略开关、挂载文件、当次覆盖清单与签名方式，
+「确认执行」转 Running、「返回修改」退回原非运行态。
+Confirming / Running / Cancelling 三态锁定全部表单与拖放：
+输入包选择、scope 与策略开关、YAML/mapping 挂载、规则抽屉入口、
+签名模式/档案/材料与 alias 枚举均不可操作。进入终态
+（Succeeded / Failed / Cancelled）立即冻结已耗时显示，不再跳动。
+
+窗口关闭守卫：Running / Cancelling 时拦截关窗并弹窗，
+「终止并退出」先发协作式取消、待后台停机完成后再真正退出，
+「继续运行」取消拦截；设置页有未保存改动时同样拦截（见 §2.4），
+三选一为保存并退出 / 放弃并退出 / 取消。
 
 ## 5. 语义色与报告对齐
 
@@ -186,7 +223,7 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
 - 软降级不得标为 `[ERROR]`，诊断行不得顶替阶段通过清单。
 - 深浅两套 MD3 主题同布局、同一一种子色派生色彩角色；开关 ON/OFF
   以高对比轨道 + 位置双重区分，不只靠颜色。文本与控件
-  对比度达到 WCAG AA。
+  对比度达到 WCAG AA（文本 ≥ 4.5:1），深浅双主题均以单测校验。
 
 ### 5.2 与 report.json 对齐
 
@@ -212,6 +249,13 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
   节流合并刷新，避免高频事件打爆界面线程。
 - 路径展示中间省略 + Tooltip 全路径 + 一键复制。
 - 键盘基线：焦点可见、常用快捷键、日志与报告文本可复制。
+- 模块边界：`theme` / `settings` / `cli_cmd` 无 UI 状态依赖，
+  `widgets` 只依赖 `theme`，`backend` 只依赖设置与 runner/apk/dex
+  执行层，`state` 汇总模型与业务动作，`chrome` / `modals` / `pages`
+  只负责渲染与事件分发；依赖单向收敛，不回环。
+- 自动化门禁：`cargo test -p shield-runner -p shield-gui` 与
+  `cargo clippy -p shield-runner -p shield-gui -- -D warnings` 全绿，
+  且无头 `--smoke-protect` 链路验证通过，方可发版。
 - 冒烟门禁（开工前与发版前各一轮）：中文输入与 IME、文件弹窗、
   长日志滚动、深浅主题、Windows 核显渲染；任一不过不发版。
 
@@ -229,8 +273,8 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
      无口令等价 CLI 命令复制、八态锁定与 `SecretBuf` 口令清零）已落地；
    - 独立「检查与审计」页（整页拖放、`strict 16KB`、预期证书 SHA-256、4 张结构化卡片与
      解析失败真实未知态处理）与「全局系统设置」页（异步探测、草稿预览、未保存离开拦截）已落地；
-   - 自动化单测全绿（`shield-runner` 43 passed + `shield-gui` 47 passed，含口令零落盘、
-     八态锁定矩阵、三桶口径、WCAG AA 深浅对比度）；
+   - 自动化单测全绿（含口令零落盘、八态锁定矩阵、三桶口径、
+     WCAG AA 深浅对比度、配置往返等价）；
    - 待完成：真实 APK + 密钥库点验及 §6 实机人工冒烟门禁（IME / 文件弹窗 / 长日志 / Windows 核显）。
 4. 真机矩阵与等价 harness 仍优先于 GUI 功能扩张；
    GUI 不得阻塞兼容性验证排期。
