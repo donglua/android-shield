@@ -38,10 +38,20 @@ int main() {
         shield::crypto::sha256(reinterpret_cast<const std::uint8_t*>(abc), 3),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
 
-    // Cross-language derivation vector, shared with the host CLI
-    // (payload_key_derivation_matches_device_vector).
+    // Unpatched sentinel slot must fail closed (no static fallback root key).
     const std::array<std::uint8_t, 4> salt = {1, 2, 3, 4};
-    CHECK(hex_equals(shield::derive_payload_key(salt),
+    std::array<std::uint8_t, 32> derived{};
+    CHECK(!shield::derive_payload_key(salt, derived));
+    const std::array<std::uint8_t, 32> zero_key{};
+    CHECK(derived == zero_key);
+
+    // Cross-language derivation vector using explicit root key.
+    const std::array<std::uint8_t, 32> test_root = {
+        0xe4, 0xbe, 0x6a, 0x80, 0xe8, 0x32, 0x97, 0xbd, 0xaf, 0x37, 0x6e,
+        0x49, 0xae, 0xa4, 0x2e, 0x9e, 0x6a, 0x77, 0xc9, 0x09, 0x08, 0xda,
+        0x1e, 0x88, 0xa3, 0x19, 0x19, 0x0f, 0xfb, 0x8e, 0xba, 0x7b,
+    };
+    CHECK(hex_equals(shield::derive_payload_key_with_root(test_root, salt),
                      "782308c97b659e47b176faeeaeb2d84a92fe657826fc68b7c094cac1fd505fa1"));
 
     // Truncated payloads are rejected and leave the program unloaded.

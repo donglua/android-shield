@@ -72,7 +72,8 @@ shield::container::VmpProgram make_jni_test_program() {
     return prog;
 }
 
-std::vector<std::uint8_t> make_minimal_shld_payload() {
+std::vector<std::uint8_t> make_minimal_shld_payload(
+    const std::array<std::uint8_t, 32>& root_key) {
     auto write_u16_le = [](std::vector<std::uint8_t>& buf, std::size_t off, std::uint16_t v) {
         buf[off] = static_cast<std::uint8_t>(v & 0xffu);
         buf[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
@@ -111,7 +112,7 @@ std::vector<std::uint8_t> make_minimal_shld_payload() {
 
     const std::array<std::uint8_t, 12> base_nonce{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     const std::array<std::uint8_t, 4> salt{0x11, 0x22, 0x33, 0x44};
-    const auto key = shield::derive_payload_key(salt);
+    const auto key = shield::derive_payload_key_with_root(root_key, salt);
 
     const std::size_t dir_off = shld::container::HEADER_SIZE;
     const std::size_t payload_off = dir_off + secs.size() * shld::container::SECTION_DIRECTORY_ENTRY_SIZE;
@@ -479,8 +480,16 @@ int main() {
         jni.env.DeleteLocalRef(s2);
         CHECK(jni.state.live_local_refs == 0);
 
-        const auto payload = make_minimal_shld_payload();
+        std::array<std::uint8_t, 32> test_root{};
+        for (std::size_t i = 0; i < test_root.size(); ++i) {
+            test_root[i] = static_cast<std::uint8_t>(0x30 + i);
+        }
+        const auto payload = make_minimal_shld_payload(test_root);
+        // Unpatched production load_payload must still fail closed.
         CHECK(shield::runtime::load_payload(payload.data(), payload.size()) ==
+              shield::Status::kAuthFailed);
+        CHECK(shield::runtime::load_payload_with_root_for_test(
+                  payload.data(), payload.size(), test_root) ==
               shield::Status::kOk);
         const auto* first_prog = shield::runtime::loaded_program();
         CHECK(first_prog != nullptr);
@@ -493,7 +502,8 @@ int main() {
         CHECK(jni.state.live_local_refs == 0);
 
         // Second load keeps the previous pointer valid for concurrent readers.
-        CHECK(shield::runtime::load_payload(payload.data(), payload.size()) ==
+        CHECK(shield::runtime::load_payload_with_root_for_test(
+                  payload.data(), payload.size(), test_root) ==
               shield::Status::kOk);
         CHECK(shield::runtime::loaded_program() != nullptr);
         CHECK(shield::runtime::loaded_program() != first_prog);

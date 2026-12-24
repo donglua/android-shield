@@ -1,7 +1,7 @@
 use super::crypto::{
-    derive_payload_key, derive_payload_key_with_root, has_patchable_key_slot,
-    patch_libshield_key_slot, private_pepper_digest, random_bytes, random_u64, splitmix,
-    verify_pepper_fingerprint, vmp_section,
+    derive_payload_key_with_root, has_patchable_key_slot, patch_libshield_key_slot,
+    private_pepper_digest, random_bytes, random_u64, splitmix, verify_pepper_fingerprint,
+    vmp_section,
 };
 use super::report::{build_coverage, render_rule, size_breakdown, DexCounts};
 use super::*;
@@ -1012,6 +1012,21 @@ impl<'a> ProtectContext<'a> {
         // virtualized, one DEX_ENCRYPTED section per extracted DEX.
         let mut per_apk_master_key: Option<[u8; 32]> = None;
         if !report.protected.is_empty() || !extracted_dex_bytes.is_empty() {
+            if options.native_libraries.is_empty() {
+                return Err(message(
+                    "SHLD payload encryption requires --native-lib-dir containing a slotted libshield.so; rebuild/replace libshield.so with scripts/build-native.sh"
+                        .to_string(),
+                ));
+            }
+            let pepper_digest_check = private_pepper_digest();
+            for (abi, bytes) in &options.native_libraries {
+                if !has_patchable_key_slot(bytes) {
+                    return Err(message(format!(
+                        "lib/{abi}/libshield.so is missing a patchable SHLD_KSLOT_V1 key slot (legacy unslotted or corrupt slot); rebuild/replace lib/{abi}/libshield.so with a slotted build from scripts/build-native.sh"
+                    )));
+                }
+                verify_pepper_fingerprint(abi, bytes, &pepper_digest_check)?;
+            }
             let (perm, mut stream) = match options.seed {
                 Some(seed) => {
                     let mut s = seed;
@@ -1029,27 +1044,9 @@ impl<'a> ProtectContext<'a> {
             base_nonce[8..].copy_from_slice(&splitmix(&mut stream).to_le_bytes()[..4]);
             let salt_words = splitmix(&mut stream).to_le_bytes();
             let salt = [salt_words[0], salt_words[1], salt_words[2], salt_words[3]];
-            // Per-APK key only when every injected ABI library carries a
-            // patchable slot; a single unpatched (older) .so would fall
-            // back to the fast-mode root key and fail to decrypt.
-            let pepper_digest_check = private_pepper_digest();
-            for (abi, bytes) in &options.native_libraries {
-                verify_pepper_fingerprint(abi, bytes, &pepper_digest_check)?;
-            }
-            let patchable_native = !options.native_libraries.is_empty()
-                && options
-                    .native_libraries
-                    .iter()
-                    .all(|(_, bytes)| has_patchable_key_slot(bytes));
-            per_apk_master_key = if patchable_native {
-                Some(random_bytes::<32>()?)
-            } else {
-                None
-            };
-            let key = match per_apk_master_key {
-                Some(ref master) => derive_payload_key_with_root(master, &salt),
-                None => derive_payload_key(&salt),
-            };
+            let master_key = random_bytes::<32>()?;
+            per_apk_master_key = Some(master_key);
+            let key = derive_payload_key_with_root(&master_key, &salt);
             let header = ShldHeader::new(base_nonce, salt, 0, 0);
             let mut sections: Vec<SectionInput> = Vec::new();
             if !report.protected.is_empty() {
@@ -1123,13 +1120,6 @@ impl<'a> ProtectContext<'a> {
                 .map_err(|e| message(format!("SHLD emission failed: {e}")))?;
             workspace.inject_payload(container);
             report.payload_injected = true;
-            if per_apk_master_key.is_none() {
-                report.warnings.push(
-                    "payload key fell back to the generic runtime root key and container salt; \
-                 rebuild libshield.so with a patchable key slot for per-APK keys"
-                        .to_string(),
-                );
-            }
         }
 
         if !extracted_names.is_empty() {
@@ -1182,7 +1172,11 @@ impl<'a> ProtectContext<'a> {
                 verify_pepper_fingerprint(abi, bytes, &pepper_digest)?;
                 let mut lib_bytes = bytes.clone();
                 if let Some(ref master) = per_apk_master_key {
-                    patch_libshield_key_slot(&mut lib_bytes, master, &pepper_digest)?;
+                    if !patch_libshield_key_slot(&mut lib_bytes, master, &pepper_digest)? {
+                        return Err(message(format!(
+                            "failed to patch SHLD_KSLOT_V1 key slot in lib/{abi}/libshield.so (missing or corrupt slot); rebuild/replace lib/{abi}/libshield.so with a slotted build from scripts/build-native.sh"
+                        )));
+                    }
                 }
                 patched_libraries.push((abi.clone(), lib_bytes));
             }

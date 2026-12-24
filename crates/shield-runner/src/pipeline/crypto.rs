@@ -53,13 +53,11 @@ pub(super) fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Fast-mode root key, embedded identically in the precompiled
-/// `libshield.so` (`runtime-native/include/shield/root_key.hpp`).
-/// It is a generic per-product constant, not a per-package secret:
-/// fast mode resists static decompilation and payload tampering,
-/// and explicitly does not resist offline extraction against the
-/// generic runtime library (see `docs/architecture.md` §3.2).
-/// Hardened mode replaces it with a per-package key.
+/// Former fast-mode root key, retained only as a cross-language test
+/// vector. Production protect always generates a per-package master
+/// key and fails closed when no slotted `libshield.so` is supplied;
+/// the native runtime likewise refuses unpatched sentinel slots.
+#[cfg(test)]
 pub(crate) const FAST_MODE_ROOT_KEY: [u8; 32] = [
     0xe4, 0xbe, 0x6a, 0x80, 0xe8, 0x32, 0x97, 0xbd, 0xaf, 0x37, 0x6e, 0x49, 0xae, 0xa4, 0x2e, 0x9e,
     0x6a, 0x77, 0xc9, 0x09, 0x08, 0xda, 0x1e, 0x88, 0xa3, 0x19, 0x19, 0x0f, 0xfb, 0x8e, 0xba, 0x7b,
@@ -77,6 +75,7 @@ pub(super) fn derive_payload_key_with_root(root_key: &[u8; 32], salt: &[u8; 4]) 
     sha256(&material)
 }
 
+#[cfg(test)]
 pub(super) fn derive_payload_key(salt: &[u8; 4]) -> [u8; 32] {
     derive_payload_key_with_root(&FAST_MODE_ROOT_KEY, salt)
 }
@@ -177,24 +176,24 @@ pub(super) fn find_pepper_fingerprint(so_bytes: &[u8]) -> Option<[u8; 8]> {
 }
 
 /// Verify that `lib/<abi>/libshield.so` was built with the same
-/// `SHIELD_PRIVATE_PEPPER` as the current CLI invocation. Returns:
-/// - `Ok(true)` when the marker is present and matches,
-/// - `Ok(false)` when a legacy static-key `.so` (no patchable key slot) has no
-///   fingerprint marker,
-/// - `Err(...)` when a patchable-key-slot `.so` lacks the fingerprint marker
-///   (fail-closed), or when the marker is present and mismatches.
+/// `SHIELD_PRIVATE_PEPPER` as the current CLI invocation. Fail-closed:
+/// - `Ok(true)` only when the `SHLD_PFP_V1` marker is present and matches,
+/// - `Err(...)` when the marker is missing (slotted or legacy unslotted `.so`)
+///   or when the marker mismatches.
 pub(super) fn verify_pepper_fingerprint(
     abi: &str,
     so_bytes: &[u8],
     expected_pepper_digest: &[u8; 32],
 ) -> Result<bool, PipelineError> {
     let Some(actual) = find_pepper_fingerprint(so_bytes) else {
-        if has_patchable_key_slot(so_bytes) {
-            return Err(message(format!(
-                "lib/{abi}/libshield.so has a patchable key slot but is missing the SHLD_PFP_V1 pepper fingerprint marker; rebuild with the latest scripts/build-native.sh"
-            )));
-        }
-        return Ok(false);
+        let slot_state = if has_patchable_key_slot(so_bytes) {
+            "has a patchable key slot"
+        } else {
+            "is unslotted (legacy)"
+        };
+        return Err(message(format!(
+            "lib/{abi}/libshield.so {slot_state} and is missing the SHLD_PFP_V1 pepper fingerprint marker; rebuild/replace lib/{abi}/libshield.so with a slotted build from scripts/build-native.sh"
+        )));
     };
     let expected = pepper_fingerprint(expected_pepper_digest);
     if actual != expected {
@@ -266,8 +265,12 @@ mod tests {
         assert_ne!(zero_tag, pepper_tag);
 
         let mut so = vec![0u8; 128];
-        // Older .so without marker passes as Ok(false).
-        assert!(!verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap());
+        // Older unslotted .so without marker fails closed.
+        let missing_err = verify_pepper_fingerprint("arm64-v8a", &so, &pepper).unwrap_err();
+        let missing_msg = missing_err.to_string();
+        assert!(missing_msg.contains("arm64-v8a"));
+        assert!(missing_msg.contains("SHLD_PFP_V1"));
+        assert!(missing_msg.contains("scripts/build-native.sh"));
 
         // Embed peppered marker.
         so[32..32 + 16].copy_from_slice(&PEPPER_FP_SENTINEL);

@@ -229,7 +229,7 @@ fn protect_end_to_end() {
         r8_mapping: None,
         signing_key: &key,
         bridge_dex: None,
-        native_libraries: Vec::new(),
+        native_libraries: fixture_native_libraries(),
         seed: Some(42),
     };
     let (signed, report) = protect(&fixture_apk(), &options).unwrap();
@@ -316,9 +316,15 @@ fn protect_end_to_end() {
     assert!(report_json(&report).contains("\"method_id\": 0"));
     assert!(mapping_text(&report).contains("com.example.Calc#add(II)I"));
 
-    // Same seed, same input: byte-identical output.
-    let (signed_again, _) = protect(&fixture_apk(), &options).unwrap();
-    assert_eq!(signed, signed_again);
+    // Same seed, same input: deterministic layout, but the per-APK
+    // master key is always CSPRNG-generated, so payload bytes differ
+    // between runs while both outputs verify.
+    let (signed_again, report_again) = protect(&fixture_apk(), &options).unwrap();
+    assert_ne!(signed, signed_again);
+    assert_eq!(report.protected.len(), report_again.protected.len());
+    assert!(verify(&signed_again, None, false)
+        .unwrap()
+        .contains("verify: ok"));
 }
 
 /// DEX whose `method_ids` table is already at the 65535 limit:
@@ -517,7 +523,7 @@ fn protect_skips_overflow_dex_and_continues() {
         r8_mapping: None,
         signing_key: &key,
         bridge_dex: None,
-        native_libraries: Vec::new(),
+        native_libraries: fixture_native_libraries(),
         seed: Some(42),
     };
     let (signed, report) = protect(&apk, &options).unwrap();
@@ -737,7 +743,7 @@ fn protect_recovers_string_overflow_dex_by_reclaiming_strings() {
         r8_mapping: None,
         signing_key: &key,
         bridge_dex: None,
-        native_libraries: Vec::new(),
+        native_libraries: fixture_native_libraries(),
         seed: Some(42),
     };
     let (signed, report) = protect(&apk, &options).unwrap();
@@ -851,7 +857,7 @@ fn protect_with_default_rules_from_package() {
         r8_mapping: None,
         signing_key: &key,
         bridge_dex: None,
-        native_libraries: Vec::new(),
+        native_libraries: fixture_native_libraries(),
         seed: Some(42),
     };
     let (_signed, report) = protect(&fixture_apk_with_package("com.example"), &options).unwrap();
@@ -874,7 +880,7 @@ fn scope_auto_excludes_generated_and_reports_zero_hit_and_package_drift() {
         r8_mapping: None,
         signing_key: &key,
         bridge_dex: None,
-        native_libraries: Vec::new(),
+        native_libraries: fixture_native_libraries(),
         seed: Some(9),
     };
 
@@ -1108,7 +1114,7 @@ fn scope_core_auto_excludes_activity_subclass_and_generated_glue_while_app_keeps
             r8_mapping: None,
             signing_key: &key,
             bridge_dex: None,
-            native_libraries: Vec::new(),
+            native_libraries: fixture_native_libraries(),
             seed: Some(11),
         },
     )
@@ -1128,7 +1134,7 @@ fn scope_core_auto_excludes_activity_subclass_and_generated_glue_while_app_keeps
             r8_mapping: None,
             signing_key: &key,
             bridge_dex: None,
-            native_libraries: Vec::new(),
+            native_libraries: fixture_native_libraries(),
             seed: Some(11),
         },
     )
@@ -1171,7 +1177,7 @@ fn optimize_removes_dead_private_method_and_off_keeps_it() {
                 r8_mapping: None,
                 signing_key: &key,
                 bridge_dex: None,
-                native_libraries: Vec::new(),
+                native_libraries: fixture_native_libraries(),
                 seed: Some(7),
             };
             let (signed, report) = protect(&apk, &options).unwrap();
@@ -1461,7 +1467,7 @@ fn fixture_bridge_dex() -> Vec<u8> {
 
 /// Minimal 16 KB-aligned ELF64 carrying the native ABI marker,
 /// standing in for a precompiled `libshield.so`.
-fn fixture_native_lib() -> Vec<u8> {
+fn fixture_unslotted_native_lib() -> Vec<u8> {
     let mut out = vec![0u8; 64 + 56];
     out[0..4].copy_from_slice(b"\x7fELF");
     out[4] = 2; // ELFCLASS64
@@ -1478,6 +1484,29 @@ fn fixture_native_lib() -> Vec<u8> {
     out[at + 48..at + 56].copy_from_slice(&16384u64.to_le_bytes()); // align
     out.extend_from_slice(NATIVE_ABI_MARKER);
     out
+}
+
+fn fixture_native_lib() -> Vec<u8> {
+    use super::crypto::{
+        pepper_fingerprint, private_pepper_digest, KEY_SLOT_SENTINEL, KEY_SLOT_SIZE,
+        PEPPER_FP_SENTINEL,
+    };
+    let mut out = fixture_unslotted_native_lib();
+    let mut slot = [0u8; KEY_SLOT_SIZE];
+    slot[..16].copy_from_slice(&KEY_SLOT_SENTINEL);
+    out.extend_from_slice(&slot);
+    out.extend_from_slice(&PEPPER_FP_SENTINEL);
+    out.extend_from_slice(&pepper_fingerprint(&private_pepper_digest()));
+    out
+}
+
+/// Slotted fixture libraries for both ABIs injected under the default
+/// `abiFilter: auto`; payload encryption fails closed without them.
+fn fixture_native_libraries() -> Vec<(String, Vec<u8>)> {
+    vec![
+        ("arm64-v8a".to_string(), fixture_native_lib()),
+        ("armeabi-v7a".to_string(), fixture_native_lib()),
+    ]
 }
 
 fn fixture_multi_dex_apk() -> Vec<u8> {
@@ -1535,11 +1564,19 @@ fn dex_encrypt_without_virtualization_still_extracts() {
     let workspace = ApkWorkspace::load(&signed).unwrap();
     assert!(workspace.entry("classes2.dex").is_none());
     assert!(workspace.entry("classes3.dex").is_none());
+    let lib_so = &workspace.entry("lib/arm64-v8a/libshield.so").unwrap().data;
+    let slot_off = fixture_unslotted_native_lib().len();
+    let slot: [u8; super::crypto::KEY_SLOT_SIZE] = lib_so
+        [slot_off..slot_off + super::crypto::KEY_SLOT_SIZE]
+        .try_into()
+        .unwrap();
+    let master =
+        super::crypto::reconstruct_key_from_slot(&slot, &super::crypto::private_pepper_digest());
     let payload = &workspace.entry("assets/shield.dat").unwrap().data;
     let salt: [u8; 4] = payload[24..28].try_into().unwrap();
     let decoded = shield_core::shld::container::decode_and_decrypt_container(
         payload,
-        &derive_payload_key(&salt),
+        &super::crypto::derive_payload_key_with_root(&master, &salt),
     )
     .unwrap();
     assert_eq!(decoded.sections.len(), 3);
@@ -1558,7 +1595,7 @@ fn unseeded_protect_runs_emit_distinct_isa_permutations() {
         r8_mapping: None,
         signing_key: &key,
         bridge_dex: None,
-        native_libraries: Vec::new(),
+        native_libraries: fixture_native_libraries(),
         seed: None,
     };
     let opts1 = make_opts();
@@ -1568,11 +1605,21 @@ fn unseeded_protect_runs_emit_distinct_isa_permutations() {
 
     let extract_isa = |apk_bytes: &[u8]| -> Vec<u8> {
         let ws = ApkWorkspace::load(apk_bytes).unwrap();
+        let lib_so = &ws.entry("lib/arm64-v8a/libshield.so").unwrap().data;
+        let slot_off = fixture_unslotted_native_lib().len();
+        let slot: [u8; super::crypto::KEY_SLOT_SIZE] = lib_so
+            [slot_off..slot_off + super::crypto::KEY_SLOT_SIZE]
+            .try_into()
+            .unwrap();
+        let master = super::crypto::reconstruct_key_from_slot(
+            &slot,
+            &super::crypto::private_pepper_digest(),
+        );
         let payload = &ws.entry("assets/shield.dat").unwrap().data;
         let salt: [u8; 4] = payload[24..28].try_into().unwrap();
         let decoded = shield_core::shld::container::decode_and_decrypt_container(
             payload,
-            &derive_payload_key(&salt),
+            &super::crypto::derive_payload_key_with_root(&master, &salt),
         )
         .unwrap();
         let isa_sec = decoded
@@ -2051,7 +2098,7 @@ fn protect_observer_reports_stages_and_cancels_between_them() {
         r8_mapping: None,
         signing_key: &key,
         bridge_dex: None,
-        native_libraries: Vec::new(),
+        native_libraries: fixture_native_libraries(),
         seed: Some(42),
     };
     let mut steps = Vec::new();
@@ -2085,4 +2132,133 @@ fn protect_observer_reports_stages_and_cancels_between_them() {
         seen,
         [crate::PipelineStep::Parse, crate::PipelineStep::Virtualize]
     );
+}
+
+#[test]
+fn protect_fails_closed_on_missing_or_corrupt_key_slot() {
+    let cfg = Config::default();
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let apk = fixture_apk_with_package("com.example");
+
+    // 1. No native libraries supplied.
+    let err = protect(
+        &apk,
+        &ProtectOptions {
+            config: &cfg,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: vec![],
+            seed: Some(1),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("--native-lib-dir"), "{err}");
+
+    // 2. Old unslotted libshield.so.
+    let err = protect(
+        &apk,
+        &ProtectOptions {
+            config: &cfg,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: vec![("arm64-v8a".to_string(), fixture_unslotted_native_lib())],
+            seed: Some(1),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("arm64-v8a"), "{err}");
+    assert!(err.to_string().contains("SHLD_KSLOT_V1"), "{err}");
+
+    // 3. Multi-ABI where one ABI lacks a key slot.
+    let err = protect(
+        &apk,
+        &ProtectOptions {
+            config: &cfg,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: vec![
+                ("arm64-v8a".to_string(), fixture_native_lib()),
+                ("armeabi-v7a".to_string(), fixture_unslotted_native_lib()),
+            ],
+            seed: Some(1),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("armeabi-v7a"), "{err}");
+
+    // 4. Corrupt slot (sentinel present, non-zero tail).
+    let mut corrupt = fixture_native_lib();
+    let slot_off = fixture_unslotted_native_lib().len();
+    corrupt[slot_off + 20] = 0xff;
+    let err = protect(
+        &apk,
+        &ProtectOptions {
+            config: &cfg,
+            r8_mapping: None,
+            signing_key: &key,
+            bridge_dex: None,
+            native_libraries: vec![("arm64-v8a".to_string(), corrupt)],
+            seed: Some(1),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("arm64-v8a"), "{err}");
+    assert!(err.to_string().contains("corrupt"), "{err}");
+}
+
+#[test]
+fn protect_twice_emits_distinct_slots_and_payloads_and_slot_swap_fails() {
+    // Double-run evidence for per-APK keys: identical input and seed,
+    // two protect runs. Slots and payload ciphertext must differ, and
+    // run B's master key must not decrypt run A's container (AEAD).
+    let cfg = Config::default();
+    let key = load_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+    let apk = fixture_apk_with_package("com.example");
+    let options = ProtectOptions {
+        config: &cfg,
+        r8_mapping: None,
+        signing_key: &key,
+        bridge_dex: None,
+        native_libraries: fixture_native_libraries(),
+        seed: Some(42),
+    };
+    let (signed_a, _) = protect(&apk, &options).unwrap();
+    let (signed_b, _) = protect(&apk, &options).unwrap();
+
+    let extract = |signed: &[u8]| {
+        let ws = ApkWorkspace::load(signed).unwrap();
+        let lib_so = ws.entry("lib/arm64-v8a/libshield.so").unwrap().data.clone();
+        let payload = ws.entry("assets/shield.dat").unwrap().data.clone();
+        (lib_so, payload)
+    };
+    let (so_a, dat_a) = extract(&signed_a);
+    let (so_b, dat_b) = extract(&signed_b);
+    assert_ne!(so_a, so_b, "patched key slots must differ across runs");
+    assert_ne!(dat_a, dat_b, "payload ciphertext must differ across runs");
+
+    let master_of = |so: &[u8]| {
+        let slot_off = fixture_unslotted_native_lib().len();
+        let slot: [u8; super::crypto::KEY_SLOT_SIZE] = so
+            [slot_off..slot_off + super::crypto::KEY_SLOT_SIZE]
+            .try_into()
+            .unwrap();
+        super::crypto::reconstruct_key_from_slot(&slot, &super::crypto::private_pepper_digest())
+    };
+    let master_a = master_of(&so_a);
+    let master_b = master_of(&so_b);
+    assert_ne!(master_a, master_b);
+    let salt_a: [u8; 4] = dat_a[24..28].try_into().unwrap();
+    assert!(shield_core::shld::container::decode_and_decrypt_container(
+        &dat_a,
+        &super::crypto::derive_payload_key_with_root(&master_a, &salt_a),
+    )
+    .is_ok());
+    assert!(shield_core::shld::container::decode_and_decrypt_container(
+        &dat_a,
+        &super::crypto::derive_payload_key_with_root(&master_b, &salt_a),
+    )
+    .is_err());
 }

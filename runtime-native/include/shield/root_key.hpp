@@ -6,14 +6,7 @@
 
 namespace shield {
 
-// Fallback root key used only when the ELF key slot has not been patched
-// (e.g. host unit tests running an unpatched binary). Real protected APKs
-// overwrite kKeySlot in libshield.so with per-APK obfuscated shares.
-inline constexpr std::array<std::uint8_t, 32> kFastModeRootKey = {
-    0xe4, 0xbe, 0x6a, 0x80, 0xe8, 0x32, 0x97, 0xbd, 0xaf, 0x37, 0x6e,
-    0x49, 0xae, 0xa4, 0x2e, 0x9e, 0x6a, 0x77, 0xc9, 0x09, 0x08, 0xda,
-    0x1e, 0x88, 0xa3, 0x19, 0x19, 0x0f, 0xfb, 0x8e, 0xba, 0x7b,
-};
+// Production runtime refuses unpatched sentinel slots (no static fallback key).
 
 inline constexpr std::size_t kKeySlotSize = 112;
 inline constexpr std::array<std::uint8_t, 16> kKeySlotSentinel = {
@@ -42,12 +35,19 @@ std::array<std::uint8_t, 32> reconstruct_key_from_slot(
     const std::uint8_t* slot,
     const std::array<std::uint8_t, 32>& pepper_digest) noexcept;
 
-// Resolve the active 32-byte master key from the embedded ELF key slot
-// (or kFastModeRootKey when unpatched).
-std::array<std::uint8_t, 32> active_master_key() noexcept;
+// Resolve the active 32-byte master key from the embedded ELF key slot.
+// Returns false and zeroes `out` when the slot is still the unpatched sentinel.
+bool active_master_key(std::array<std::uint8_t, 32>& out) noexcept;
 
-// Payload session key: SHA-256(active_master_key || container_salt).
-std::array<std::uint8_t, 32> derive_payload_key(
+// Derive payload session key: SHA-256(root_key || container_salt).
+std::array<std::uint8_t, 32> derive_payload_key_with_root(
+    const std::array<std::uint8_t, 32>& root_key,
     const std::array<std::uint8_t, 4>& salt) noexcept;
+
+// Payload session key from the patched ELF key slot.
+// Returns false and zeroes `out` when the slot is unpatched.
+bool derive_payload_key(
+    const std::array<std::uint8_t, 4>& salt,
+    std::array<std::uint8_t, 32>& out) noexcept;
 
 }  // namespace shield

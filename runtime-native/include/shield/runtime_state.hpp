@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -25,9 +26,16 @@ jobject app_class_loader() noexcept;
 std::uint64_t app_class_loader_generation() noexcept;
 
 // Decrypt and load a SHLD payload (assets/shield.dat contents).
-// The session key is derived from the embedded fast-mode root key
-// and the salt in the container header.
+// The session key is derived from the patched ELF key slot and the salt
+// in the container header; fails closed (kAuthFailed) if unpatched.
 Status load_payload(const std::uint8_t* data, std::size_t size) noexcept;
+
+#if !defined(__ANDROID__)
+// Host unit-test entry point using an explicit root key (never compiled for Android).
+Status load_payload_with_root_for_test(
+    const std::uint8_t* data, std::size_t size,
+    const std::array<std::uint8_t, 32>& root_key) noexcept;
+#endif
 
 // Loaded program, or nullptr when load_payload has not succeeded.
 const container::VmpProgram* loaded_program() noexcept;

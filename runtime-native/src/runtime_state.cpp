@@ -89,16 +89,10 @@ std::uint64_t app_class_loader_generation() noexcept {
     return loader_generation_slot.load(std::memory_order_acquire);
 }
 
-Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
-    std::lock_guard<std::mutex> lock(state_mutex());
-    if (data == nullptr || size < shld::container::HEADER_SIZE) {
-        status_slot().store(Status::kTruncatedInput, std::memory_order_release);
-        return Status::kTruncatedInput;
-    }
-    // Salt lives at header offset 24 (docs/architecture.md §3.2).
-    std::array<std::uint8_t, 4> salt{};
-    std::memcpy(salt.data(), data + 24, salt.size());
-    auto key = derive_payload_key(salt);
+namespace {
+
+Status load_payload_locked(const std::uint8_t* data, std::size_t size,
+                           std::array<std::uint8_t, 32>& key) noexcept {
     Status status = Status::kInvalidSection;
     {
         // Decryption and parsing transiently hold the encrypted
@@ -144,6 +138,41 @@ Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
 #endif
     return status;
 }
+
+}  // namespace
+
+Status load_payload(const std::uint8_t* data, std::size_t size) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex());
+    if (data == nullptr || size < shld::container::HEADER_SIZE) {
+        status_slot().store(Status::kTruncatedInput, std::memory_order_release);
+        return Status::kTruncatedInput;
+    }
+    // Salt lives at header offset 24 (docs/architecture.md §3.2).
+    std::array<std::uint8_t, 4> salt{};
+    std::memcpy(salt.data(), data + 24, salt.size());
+    std::array<std::uint8_t, 32> key{};
+    if (!derive_payload_key(salt, key)) {
+        status_slot().store(Status::kAuthFailed, std::memory_order_release);
+        return Status::kAuthFailed;
+    }
+    return load_payload_locked(data, size, key);
+}
+
+#if !defined(__ANDROID__)
+Status load_payload_with_root_for_test(
+    const std::uint8_t* data, std::size_t size,
+    const std::array<std::uint8_t, 32>& root_key) noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex());
+    if (data == nullptr || size < shld::container::HEADER_SIZE) {
+        status_slot().store(Status::kTruncatedInput, std::memory_order_release);
+        return Status::kTruncatedInput;
+    }
+    std::array<std::uint8_t, 4> salt{};
+    std::memcpy(salt.data(), data + 24, salt.size());
+    auto key = derive_payload_key_with_root(root_key, salt);
+    return load_payload_locked(data, size, key);
+}
+#endif
 
 const container::VmpProgram* loaded_program() noexcept {
     return published_program_slot().load(std::memory_order_acquire);

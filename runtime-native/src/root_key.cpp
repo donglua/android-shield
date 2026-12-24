@@ -115,7 +115,7 @@ std::array<std::uint8_t, 32> reconstruct_key_from_slot(
     return key;
 }
 
-std::array<std::uint8_t, 32> active_master_key() noexcept {
+bool active_master_key(std::array<std::uint8_t, 32>& out) noexcept {
 #if SHIELD_HAS_PEPPER_FP_MARKER
     // Reference the marker from a live symbol reachable from JNI_OnLoad so
     // -ffunction-sections -fdata-sections -Wl,--gc-sections keeps SHLD_PFP in
@@ -123,6 +123,7 @@ std::array<std::uint8_t, 32> active_master_key() noexcept {
     const volatile std::uint8_t* pfp = kPepperFpMarker;
     (void)pfp[0];
 #endif
+    out.fill(0);
     std::uint8_t buf[kKeySlotSize];
     const volatile std::uint8_t* raw =
         reinterpret_cast<const volatile std::uint8_t*>(&kKeySlot);
@@ -132,13 +133,13 @@ std::array<std::uint8_t, 32> active_master_key() noexcept {
 
     if (std::memcmp(buf, kKeySlotSentinel.data(), kKeySlotSentinel.size()) == 0) {
         secure_wipe(buf, sizeof(buf));
-        return kFastModeRootKey;
+        return false;
     }
     auto pepper_digest = compile_time_pepper_digest();
-    const auto key = reconstruct_key_from_slot(buf, pepper_digest);
+    out = reconstruct_key_from_slot(buf, pepper_digest);
     secure_wipe(buf, sizeof(buf));
     secure_wipe(pepper_digest.data(), pepper_digest.size());
-    return key;
+    return true;
 }
 
 std::array<std::uint8_t, 8> pepper_fingerprint(
@@ -176,16 +177,28 @@ bool active_pepper_fingerprint(std::array<std::uint8_t, 8>& out) noexcept {
 #endif
 }
 
-std::array<std::uint8_t, 32> derive_payload_key(
+std::array<std::uint8_t, 32> derive_payload_key_with_root(
+    const std::array<std::uint8_t, 32>& root_key,
     const std::array<std::uint8_t, 4>& salt) noexcept {
-    auto master = active_master_key();
     std::uint8_t material[36];
-    std::memcpy(material, master.data(), master.size());
-    std::memcpy(material + master.size(), salt.data(), salt.size());
+    std::memcpy(material, root_key.data(), root_key.size());
+    std::memcpy(material + root_key.size(), salt.data(), salt.size());
     const auto key = crypto::sha256(material, sizeof(material));
     secure_wipe(material, sizeof(material));
-    secure_wipe(master.data(), master.size());
     return key;
+}
+
+bool derive_payload_key(
+    const std::array<std::uint8_t, 4>& salt,
+    std::array<std::uint8_t, 32>& out) noexcept {
+    out.fill(0);
+    std::array<std::uint8_t, 32> master{};
+    if (!active_master_key(master)) {
+        return false;
+    }
+    out = derive_payload_key_with_root(master, salt);
+    secure_wipe(master.data(), master.size());
+    return true;
 }
 
 }  // namespace shield
