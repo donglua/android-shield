@@ -13,6 +13,19 @@ use shield_runner::{inspect_file, verify_file};
 
 use crate::settings::GuiSettings;
 
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 使用 volatile 写与编译器屏障清零敏感缓冲，避免 release 构建死存储消除。
+pub fn secure_zero(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` 为有效且独占可写的对齐 `&mut u8`。
+        unsafe {
+            core::ptr::write_volatile(byte, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// 导入 APK 后提取的轻量元信息（不解压整包）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApkSummary {
@@ -48,9 +61,9 @@ pub struct RuntimeProbeStatus {
 pub struct ShldSectionRow {
     pub section_type: String,
     pub crypto: String,
-    pub offset: u64,
-    pub raw_size: u64,
-    pub enc_size: u64,
+    pub offset: Option<u64>,
+    pub raw_size: Option<u64>,
+    pub enc_size: Option<u64>,
 }
 
 /// 64 位 ELF 16KB 审计行。
@@ -83,8 +96,8 @@ pub struct ParsedInspect {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedVerify {
     pub ok: bool,
-    pub v2_signers: usize,
-    pub v3_signers: usize,
+    pub v2_signers: Option<usize>,
+    pub v3_signers: Option<usize>,
     pub cert_sha256: Vec<String>,
     pub alignment_ok: bool,
     pub alignment_issues: Vec<String>,
@@ -130,14 +143,20 @@ pub fn inspect_apk_summary(path: &Path) -> ApkSummary {
         ..ApkSummary::default()
     };
     if let Some(entry) = archive.entry("AndroidManifest.xml") {
-        let raw = &bytes[entry.data_range()];
-        let decoded = match entry.method {
-            CompressionMethod::Stored => Ok(raw.to_vec()),
-            CompressionMethod::Deflated => inflate(raw, entry.uncompressed_size as usize)
-                .map_err(|err| format!("AndroidManifest.xml 解压失败: {err}")),
-            CompressionMethod::Other(method) => Err(format!(
-                "AndroidManifest.xml 使用不支持的压缩方式: {method}"
+        let decoded = match bytes.get(entry.data_range()) {
+            None => Err("AndroidManifest.xml 数据范围越界".to_string()),
+            Some(_) if entry.uncompressed_size > MAX_MANIFEST_BYTES => Err(format!(
+                "AndroidManifest.xml 体积超过上限 ({} > {} 字节)",
+                entry.uncompressed_size, MAX_MANIFEST_BYTES
             )),
+            Some(raw) => match entry.method {
+                CompressionMethod::Stored => Ok(raw.to_vec()),
+                CompressionMethod::Deflated => inflate(raw, entry.uncompressed_size as usize)
+                    .map_err(|err| format!("AndroidManifest.xml 解压失败: {err}")),
+                CompressionMethod::Other(method) => Err(format!(
+                    "AndroidManifest.xml 使用不支持的压缩方式: {method}"
+                )),
+            },
         };
         match decoded {
             Ok(manifest_bytes) => {
@@ -262,9 +281,9 @@ fn parse_shld_line(value: &str, parsed: &mut ParsedInspect) {
             parsed.shld_sections.push(ShldSectionRow {
                 section_type: tokens[0].to_string(),
                 crypto: tokens[2].to_string(),
-                offset: tokens[4].parse().unwrap_or(0),
-                raw_size: tokens[6].parse().unwrap_or(0),
-                enc_size: tokens[8].parse().unwrap_or(0),
+                offset: tokens[4].parse().ok(),
+                raw_size: tokens[6].parse().ok(),
+                enc_size: tokens[8].parse().ok(),
             });
         }
     } else if let Some(rest) = value.strip_prefix("encrypted dex section(s):") {
@@ -310,8 +329,8 @@ pub fn parse_verify_output(result: &Result<String, String>) -> ParsedVerify {
         };
         let value = value.trim();
         match key {
-            "v2 signers" => parsed.v2_signers = value.parse().unwrap_or(0),
-            "v3 signers" => parsed.v3_signers = value.parse().unwrap_or(0),
+            "v2 signers" => parsed.v2_signers = value.parse().ok(),
+            "v3 signers" => parsed.v3_signers = value.parse().ok(),
             "leaf certificate sha256" => {
                 if !value.is_empty() {
                     parsed.cert_sha256.push(value.to_string());
@@ -373,32 +392,29 @@ pub fn save_yaml_atomic(path: &Path, config: &Config) -> Result<(), String> {
 }
 
 /// 从 report.json 提取三桶口径摘要（框架 / 自有虚拟化 / 自有明文）。
-/// 只取 coverage 段的计数字段，不依赖完整 JSON 解析。
+/// 复用 `shield_runner::parse_report_coverage_json`，缺失字段如实显示 `—`。
 pub fn summarize_report_json(text: &str) -> Vec<String> {
-    fn num(text: &str, key: &str) -> Option<f64> {
-        let pat = format!("\"{key}\"");
-        let start = text.find(&pat)? + pat.len();
-        let rest = text[start..].trim_start_matches([' ', ':', '\t']);
-        let end = rest
-            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
-            .unwrap_or(rest.len());
-        rest[..end].parse().ok()
-    }
-    let total = num(text, "total_methods");
-    let framework = num(text, "framework_methods");
-    let own = num(text, "own_methods");
-    let own_virt = num(text, "own_virtualized_methods");
-    let own_plain = num(text, "own_plaintext_methods");
-    let own_extracted = num(text, "own_extracted_methods");
-    let pct = num(text, "own_virtualized_percent_of_own");
-    match (total, framework, own, own_virt, own_plain) {
+    let Some(cov) = shield_runner::parse_report_coverage_json(text) else {
+        return vec!["report.json 缺少 coverage 三桶字段，无法摘要".into()];
+    };
+    let pct_str = cov
+        .own_virtualized_percent_of_own
+        .map(|p| format!("{p:.1}%"))
+        .unwrap_or_else(|| "—".into());
+    let extracted_str = cov
+        .own_extracted_methods
+        .map(|n| format!("{n:.0}"))
+        .unwrap_or_else(|| "—".into());
+    match (
+        cov.total_methods,
+        cov.framework_methods,
+        cov.own_methods,
+        cov.own_virtualized_methods,
+        cov.own_plaintext_methods,
+    ) {
         (Some(t), Some(f), Some(o), Some(v), Some(pl)) => vec![
             format!("总方法 {t:.0} · 框架桶 {f:.0} · 自有 {o:.0}"),
-            format!(
-                "自有虚拟化 {v:.0}（{:.1}%）· 自有仅 DEX 加密 {:.0} · 自有明文 {pl:.0}",
-                pct.unwrap_or(0.0),
-                own_extracted.unwrap_or(0.0)
-            ),
+            format!("自有虚拟化 {v:.0}（{pct_str}）· 自有仅 DEX 加密 {extracted_str} · 自有明文 {pl:.0}"),
             if pl == 0.0 {
                 "自有明文为 0".into()
             } else {
@@ -556,8 +572,8 @@ pub fn load_signing(
         };
         loaded.map_err(|e| e.to_string())
     })();
-    ks_pass.fill(0);
-    key_pass.fill(0);
+    secure_zero(ks_pass);
+    secure_zero(key_pass);
     result
 }
 
@@ -576,19 +592,23 @@ pub fn load_r8_mapping(path: &Path) -> Result<R8Mapping, String> {
 pub fn load_signing_pem(
     cert: &Path,
     key: &Path,
-    key_pass: &[u8],
+    key_pass: &mut [u8],
 ) -> Result<shield_apk::keystore::SigningKey, String> {
-    let cert_pem = std::fs::read_to_string(cert)
-        .map_err(|e| format!("无法读取证书 {}: {e}", cert.display()))?;
-    let key_pem =
-        std::fs::read_to_string(key).map_err(|e| format!("无法读取私钥 {}: {e}", key.display()))?;
-    let password = if key_pass.is_empty() {
-        None
-    } else {
-        Some(key_pass)
-    };
-    shield_apk::keystore::load_pem_with_password(&cert_pem, &key_pem, password)
-        .map_err(|e| e.to_string())
+    let result = (|| {
+        let cert_pem = std::fs::read_to_string(cert)
+            .map_err(|e| format!("无法读取证书 {}: {e}", cert.display()))?;
+        let key_pem = std::fs::read_to_string(key)
+            .map_err(|e| format!("无法读取私钥 {}: {e}", key.display()))?;
+        let password = if key_pass.is_empty() {
+            None
+        } else {
+            Some(&*key_pass)
+        };
+        shield_apk::keystore::load_pem_with_password(&cert_pem, &key_pem, password)
+            .map_err(|e| e.to_string())
+    })();
+    secure_zero(key_pass);
+    result
 }
 
 /// 枚举密钥库私钥 alias（JKS 私钥条目 / PKCS#12 key bag
@@ -630,8 +650,8 @@ pub fn list_keystore_aliases(
                 .collect())
         }
     })();
-    ks_pass.fill(0);
-    key_pass.fill(0);
+    secure_zero(ks_pass);
+    secure_zero(key_pass);
     result
 }
 
@@ -689,7 +709,7 @@ pub fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
     probe_bridge_dex_path(settings).and_then(|p| std::fs::read(p).ok())
 }
 
-fn probe_native_source(settings: &GuiSettings) -> ProbeSource {
+fn probe_native_source_with_env(settings: &GuiSettings, env_dir: Option<PathBuf>) -> ProbeSource {
     if let Some(dir) = &settings.native_lib_dir {
         return if dir.is_dir() {
             ProbeSource::Explicit(dir.clone())
@@ -697,11 +717,12 @@ fn probe_native_source(settings: &GuiSettings) -> ProbeSource {
             ProbeSource::Missing
         };
     }
-    if let Ok(dir) = std::env::var("SHIELD_NATIVE_LIB_DIR") {
-        let dir = PathBuf::from(dir);
-        if dir.is_dir() {
-            return ProbeSource::Dist(dir);
-        }
+    if let Some(dir) = env_dir {
+        return if dir.is_dir() {
+            ProbeSource::Dist(dir)
+        } else {
+            ProbeSource::Missing
+        };
     }
     if settings.auto_detect_dist {
         if let Some(dir) = probe_dirs()
@@ -713,6 +734,13 @@ fn probe_native_source(settings: &GuiSettings) -> ProbeSource {
         }
     }
     ProbeSource::Missing
+}
+
+fn probe_native_source(settings: &GuiSettings) -> ProbeSource {
+    let env_dir = std::env::var("SHIELD_NATIVE_LIB_DIR")
+        .ok()
+        .map(PathBuf::from);
+    probe_native_source_with_env(settings, env_dir)
 }
 
 fn probe_native_dir(settings: &GuiSettings) -> Option<PathBuf> {
@@ -794,16 +822,16 @@ elf: lib/arm64-v8a/libfoo.so 1 finding(s): [SegmentAlignment]
                 ShldSectionRow {
                     section_type: "0x0001".into(),
                     crypto: "1".into(),
-                    offset: 96,
-                    raw_size: 512,
-                    enc_size: 540,
+                    offset: Some(96),
+                    raw_size: Some(512),
+                    enc_size: Some(540),
                 },
                 ShldSectionRow {
                     section_type: "0x0003".into(),
                     crypto: "1".into(),
-                    offset: 640,
-                    raw_size: 2048,
-                    enc_size: 2076,
+                    offset: Some(640),
+                    raw_size: Some(2048),
+                    enc_size: Some(2076),
                 },
             ]
         );
@@ -837,8 +865,8 @@ verify: ok
         .to_string());
         let ok = parse_verify_output(&ok_raw);
         assert!(ok.ok);
-        assert_eq!(ok.v2_signers, 1);
-        assert_eq!(ok.v3_signers, 2);
+        assert_eq!(ok.v2_signers, Some(1));
+        assert_eq!(ok.v3_signers, Some(2));
         assert_eq!(
             ok.cert_sha256,
             vec!["abcdef0123456789", "0011223344556677"]
@@ -881,6 +909,12 @@ verify: ok
         let lines = summarize_report_json(text);
         assert!(lines[0].contains("框架桶 20"));
         assert!(lines[2].contains("自有明文为 0"));
+
+        let pretty = "{\n  \"total_methods\": 999,\n  \"coverage\": {\n    \"total_methods\":\n      100,\n    \"framework_methods\": 20,\n    \"own_methods\": 80,\n    \"own_virtualized_methods\": 40,\n    \"own_plaintext_methods\": 40\n  }\n}";
+        let lines = summarize_report_json(pretty);
+        assert!(lines[0].contains("总方法 100"));
+        assert!(lines[1].contains("（—）"));
+        assert!(lines[1].contains("自有仅 DEX 加密 —"));
     }
 
     #[test]
@@ -1066,6 +1100,51 @@ verify: ok
             ..GuiSettings::default()
         };
         assert_eq!(probe_native_source(&settings), ProbeSource::Missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_native_source_missing_when_env_dir_invalid() {
+        let dir = temp_dir("probe-native-env");
+        let missing = dir.join("does-not-exist");
+        let settings = GuiSettings {
+            auto_detect_dist: true,
+            native_lib_dir: None,
+            ..GuiSettings::default()
+        };
+        assert_eq!(
+            probe_native_source_with_env(&settings, Some(missing)),
+            ProbeSource::Missing
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parsers_preserve_none_on_malformed_numbers() {
+        let bad_verify = parse_verify_output(&Ok(
+            "v2 signers: bad\nv3 signers: ?\nverify: ok\n".to_string(),
+        ));
+        assert_eq!(bad_verify.v2_signers, None);
+        assert_eq!(bad_verify.v3_signers, None);
+
+        let bad_shld = parse_inspect_output(
+            "shld: section type 0x0001 crypto 1 offset bad raw_size na enc_size ?\n",
+        );
+        assert_eq!(bad_shld.shld_sections.len(), 1);
+        assert_eq!(bad_shld.shld_sections[0].offset, None);
+        assert_eq!(bad_shld.shld_sections[0].raw_size, None);
+        assert_eq!(bad_shld.shld_sections[0].enc_size, None);
+    }
+
+    #[test]
+    fn load_signing_pem_zeroizes_key_pass_on_err() {
+        let dir = temp_dir("pem-zeroize");
+        let mut key_pass = b"secret-pem-key".to_vec();
+        assert!(
+            load_signing_pem(&dir.join("missing.crt"), &dir.join("missing.key"), &mut key_pass)
+                .is_err()
+        );
+        assert!(key_pass.iter().all(|&b| b == 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -125,13 +125,13 @@ fn smoke_protect(args: &[String]) -> i32 {
         .unwrap_or_default()
         .into_bytes();
     if ks_pass.is_empty() {
-        key_pass.fill(0);
+        backend::secure_zero(&mut key_pass);
         eprintln!("smoke: SHIELD_SMOKE_KS_PASS 未设置");
         return 2;
     }
     let signing_result = backend::load_signing(&keystore, &mut ks_pass, &mut key_pass, &alias);
-    ks_pass.fill(0);
-    key_pass.fill(0);
+    backend::secure_zero(&mut ks_pass);
+    backend::secure_zero(&mut key_pass);
     let signing = match signing_result {
         Ok(k) => k,
         Err(e) => {

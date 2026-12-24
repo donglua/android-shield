@@ -54,10 +54,16 @@ pub(crate) fn resolve_verify_counts(report: &InspectReportView) -> VerifyCountsD
     if report.verify_raw.is_ok() {
         let verify = &report.parsed_verify;
         VerifyCountsDisplay {
-            v2_signers: verify.v2_signers.to_string(),
-            v3_signers: verify.v3_signers.to_string(),
+            v2_signers: verify
+                .v2_signers
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".into()),
+            v3_signers: verify
+                .v3_signers
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".into()),
             cert_count: verify.cert_sha256.len().to_string(),
-            known: true,
+            known: verify.v2_signers.is_some() && verify.v3_signers.is_some(),
         }
     } else {
         VerifyCountsDisplay {
@@ -847,9 +853,24 @@ fn card_shld_payload(report: &InspectReportView) -> Div {
                             .text_color(rgb(theme::soft_text()))
                             .child(div().w(px(96.)).child(sec.section_type.clone()))
                             .child(div().w(px(72.)).child(sec.crypto.clone()))
-                            .child(div().flex_1().min_w_0().child(sec.offset.to_string()))
-                            .child(div().flex_1().min_w_0().child(sec.raw_size.to_string()))
-                            .child(div().flex_1().min_w_0().child(sec.enc_size.to_string()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(sec.offset.map(|v| v.to_string()).unwrap_or_else(|| "—".into())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(sec.raw_size.map(|v| v.to_string()).unwrap_or_else(|| "—".into())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(sec.enc_size.map(|v| v.to_string()).unwrap_or_else(|| "—".into())),
+                            )
                     })),
             )
         })
@@ -1487,8 +1508,8 @@ mod tests {
             Ok("verify: ok".into()),
             ParsedVerify {
                 ok: true,
-                v2_signers: 1,
-                v3_signers: 2,
+                v2_signers: Some(1),
+                v3_signers: Some(2),
                 cert_sha256: vec!["deadbeef".into()],
                 ..ParsedVerify::default()
             },
@@ -1515,6 +1536,22 @@ mod tests {
                 v2_signers: "—".into(),
                 v3_signers: "—".into(),
                 cert_count: "—".into(),
+                known: false,
+            }
+        );
+
+        let missing_counts = sample_report(
+            Ok("entries: 3".into()),
+            None,
+            Ok("v2 signers: bad\nverify: ok".into()),
+            ParsedVerify::default(),
+        );
+        assert_eq!(
+            resolve_verify_counts(&missing_counts),
+            VerifyCountsDisplay {
+                v2_signers: "—".into(),
+                v3_signers: "—".into(),
+                cert_count: "0".into(),
                 known: false,
             }
         );

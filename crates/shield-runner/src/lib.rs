@@ -259,6 +259,35 @@ pub fn verify_file(
     pipeline::verify(&bytes, expect_cert_sha256, strict_16kb).map_err(RunnerError::from)
 }
 
+/// Coverage three-bucket fields extracted from `report.json`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReportCoverageSummary {
+    pub total_methods: Option<f64>,
+    pub framework_methods: Option<f64>,
+    pub own_methods: Option<f64>,
+    pub own_virtualized_methods: Option<f64>,
+    pub own_extracted_methods: Option<f64>,
+    pub own_plaintext_methods: Option<f64>,
+    pub own_virtualized_percent_of_own: Option<f64>,
+}
+
+/// Parse the `coverage` object from `report.json` via `serde_json`, preserving
+/// missing or non-numeric fields as `None`.
+pub fn parse_report_coverage_json(text: &str) -> Option<ReportCoverageSummary> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let cov = root.get("coverage")?.as_object()?;
+    let num = |key: &str| cov.get(key).and_then(|v| v.as_f64());
+    Some(ReportCoverageSummary {
+        total_methods: num("total_methods"),
+        framework_methods: num("framework_methods"),
+        own_methods: num("own_methods"),
+        own_virtualized_methods: num("own_virtualized_methods"),
+        own_extracted_methods: num("own_extracted_methods"),
+        own_plaintext_methods: num("own_plaintext_methods"),
+        own_virtualized_percent_of_own: num("own_virtualized_percent_of_own"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

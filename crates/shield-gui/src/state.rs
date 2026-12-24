@@ -427,12 +427,12 @@ struct SecretBuf(Vec<u8>);
 
 impl Drop for SecretBuf {
     fn drop(&mut self) {
-        self.0.fill(0);
+        backend::secure_zero(&mut self.0);
     }
 }
 
 pub fn resolve_run_err_outcome(prev: RunState, message: &str) -> (RunState, bool) {
-    let is_cancelled = message.contains("cancelled");
+    let is_cancelled = message.trim() == "cancelled";
     let next_state = if prev == RunState::Cancelling || is_cancelled {
         RunState::Cancelled
     } else {
@@ -1491,6 +1491,9 @@ impl App {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |app, cx| {
+                        if app.is_form_locked() {
+                            return;
+                        }
                         app.output_dir = Some(settings::absolutize(&path));
                         app.profile_status = Some("输出目录已改，点保存档案后下次自动带出".into());
                         cx.notify();
@@ -1601,6 +1604,9 @@ impl App {
                 if let Some(path) = paths.into_iter().next() {
                     let path = settings::absolutize(&path);
                     let _ = this.update(cx, |app, cx| {
+                        if app.is_form_locked() {
+                            return;
+                        }
                         app.run_bg("解析项目 YAML 中…", cx, move || BgResult::Yaml {
                             result: backend::load_yaml_config(&path),
                             path,
@@ -1672,6 +1678,9 @@ impl App {
                 if let Some(path) = paths.into_iter().next() {
                     let path = settings::absolutize(&path);
                     let _ = this.update(cx, |app, cx| {
+                        if app.is_form_locked() {
+                            return;
+                        }
                         app.run_bg("解析 R8 mapping 中…", cx, move || BgResult::Mapping {
                             result: backend::load_r8_mapping(&path).map(|_| ()),
                             path,
@@ -1702,6 +1711,9 @@ impl App {
                 if let Some(path) = paths.into_iter().next() {
                     let path = settings::absolutize(&path);
                     let _ = this.update(cx, |app, cx| {
+                        if app.is_form_locked() {
+                            return;
+                        }
                         if cert {
                             app.pem_cert = Some(path);
                         } else {
@@ -1740,8 +1752,8 @@ impl App {
             let mut ks_pass = ks_pass;
             let mut key_pass = key_pass;
             let result = backend::list_keystore_aliases(&keystore, &mut ks_pass.0, &mut key_pass.0);
-            ks_pass.0.fill(0);
-            key_pass.0.fill(0);
+            backend::secure_zero(&mut ks_pass.0);
+            backend::secure_zero(&mut key_pass.0);
             BgResult::Aliases(result)
         });
         if started {
@@ -1764,6 +1776,9 @@ impl App {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |app, cx| {
+                        if app.is_form_locked() {
+                            return;
+                        }
                         app.keystore = Some(settings::absolutize(&path));
                         app.aliases.clear();
                         app.alias_status = None;
@@ -2150,15 +2165,16 @@ impl App {
         let pem_key = self.pem_key.clone();
         let sign_mode = self.sign_mode;
         let alias = self.alias_input.read(cx).value().trim().to_string();
-        let mut ks_pass = self.resolve_pass(&self.ks_pass_input, &self.ks_env_input, cx);
-        let mut key_pass = self.resolve_pass(&self.key_pass_input, &self.key_env_input, cx);
+        let ks_pass = SecretBuf(self.resolve_pass(&self.ks_pass_input, &self.ks_env_input, cx));
+        let key_pass = SecretBuf(self.resolve_pass(&self.key_pass_input, &self.key_env_input, cx));
         // 口令只进会话内存：取走后立即清空输入框，不落盘、不进日志。
         self.ks_pass_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.key_pass_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        if sign_mode == 0 && ks_pass.is_empty() {
-            key_pass.fill(0);
+        if sign_mode == 0 && ks_pass.0.is_empty() {
+            drop(key_pass);
+            drop(ks_pass);
             self.run_state = RunState::Ready;
             self.log(
                 true,
@@ -2201,22 +2217,23 @@ impl App {
             let send = |event: GuiEvent| {
                 let _ = tx.send(event);
             };
+            let mut ks_pass = ks_pass;
+            let mut key_pass = key_pass;
             let signing = if sign_mode == 1 {
-                backend::load_signing_pem(
-                    pem_cert.as_deref().unwrap(),
-                    pem_key.as_deref().unwrap(),
-                    &key_pass,
-                )
+                match (pem_cert.as_deref(), pem_key.as_deref()) {
+                    (Some(cert), Some(key)) => {
+                        backend::load_signing_pem(cert, key, &mut key_pass.0)
+                    }
+                    _ => Err("PEM 签名需要同时选择证书与私钥文件".into()),
+                }
             } else {
-                backend::load_signing(
-                    keystore.as_deref().unwrap(),
-                    &mut ks_pass,
-                    &mut key_pass,
-                    &alias,
-                )
+                match keystore.as_deref() {
+                    Some(ks) => backend::load_signing(ks, &mut ks_pass.0, &mut key_pass.0, &alias),
+                    None => Err("未选择签名密钥库（JKS / PKCS#12）".into()),
+                }
             };
-            ks_pass.fill(0);
-            key_pass.fill(0);
+            backend::secure_zero(&mut ks_pass.0);
+            backend::secure_zero(&mut key_pass.0);
             let signing = match signing {
                 Ok(key) => key,
                 Err(e) => {
@@ -2273,7 +2290,7 @@ impl App {
             });
             let result = result.and_then(|report| {
                 if strict_verify {
-                    shield_runner::verify_file(&request.output_apk, None, false).map_err(|e| {
+                    shield_runner::verify_file(&request.output_apk, None, true).map_err(|e| {
                         shield_runner::RunnerError::Pipeline(
                             shield_runner::pipeline::PipelineError::Message(format!(
                                 "严格校验失败: {e}"
@@ -2293,10 +2310,21 @@ impl App {
                 .timer(Duration::from_millis(40))
                 .await;
             let mut events = Vec::new();
-            while let Ok(event) = rx.try_recv() {
-                events.push(event);
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
             let saw_done = events.iter().any(|e| matches!(e, GuiEvent::Done(_)));
+            if disconnected && !saw_done {
+                events.push(GuiEvent::Done(Err("加固后台线程异常结束".into())));
+            }
             let done = this.update(cx, |app, cx| {
                 let mut finished = false;
                 let mut should_quit = false;
@@ -2359,7 +2387,7 @@ impl App {
             });
             match done {
                 Ok(true) | Err(_) => break,
-                Ok(false) if saw_done => break,
+                Ok(false) if saw_done || disconnected => break,
                 Ok(false) => continue,
             }
         })
@@ -2502,6 +2530,10 @@ mod tests {
         assert_eq!(
             resolve_run_err_outcome(RunState::Cancelling, "签名材料加载失败: bad password"),
             (RunState::Cancelled, true)
+        );
+        assert_eq!(
+            resolve_run_err_outcome(RunState::Running, "io error: request cancelled by peer"),
+            (RunState::Failed, true)
         );
     }
 

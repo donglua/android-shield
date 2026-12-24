@@ -382,9 +382,28 @@ fn lex(text: &str) -> Result<Vec<Line>, ConfigError> {
 fn strip_comment(raw: &str) -> &str {
     let bytes = raw.as_bytes();
     let mut quote: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         match quote {
-            Some(q) if b == q => quote = None,
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
             Some(_) => {}
             None if b == b'"' || b == b'\'' => quote = Some(b),
             None if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
@@ -392,17 +411,43 @@ fn strip_comment(raw: &str) -> &str {
             }
             None => {}
         }
+        i += 1;
     }
     raw
 }
 
 fn unquote(value: &str, line: usize) -> Result<String, ConfigError> {
     let value = value.trim();
-    if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
-    {
-        return Ok(value[1..value.len() - 1].to_string());
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        let inner = &value[1..value.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        return Err(err(
+                            line,
+                            format!(
+                                "unsupported escape sequence `\\{other}` in double-quoted string"
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(err(line, "unterminated escape in double-quoted string"));
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        let inner = &value[1..value.len() - 1];
+        return Ok(inner.replace("''", "'"));
     }
     if value.starts_with(['"', '\'', '[', '{', '&', '*', '|', '>', '!']) {
         return Err(err(
@@ -1170,5 +1215,30 @@ vmp:
         let parsed_no_scope = Config::parse(&no_scope.to_yaml()).unwrap();
         assert_eq!(parsed_no_scope.scope, None);
         assert_eq!(parsed_no_scope.optimize, OptimizeLevel::Conservative);
+    }
+
+    #[test]
+    fn yaml_scalar_and_unquote_round_trip_escapes() {
+        let cases = [
+            "a \"quoted\" # value",
+            "path\\with\\slash",
+            "prefix: value # comment",
+            "it's ok",
+        ];
+        for raw in cases {
+            let escaped = yaml_scalar(raw);
+            let stripped = strip_comment(&escaped);
+            assert_eq!(unquote(stripped, 1).unwrap(), raw, "failed for {raw:?}");
+        }
+        assert_eq!(
+            unquote(strip_comment("'it''s # ok' # trailing"), 1).unwrap(),
+            "it's # ok"
+        );
+        let cfg = Config {
+            dex_skip_processes: cases.iter().map(|s| (*s).to_string()).collect(),
+            ..Config::default()
+        };
+        let parsed = Config::parse(&cfg.to_yaml()).unwrap();
+        assert_eq!(parsed.dex_skip_processes, cfg.dex_skip_processes);
     }
 }
