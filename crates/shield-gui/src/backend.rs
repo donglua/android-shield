@@ -14,6 +14,7 @@ use shield_runner::{inspect_file, verify_file};
 use crate::settings::GuiSettings;
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_APK_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 使用 volatile 写与编译器屏障清零敏感缓冲，避免 release 构建死存储消除。
 pub fn secure_zero(buf: &mut [u8]) {
@@ -117,6 +118,25 @@ pub struct InspectReportView {
 
 /// 读取 APK 容器并仅按需解压 `AndroidManifest.xml`，解析失败填充 `parse_error`，不 panic。
 pub fn inspect_apk_summary(path: &Path) -> ApkSummary {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_APK_BYTES => {
+            return ApkSummary {
+                parse_error: Some(format!(
+                    "APK 体积超过 GUI 检查上限 ({} > {} 字节)，超大包请改用 CLI 检查",
+                    meta.len(),
+                    MAX_APK_BYTES
+                )),
+                ..ApkSummary::default()
+            };
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return ApkSummary {
+                parse_error: Some(format!("无法读取 APK: {err}")),
+                ..ApkSummary::default()
+            };
+        }
+    }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -145,7 +165,7 @@ pub fn inspect_apk_summary(path: &Path) -> ApkSummary {
     if let Some(entry) = archive.entry("AndroidManifest.xml") {
         let decoded = match bytes.get(entry.data_range()) {
             None => Err("AndroidManifest.xml 数据范围越界".to_string()),
-            Some(_) if entry.uncompressed_size > MAX_MANIFEST_BYTES => Err(format!(
+            Some(_) if u64::from(entry.uncompressed_size) > MAX_MANIFEST_BYTES => Err(format!(
                 "AndroidManifest.xml 体积超过上限 ({} > {} 字节)",
                 entry.uncompressed_size, MAX_MANIFEST_BYTES
             )),
