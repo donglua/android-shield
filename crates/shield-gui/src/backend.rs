@@ -11,6 +11,7 @@ use shield_dex::rules::R8Mapping;
 use shield_runner::config::Config;
 use shield_runner::{inspect_file, verify_file};
 
+use crate::embedded_runtime;
 use crate::settings::GuiSettings;
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
@@ -44,7 +45,9 @@ pub struct ApkSummary {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ProbeSource {
     Explicit(PathBuf),
+    Env(PathBuf),
     Dist(PathBuf),
+    Embedded,
     #[default]
     Missing,
 }
@@ -198,7 +201,10 @@ pub fn probe_runtime_status(settings: &GuiSettings) -> RuntimeProbeStatus {
     let bridge_source = probe_bridge_source(settings);
     let native_source = probe_native_source(settings);
     let native_abis = match &native_source {
-        ProbeSource::Explicit(dir) | ProbeSource::Dist(dir) => scan_native_abis(dir),
+        ProbeSource::Explicit(dir) | ProbeSource::Env(dir) | ProbeSource::Dist(dir) => {
+            scan_native_abis(dir)
+        }
+        ProbeSource::Embedded => embedded_runtime::native_abis(),
         ProbeSource::Missing => Vec::new(),
     };
     RuntimeProbeStatus {
@@ -691,7 +697,12 @@ fn probe_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn probe_bridge_source(settings: &GuiSettings) -> ProbeSource {
+fn probe_bridge_source_inner(
+    settings: &GuiSettings,
+    env_path: Option<PathBuf>,
+    dist_dirs: &[PathBuf],
+    has_embedded: bool,
+) -> ProbeSource {
     if let Some(path) = &settings.bridge_dex {
         return if path.is_file() {
             ProbeSource::Explicit(path.clone())
@@ -699,37 +710,55 @@ fn probe_bridge_source(settings: &GuiSettings) -> ProbeSource {
             ProbeSource::Missing
         };
     }
-    if let Ok(path) = std::env::var("SHIELD_BRIDGE_DEX") {
-        let path = PathBuf::from(path);
+    if let Some(path) = env_path {
         return if path.is_file() {
-            ProbeSource::Dist(path)
+            ProbeSource::Env(path)
         } else {
             ProbeSource::Missing
         };
     }
-    if !settings.auto_detect_dist {
-        return ProbeSource::Missing;
+    if settings.auto_detect_dist {
+        if let Some(path) = dist_dirs
+            .iter()
+            .map(|d| d.join("dist/bridge/vmp-bridge.dex"))
+            .find(|p| p.is_file())
+        {
+            return ProbeSource::Dist(path);
+        }
     }
-    probe_dirs()
-        .iter()
-        .map(|d| d.join("dist/bridge/vmp-bridge.dex"))
-        .find(|p| p.is_file())
-        .map(ProbeSource::Dist)
-        .unwrap_or(ProbeSource::Missing)
+    if has_embedded {
+        ProbeSource::Embedded
+    } else {
+        ProbeSource::Missing
+    }
 }
 
-fn probe_bridge_dex_path(settings: &GuiSettings) -> Option<PathBuf> {
+fn probe_bridge_source(settings: &GuiSettings) -> ProbeSource {
+    let env_path = std::env::var("SHIELD_BRIDGE_DEX").ok().map(PathBuf::from);
+    probe_bridge_source_inner(
+        settings,
+        env_path,
+        &probe_dirs(),
+        embedded_runtime::has_bridge_dex(),
+    )
+}
+
+pub fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
     match probe_bridge_source(settings) {
-        ProbeSource::Explicit(path) | ProbeSource::Dist(path) => Some(path),
+        ProbeSource::Explicit(path) | ProbeSource::Env(path) | ProbeSource::Dist(path) => {
+            std::fs::read(path).ok()
+        }
+        ProbeSource::Embedded => embedded_runtime::bridge_dex().map(|b| b.to_vec()),
         ProbeSource::Missing => None,
     }
 }
 
-pub fn probe_bridge_dex(settings: &GuiSettings) -> Option<Vec<u8>> {
-    probe_bridge_dex_path(settings).and_then(|p| std::fs::read(p).ok())
-}
-
-fn probe_native_source_with_env(settings: &GuiSettings, env_dir: Option<PathBuf>) -> ProbeSource {
+fn probe_native_source_inner(
+    settings: &GuiSettings,
+    env_dir: Option<PathBuf>,
+    dist_dirs: &[PathBuf],
+    has_embedded: bool,
+) -> ProbeSource {
     if let Some(dir) = &settings.native_lib_dir {
         return if dir.is_dir() {
             ProbeSource::Explicit(dir.clone())
@@ -739,13 +768,13 @@ fn probe_native_source_with_env(settings: &GuiSettings, env_dir: Option<PathBuf>
     }
     if let Some(dir) = env_dir {
         return if dir.is_dir() {
-            ProbeSource::Dist(dir)
+            ProbeSource::Env(dir)
         } else {
             ProbeSource::Missing
         };
     }
     if settings.auto_detect_dist {
-        if let Some(dir) = probe_dirs()
+        if let Some(dir) = dist_dirs
             .iter()
             .map(|d| d.join("dist/native"))
             .find(|p| p.is_dir())
@@ -753,35 +782,145 @@ fn probe_native_source_with_env(settings: &GuiSettings, env_dir: Option<PathBuf>
             return ProbeSource::Dist(dir);
         }
     }
-    ProbeSource::Missing
+    if has_embedded {
+        ProbeSource::Embedded
+    } else {
+        ProbeSource::Missing
+    }
 }
 
 fn probe_native_source(settings: &GuiSettings) -> ProbeSource {
     let env_dir = std::env::var("SHIELD_NATIVE_LIB_DIR")
         .ok()
         .map(PathBuf::from);
-    probe_native_source_with_env(settings, env_dir)
-}
-
-fn probe_native_dir(settings: &GuiSettings) -> Option<PathBuf> {
-    match probe_native_source(settings) {
-        ProbeSource::Explicit(dir) | ProbeSource::Dist(dir) => Some(dir),
-        ProbeSource::Missing => None,
-    }
+    probe_native_source_inner(
+        settings,
+        env_dir,
+        &probe_dirs(),
+        embedded_runtime::has_native_libs(),
+    )
 }
 
 pub fn probe_native_libraries(settings: &GuiSettings) -> Vec<(String, Vec<u8>)> {
-    let Some(dir) = probe_native_dir(settings) else {
-        return Vec::new();
-    };
-    let mut libraries = Vec::new();
-    for abi in scan_native_abis(&dir) {
-        let so = dir.join(&abi).join("libshield.so");
-        if let Ok(bytes) = std::fs::read(&so) {
-            libraries.push((abi, bytes));
+    match probe_native_source(settings) {
+        ProbeSource::Explicit(dir) | ProbeSource::Env(dir) | ProbeSource::Dist(dir) => {
+            let mut libraries = Vec::new();
+            for abi in scan_native_abis(&dir) {
+                let so = dir.join(&abi).join("libshield.so");
+                if let Ok(bytes) = std::fs::read(&so) {
+                    libraries.push((abi, bytes));
+                }
+            }
+            libraries
+        }
+        ProbeSource::Embedded => embedded_runtime::native_libs()
+            .iter()
+            .map(|(abi, bytes)| ((*abi).to_string(), bytes.to_vec()))
+            .collect(),
+        ProbeSource::Missing => Vec::new(),
+    }
+}
+
+/// 将底层 runner/CLI 运行时错误转为适合 GUI 展示的简体中文提示（不暴露 CLI 参数或脚本命令）。
+pub fn format_gui_runtime_error(raw: &str) -> String {
+    if raw.contains("SHLD_KSLOT_V1") {
+        return "native 运行库（libshield.so）缺少有效密钥槽标记（SHLD_KSLOT_V1），无法安全注入密钥。请在“全局系统设置”中清空无效自定义路径以改用内嵌默认，或替换为兼容版本。".to_string();
+    }
+    if raw.contains("SHIELD_PRIVATE_PEPPER mismatch") {
+        return "native 运行库（libshield.so）的构建 pepper 指纹与当前环境不一致，已阻止加固。请在“全局系统设置”中切换为匹配的运行库或改用内嵌默认。".to_string();
+    }
+    if raw.contains("SHLD_PFP_V1") {
+        return "native 运行库（libshield.so）缺少 pepper 指纹标记（SHLD_PFP_V1），无法校验构建一致性。请在“全局系统设置”中替换为兼容版本或改用内嵌默认。".to_string();
+    }
+    if raw.contains("injected libshield.so is not 16 KB compliant") {
+        return format!(
+            "注入的 native 运行库（libshield.so）未满足 16 KB 页对齐要求，已阻止加固。请在“全局系统设置”中清空自定义路径以改用内嵌默认，或替换为合规版本（{raw}）"
+        );
+    }
+    raw.to_string()
+}
+
+/// 将 runner 发出的预存库 ELF 16 KB 审计告警转为中文说明（保留 WARN 等级，不改动 CLI 英文输出）。
+pub fn format_gui_elf_warning(raw: &str) -> String {
+    if raw.contains("ELF 16 KB audit finding(s):")
+        && raw.contains("(pre-existing library, preserved as-is)")
+    {
+        let lib = raw.split(':').next().unwrap_or(raw).trim();
+        let findings = raw
+            .split('[')
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .unwrap_or("unknown");
+        return format!(
+            "原包自带库 {lib} 存在 16 KB 页审计提示（{findings}）；加固未修改该库（非本次引入），但在 16 KB 页设备上可能受影响，如需兼容请升级该第三方库"
+        );
+    }
+    raw.to_string()
+}
+
+/// 加固前纯函数运行时预检：校验桥接 DEX、native ABI 覆盖、密钥槽与 pepper 指纹。
+pub fn preflight_runtime(
+    needs_runtime: bool,
+    bridge_dex: Option<&[u8]>,
+    native_libraries: &[(String, Vec<u8>)],
+    apk_abis: &[String],
+    settings: &GuiSettings,
+    expected_pepper_digest: &[u8; 32],
+) -> Result<Vec<String>, String> {
+    if !needs_runtime {
+        return Ok(Vec::new());
+    }
+    if bridge_dex.is_none() {
+        let msg = if let Some(p) = &settings.bridge_dex {
+            format!(
+                "无法开始加固：全局系统设置中的桥接 DEX 路径无效或不可读（{}），已阻止加固。请前往“全局系统设置”清空该路径以使用内嵌默认，或选择有效的 vmp-bridge.dex。",
+                p.display()
+            )
+        } else {
+            "无法开始加固：未找到可用的桥接 DEX（vmp-bridge.dex），无法注入运行时入口。请前往“全局系统设置”配置有效路径或使用带内嵌默认运行时的发行包。".to_string()
+        };
+        return Err(msg);
+    }
+    if native_libraries.is_empty() {
+        let msg = if let Some(p) = &settings.native_lib_dir {
+            format!(
+                "无法开始加固：全局系统设置中的 native 目录无效或不包含 libshield.so（{}），已阻止加固。请前往“全局系统设置”清空该路径以使用内嵌默认，或选择包含 ABI 子目录的有效目录。",
+                p.display()
+            )
+        } else {
+            "无法开始加固：未找到可用的 native 运行库（libshield.so），无法完成 DEX 解密与 VMP 加载。请前往“全局系统设置”配置有效目录或使用带内嵌默认运行时的发行包。".to_string()
+        };
+        return Err(msg);
+    }
+    for (abi, bytes) in native_libraries {
+        if !shield_runner::pipeline::has_patchable_key_slot(bytes) {
+            return Err(format!(
+                "无法开始加固：native 运行库（{abi}/libshield.so）缺少有效密钥槽标记（SHLD_KSLOT_V1）。请前往“全局系统设置”清空自定义路径以使用内嵌默认，或替换为兼容版本。"
+            ));
+        }
+        if let Err(err) = shield_runner::pipeline::verify_pepper_fingerprint(
+            abi,
+            bytes,
+            expected_pepper_digest,
+        ) {
+            return Err(format_gui_runtime_error(&err.to_string()));
         }
     }
-    libraries
+    let mut warnings = Vec::new();
+    let available: Vec<&str> = native_libraries.iter().map(|(abi, _)| abi.as_str()).collect();
+    let missing_abis: Vec<&str> = apk_abis
+        .iter()
+        .map(String::as_str)
+        .filter(|abi| !available.contains(abi))
+        .collect();
+    if !missing_abis.is_empty() {
+        warnings.push(format!(
+            "目标 APK 含 ABI [{}]，但当前运行库仅提供 [{}]；缺失 ABI 在对应设备上将无法加载 libshield.so。",
+            missing_abis.join(", "),
+            available.join(", ")
+        ));
+    }
+    Ok(warnings)
 }
 
 #[cfg(test)]
@@ -1133,10 +1272,119 @@ verify: ok
             ..GuiSettings::default()
         };
         assert_eq!(
-            probe_native_source_with_env(&settings, Some(missing)),
+            probe_native_source_inner(&settings, Some(missing), &[], true),
             ProbeSource::Missing
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_precedence_and_no_fallback_on_invalid_sources() {
+        let dir = temp_dir("probe-precedence");
+        let bridge = dir.join("vmp-bridge.dex");
+        std::fs::write(&bridge, b"dex").unwrap();
+        let missing = dir.join("missing.dex");
+
+        let explicit_ok = GuiSettings {
+            bridge_dex: Some(bridge.clone()),
+            auto_detect_dist: true,
+            ..GuiSettings::default()
+        };
+        assert_eq!(
+            probe_bridge_source_inner(&explicit_ok, None, &[], true),
+            ProbeSource::Explicit(bridge.clone())
+        );
+
+        let explicit_bad = GuiSettings {
+            bridge_dex: Some(missing.clone()),
+            auto_detect_dist: true,
+            ..GuiSettings::default()
+        };
+        assert_eq!(
+            probe_bridge_source_inner(&explicit_bad, None, &[], true),
+            ProbeSource::Missing
+        );
+
+        let default_s = GuiSettings {
+            auto_detect_dist: true,
+            ..GuiSettings::default()
+        };
+        assert_eq!(
+            probe_bridge_source_inner(&default_s, Some(missing), &[], true),
+            ProbeSource::Missing
+        );
+        assert_eq!(
+            probe_bridge_source_inner(&default_s, None, &[], false),
+            ProbeSource::Missing
+        );
+        assert_eq!(
+            probe_bridge_source_inner(&default_s, None, &[], true),
+            ProbeSource::Embedded
+        );
+        assert_eq!(
+            probe_native_source_inner(&default_s, None, &[], false),
+            ProbeSource::Missing
+        );
+        assert_eq!(
+            probe_native_source_inner(&default_s, None, &[], true),
+            ProbeSource::Embedded
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_and_gui_error_wording_are_actionable() {
+        let settings = GuiSettings::default();
+        let pepper = [0u8; 32];
+
+        let err_bridge = preflight_runtime(true, None, &[], &[], &settings, &pepper).unwrap_err();
+        assert!(err_bridge.contains("桥接 DEX"));
+        assert!(err_bridge.contains("全局系统设置"));
+        assert!(!err_bridge.contains("--native-lib-dir"));
+        assert!(!err_bridge.contains("scripts/build-native.sh"));
+
+        let err_native =
+            preflight_runtime(true, Some(b"dex"), &[], &[], &settings, &pepper).unwrap_err();
+        assert!(err_native.contains("native"));
+        assert!(err_native.contains("全局系统设置"));
+        assert!(!err_native.contains("--native-lib-dir"));
+        assert!(!err_native.contains("scripts/build-native.sh"));
+
+        let explicit_bad = GuiSettings {
+            bridge_dex: Some(PathBuf::from("/nope/vmp-bridge.dex")),
+            ..GuiSettings::default()
+        };
+        let err_explicit =
+            preflight_runtime(true, None, &[], &[], &explicit_bad, &pepper).unwrap_err();
+        assert!(err_explicit.contains("/nope/vmp-bridge.dex"));
+        assert!(err_explicit.contains("清空"));
+
+        let slot_msg = format_gui_runtime_error(
+            "lib/arm64-v8a/libshield.so is missing a patchable SHLD_KSLOT_V1 key slot; scripts/build-native.sh",
+        );
+        assert!(slot_msg.contains("SHLD_KSLOT_V1"));
+        assert!(slot_msg.contains("全局系统设置"));
+        assert!(!slot_msg.contains("scripts/build-native.sh"));
+    }
+
+    #[test]
+    fn elf_16kb_gui_wording_distinguishes_preexisting_vs_injected() {
+        let preexisting = "lib/arm64-v8a/libconscrypt_jni.so: 1 ELF 16 KB audit finding(s): [RelroBoundarySharesPage] (pre-existing library, preserved as-is)";
+        let msg = format_gui_elf_warning(preexisting);
+        assert!(msg.contains("原包自带库"));
+        assert!(msg.contains("lib/arm64-v8a/libconscrypt_jni.so"));
+        assert!(msg.contains("RelroBoundarySharesPage"));
+        assert!(msg.contains("加固未修改该库"));
+        assert!(msg.contains("16 KB 页设备上可能受影响"));
+
+        let other = "ordinary pipeline warning";
+        assert_eq!(format_gui_elf_warning(other), other);
+
+        let injected = "lib/arm64-v8a/libshield.so: injected libshield.so is not 16 KB compliant: [LoadAlignTooSmall { segment: 0, align: 4096 }]";
+        let err_msg = format_gui_runtime_error(injected);
+        assert!(err_msg.contains("16 KB 页对齐"));
+        assert!(err_msg.contains("已阻止加固"));
+        assert!(err_msg.contains("全局系统设置"));
     }
 
     #[test]

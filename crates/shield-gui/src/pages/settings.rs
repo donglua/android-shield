@@ -4,6 +4,7 @@
 use gpui_kit::*;
 
 use crate::backend::ProbeSource;
+use crate::embedded_runtime;
 use crate::settings::{self, GuiSettings};
 use crate::state::App;
 use crate::theme::{
@@ -15,7 +16,13 @@ use crate::widgets::{badge, card, field, path_field, pill_button, toggle, Button
 pub(crate) fn probe_source_display(source: &ProbeSource) -> (&'static str, String, u32) {
     match source {
         ProbeSource::Explicit(path) => ("显式配置", path.display().to_string(), green()),
+        ProbeSource::Env(path) => ("环境变量", path.display().to_string(), green()),
         ProbeSource::Dist(path) => ("随包 dist", path.display().to_string(), green()),
+        ProbeSource::Embedded => (
+            "内嵌默认",
+            embedded_runtime::ZERO_PEPPER_NOTE.to_string(),
+            green(),
+        ),
         ProbeSource::Missing => ("未就绪", String::new(), yellow()),
     }
 }
@@ -696,8 +703,16 @@ mod tests {
             ("显式配置", "/opt/vmp-bridge.dex".to_string(), green())
         );
         assert_eq!(
+            probe_source_display(&ProbeSource::Env(PathBuf::from("/env/native"))),
+            ("环境变量", "/env/native".to_string(), green())
+        );
+        assert_eq!(
             probe_source_display(&ProbeSource::Dist(PathBuf::from("/app/dist/native"))),
             ("随包 dist", "/app/dist/native".to_string(), green())
+        );
+        assert_eq!(
+            probe_source_display(&ProbeSource::Embedded).0,
+            "内嵌默认"
         );
         assert_eq!(
             probe_source_display(&ProbeSource::Missing),

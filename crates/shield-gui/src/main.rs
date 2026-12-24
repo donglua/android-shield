@@ -6,6 +6,7 @@ mod actions;
 mod backend;
 mod chrome;
 mod cli_cmd;
+mod embedded_runtime;
 mod modals;
 mod pages;
 mod settings;

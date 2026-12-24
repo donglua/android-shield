@@ -134,7 +134,9 @@ pub fn sidebar(app: &App, cx: &mut Context<App>) -> Div {
     ];
     let bridge_status = match &app.runtime_probe.bridge_source {
         ProbeSource::Explicit(_) => "桥接 DEX: 自定义",
+        ProbeSource::Env(_) => "桥接 DEX: 环境变量",
         ProbeSource::Dist(_) => "桥接 DEX: 随包",
+        ProbeSource::Embedded => "桥接 DEX: 内嵌默认",
         ProbeSource::Missing => "桥接 DEX: 未探测",
     };
     let native_status = match &app.runtime_probe.native_source {

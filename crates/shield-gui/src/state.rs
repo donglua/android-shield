@@ -75,7 +75,20 @@ pub enum CloseGuardKind {
 pub struct LogEntry {
     pub seq: usize,
     pub warn: bool,
+    pub error: bool,
     pub message: String,
+}
+
+impl LogEntry {
+    pub fn level_label(&self) -> &'static str {
+        if self.error {
+            "ERROR"
+        } else if self.warn {
+            "WARN"
+        } else {
+            "INFO"
+        }
+    }
 }
 
 /// 规则抽屉中的三类规则分组。
@@ -536,6 +549,7 @@ impl App {
         let mut logs = vec![LogEntry {
             seq: 0,
             warn: false,
+            error: false,
             message: "等待任务开始".into(),
         }];
         let mut next_log_seq = 1;
@@ -543,6 +557,7 @@ impl App {
             logs.push(LogEntry {
                 seq: next_log_seq,
                 warn,
+                error: false,
                 message,
             });
             next_log_seq += 1;
@@ -2035,7 +2050,7 @@ impl App {
             .logs
             .iter()
             .filter(|e| !self.log_warn_only || e.warn)
-            .map(|e| format!("[{}] {}", if e.warn { "WARN" } else { "INFO" }, e.message))
+            .map(|e| format!("[{}] {}", e.level_label(), e.message))
             .collect();
         if lines.is_empty() {
             return;
@@ -2049,19 +2064,24 @@ impl App {
         let Some(entry) = self.logs.iter().find(|e| e.seq == seq) else {
             return;
         };
-        let text = format!(
-            "[{}] {}",
-            if entry.warn { "WARN" } else { "INFO" },
-            entry.message
-        );
+        let text = format!("[{}] {}", entry.level_label(), entry.message);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.show_toast("已复制日志行", cx);
     }
 
     pub fn log(&mut self, warn: bool, message: String) {
+        self.push_log(warn, false, message);
+    }
+
+    pub fn log_error(&mut self, message: String) {
+        self.push_log(true, true, message);
+    }
+
+    fn push_log(&mut self, warn: bool, error: bool, message: String) {
         let entry = LogEntry {
             seq: self.next_log_seq,
             warn,
+            error,
             message,
         };
         self.next_log_seq += 1;
@@ -2243,18 +2263,28 @@ impl App {
             };
             let bridge_dex = backend::probe_bridge_dex(&run_settings);
             let native_libraries = backend::probe_native_libraries(&run_settings);
-            if config.dex_encrypt_enabled && bridge_dex.is_none() {
-                send(GuiEvent::Done(Err(
-                    "DEX 加密需要桥接 DEX：未在随包 dist/bridge 或 SHIELD_BRIDGE_DEX 找到".into(),
-                )));
-                return;
-            }
-            if config.dex_encrypt_enabled && native_libraries.is_empty() {
-                send(GuiEvent::Done(Err(
-                    "DEX 加密需要 native 库：未在随包 dist/native 或 SHIELD_NATIVE_LIB_DIR 找到"
-                        .into(),
-                )));
-                return;
+            let apk_abis = backend::inspect_apk_summary(&input).abis;
+            let expected_pepper = shield_runner::pipeline::private_pepper_digest();
+            match backend::preflight_runtime(
+                config.dex_encrypt_enabled || config.vmp_enabled,
+                bridge_dex.as_deref(),
+                &native_libraries,
+                &apk_abis,
+                &run_settings,
+                &expected_pepper,
+            ) {
+                Ok(warnings) => {
+                    for w in warnings {
+                        send(GuiEvent::Pipeline(PipelineEvent::Log {
+                            warn: true,
+                            message: w,
+                        }));
+                    }
+                }
+                Err(msg) => {
+                    send(GuiEvent::Done(Err(msg)));
+                    return;
+                }
             }
             let dir = output.parent().map(|d| d.to_path_buf());
             let request = ProtectRequest {
@@ -2338,7 +2368,7 @@ impl App {
                             app.log(false, format!("{} {done}/{total}", step.label()));
                         }
                         GuiEvent::Pipeline(PipelineEvent::Log { warn, message }) => {
-                            app.log(warn, message);
+                            app.log(warn, backend::format_gui_elf_warning(&message));
                         }
                         GuiEvent::Pipeline(PipelineEvent::Finished) => {
                             app.log(false, "流水线完成".into());
@@ -2364,7 +2394,7 @@ impl App {
                                 resolve_run_err_outcome(app.run_state, &message);
                             app.run_state = next_state;
                             if should_log {
-                                app.log(true, message);
+                                app.log_error(backend::format_gui_runtime_error(&message));
                             }
                             finished = true;
                         }

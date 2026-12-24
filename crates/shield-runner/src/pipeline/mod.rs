@@ -63,6 +63,7 @@ mod report;
 #[cfg(test)]
 mod tests;
 
+pub use crypto::{has_patchable_key_slot, private_pepper_digest, verify_pepper_fingerprint};
 pub use inspect::{inspect, verify};
 pub use protect::{protect, protect_with_observer};
 pub use report::{

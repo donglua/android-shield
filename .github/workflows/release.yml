@@ -77,11 +77,50 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0 ndk;27.2.12479018'
+
+      - name: Test build script path expansion & diagnostics
+        run: bash scripts/test-build-scripts.sh
+
+      - name: Build embedded default runtime (zero pepper)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: |
+          bash scripts/build-bridge-dex.sh
+          bash scripts/build-native.sh
+          test -f dist/bridge/vmp-bridge.dex
+          for abi in arm64-v8a armeabi-v7a; do
+            so="dist/native/$abi/libshield.so"
+            test -f "$so"
+            grep -a -q "shield-native-abi-10" "$so"
+            grep -a -q "SHLD_KSLOT_V1" "$so"
+          done
+          readelf="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)"
+          "$readelf" -lW dist/native/arm64-v8a/libshield.so | awk '
+            function hexval(t, v, i, d) { v=0; sub(/^0x/,"",t); for(i=1;i<=length(t);i++){d=index("0123456789abcdef",tolower(substr(t,i,1)))-1; v=v*16+d}; return v }
+            $1=="LOAD" { found=1; if (hexval($NF) < 16384) bad=1 }
+            END { exit !(found && !bad) }'
+
       - name: Run shield-gui unit tests
         run: cargo test --locked -p shield-gui --target aarch64-apple-darwin
 
-      - name: Build shield-gui (release)
-        run: cargo build --release --locked -p shield-gui --target aarch64-apple-darwin
+      - name: Build shield-gui (release, embedded runtime)
+        env:
+          SHIELD_EMBED_RUNTIME_DIR: ${{ github.workspace }}/dist
+          SHIELD_REQUIRE_EMBEDDED_RUNTIME: '1'
+        run: |
+          cargo build --release --locked -p shield-gui --target aarch64-apple-darwin
+          grep -a -q "shield-native-abi-10" target/aarch64-apple-darwin/release/shield-gui
+          grep -a -q "SHLD_KSLOT_V1" target/aarch64-apple-darwin/release/shield-gui
 
       - name: Package ad-hoc signed app bundle
         run: |

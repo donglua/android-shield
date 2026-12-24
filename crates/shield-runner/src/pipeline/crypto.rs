@@ -85,7 +85,7 @@ pub(super) const KEY_SLOT_SENTINEL: [u8; 16] = [
     b'S', b'H', b'L', b'D', b'_', b'K', b'S', b'L', b'O', b'T', b'_', b'V', b'1', 0, 0, 0,
 ];
 
-pub(super) fn private_pepper_digest() -> [u8; 32] {
+pub fn private_pepper_digest() -> [u8; 32] {
     match std::env::var("SHIELD_PRIVATE_PEPPER") {
         Ok(val) if !val.is_empty() => {
             let mut buf = Vec::with_capacity(14 + val.len());
@@ -180,7 +180,7 @@ pub(super) fn find_pepper_fingerprint(so_bytes: &[u8]) -> Option<[u8; 8]> {
 /// - `Ok(true)` only when the `SHLD_PFP_V1` marker is present and matches,
 /// - `Err(...)` when the marker is missing (slotted or legacy unslotted `.so`)
 ///   or when the marker mismatches.
-pub(super) fn verify_pepper_fingerprint(
+pub fn verify_pepper_fingerprint(
     abi: &str,
     so_bytes: &[u8],
     expected_pepper_digest: &[u8; 32],
@@ -204,7 +204,7 @@ pub(super) fn verify_pepper_fingerprint(
     Ok(true)
 }
 
-pub(super) fn has_patchable_key_slot(so_bytes: &[u8]) -> bool {
+pub fn has_patchable_key_slot(so_bytes: &[u8]) -> bool {
     find_key_slot(so_bytes).is_some()
 }
 

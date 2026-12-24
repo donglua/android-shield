@@ -7,6 +7,7 @@ use shield_runner::pipeline::SkipReasonCount;
 use shield_runner::{PipelineStep, ProtectReport};
 
 use crate::backend::{self, ProbeSource};
+use crate::embedded_runtime;
 use crate::state::{format_elapsed, scope_from_index, App, RunState};
 use crate::theme::{
     blue, blue_bright, border, error, error_container, faint, green, info, inset, muted,
@@ -166,7 +167,9 @@ pub(crate) fn primary_button_spec(run_state: RunState) -> (&'static str, bool) {
 pub(crate) fn probe_source_label(source: &ProbeSource) -> &'static str {
     match source {
         ProbeSource::Explicit(_) => "显式配置",
+        ProbeSource::Env(_) => "环境变量",
         ProbeSource::Dist(_) => "随包 dist",
+        ProbeSource::Embedded => "内嵌默认",
         ProbeSource::Missing => "未就绪",
     }
 }
@@ -263,6 +266,12 @@ fn status_bar(app: &App, cx: &mut Context<App>) -> Div {
     let native_label = probe_source_label(&app.runtime_probe.native_source);
     let native_detail = if app.runtime_probe.native_abis.is_empty() {
         native_label.to_string()
+    } else if matches!(app.runtime_probe.native_source, ProbeSource::Embedded) {
+        format!(
+            "{native_label} ({} · {})",
+            app.runtime_probe.native_abis.join(", "),
+            embedded_runtime::ZERO_PEPPER_NOTE
+        )
     } else {
         format!(
             "{native_label} ({})",
@@ -1146,7 +1155,7 @@ fn report_result_card(app: &App, report: &ProtectReport, cx: &mut Context<App>) 
                         box_div
                             .child(div().font_weight(FontWeight::SEMIBOLD).child("运行告警"))
                             .children(report.warnings.iter().map(|w| {
-                                div().child(format!("• {w}"))
+                                div().child(format!("• {}", backend::format_gui_elf_warning(w)))
                             }))
                     })
                     .when(!top_skips.is_empty(), |box_div| {
@@ -1243,9 +1252,9 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Stateful<Div> {
     let (primary_label, primary_disabled) = primary_button_spec(app.run_state);
 
     let scopes = [
-        ("core (核心推荐)", "排除 UI/AndroidX/Compose"),
-        ("app (应用全量)", "本包全量，仅保留运行时"),
-        ("all (自定义规则)", "按 YAML include/exclude"),
+        ("core (核心推荐)", "包含本包业务代码，自动排除 UI/生成代码"),
+        ("app (应用全量)", "包含本包全部代码含 UI，仍排除框架热路径"),
+        ("all (自定义规则)", "按 include/exclude 选，无规则时整包"),
     ];
     let (apk_title, apk_sub) = match &app.apk {
         Some((path, size)) => {
@@ -2090,6 +2099,7 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Stateful<Div> {
                                                 .when(visible_logs.is_empty(), |d| {
                                                     d.child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .text_color(rgb(faint()))
                                                             .child("暂无匹配日志"),
                                                     )
@@ -2100,13 +2110,17 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Stateful<Div> {
                                                     let seq = entry.seq;
                                                     div()
                                                         .id(("log-entry", seq))
+                                                        .flex_shrink_0()
+                                                        .min_h(px(18.))
                                                         .rounded(px(4.))
                                                         .px(px(4.))
                                                         .py(px(1.))
                                                         .when(selected_row, |d| {
                                                             d.bg(rgb(selected()))
                                                         })
-                                                        .text_color(rgb(if entry.warn {
+                                                        .text_color(rgb(if entry.error {
+                                                            error()
+                                                        } else if entry.warn {
                                                             yellow()
                                                         } else {
                                                             muted()
@@ -2129,7 +2143,7 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Stateful<Div> {
                                                         ))
                                                         .child(format!(
                                                             "[{}] {}",
-                                                            if entry.warn { "WARN" } else { "INFO" },
+                                                            entry.level_label(),
                                                             entry.message
                                                         ))
                                                 })),
@@ -2149,7 +2163,9 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Stateful<Div> {
                                                     .child(
                                                         div()
                                                             .text_size(px(11.))
-                                                            .text_color(rgb(if entry.warn {
+                                                            .text_color(rgb(if entry.error {
+                                                                error()
+                                                            } else if entry.warn {
                                                                 yellow()
                                                             } else {
                                                                 soft_text()
@@ -2157,11 +2173,7 @@ pub fn render(app: &App, cx: &mut Context<App>) -> Stateful<Div> {
                                                             .child(format!(
                                                                 "#{} [{}] {}",
                                                                 entry.seq,
-                                                                if entry.warn {
-                                                                    "WARN"
-                                                                } else {
-                                                                    "INFO"
-                                                                },
+                                                                entry.level_label(),
                                                                 entry.message
                                                             )),
                                                     )
