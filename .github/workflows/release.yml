@@ -62,9 +62,73 @@ jobs:
             ${{ matrix.archive }}.sha256
           if-no-files-found: error
 
+  build-gui-macos:
+    name: Build shield-gui (macos-arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build shield-gui (release)
+        run: cargo build --release --locked -p shield-gui --target aarch64-apple-darwin
+
+      - name: Package ad-hoc signed app bundle
+        run: |
+          APP="dist/Shield.app"
+          mkdir -p "$APP/Contents/MacOS"
+          cp target/aarch64-apple-darwin/release/shield-gui "$APP/Contents/MacOS/shield-gui"
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Shield</string>
+            <key>CFBundleDisplayName</key><string>android-shield</string>
+            <key>CFBundleIdentifier</key><string>io.github.donglua.shield-gui</string>
+            <key>CFBundleExecutable</key><string>shield-gui</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.2.0</string>
+            <key>CFBundleVersion</key><string>0.2.0</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          cat > dist/README-macos.txt <<'TXT'
+          android-shield GUI (macOS arm64, ad-hoc signed, not notarized)
+
+          First launch: if macOS says the app is damaged or from an
+          unidentified developer, clear quarantine attributes:
+            xattr -cr Shield.app
+          then open Shield.app again.
+          TXT
+          ditto -c -k --keepParent "$APP" shield-gui-macos-arm64.zip
+          cp dist/README-macos.txt README-macos.txt
+          shasum -a 256 shield-gui-macos-arm64.zip > shield-gui-macos-arm64.zip.sha256
+
+      - name: Upload GUI archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: shield-gui-macos-arm64.zip
+          path: |
+            shield-gui-macos-arm64.zip
+            shield-gui-macos-arm64.zip.sha256
+            README-macos.txt
+          if-no-files-found: error
+
   publish:
     name: Create draft GitHub Release
-    needs: build-cli
+    needs: [build-cli, build-gui-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -87,4 +151,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}"             --draft             --verify-tag             --generate-notes             release-assets/*.tar.gz             release-assets/SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}"             --draft             --verify-tag             --generate-notes             release-assets/*.tar.gz             release-assets/*.zip             release-assets/SHA256SUMS.txt
