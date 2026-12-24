@@ -32,9 +32,47 @@
 #            would run, without building.
 set -euo pipefail
 
+expand_tilde() {
+    local p="$1"
+    case "$p" in
+        "~")
+            printf '%s\n' "$HOME"
+            ;;
+        "~/"*)
+            printf '%s\n' "$HOME/${p#\~/}"
+            ;;
+        "~"*)
+            local rest="${p#\~}"
+            local user="${rest%%/*}"
+            local tail=""
+            if [[ "$rest" == */* ]]; then
+                tail="/${rest#*/}"
+            fi
+            local user_home=""
+            if command -v getent >/dev/null 2>&1; then
+                user_home="$(getent passwd "$user" 2>/dev/null | cut -d: -f6 || true)"
+            fi
+            if [[ -z "$user_home" ]] && command -v dscl >/dev/null 2>&1; then
+                user_home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '/^NFSHomeDirectory:/{sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print; exit}' || true)"
+            fi
+            if [[ -z "$user_home" ]] && command -v python3 >/dev/null 2>&1; then
+                user_home="$(python3 -c 'import os,sys; u=sys.argv[1]; e=os.path.expanduser("~"+u); print("" if e=="~"+u else e)' "$user" 2>/dev/null || true)"
+            fi
+            if [[ -n "$user_home" ]]; then
+                printf '%s\n' "${user_home%/}$tail"
+            else
+                printf '%s\n' "$p"
+            fi
+            ;;
+        *)
+            printf '%s\n' "$p"
+            ;;
+    esac
+}
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 api="${SHIELD_ANDROID_API:-24}"
-out_dir="${SHIELD_OUT_DIR:-$repo_root/dist/native}"
+out_dir="$(expand_tilde "${SHIELD_OUT_DIR:-$repo_root/dist/native}")"
 debug_logs="${SHIELD_DEBUG_LOGS:-0}"
 anti_debug="${SHIELD_ANTI_DEBUG:-1}"
 profile_hot="${SHIELD_PROFILE_HOT:-0}"
@@ -46,13 +84,19 @@ elif [[ $# -gt 0 ]]; then
     exit 2
 fi
 
-sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-${ANDROID_SDK:-}}}"
+sdk_raw="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-${ANDROID_SDK:-}}}"
+sdk_root=""
+if [[ -n "$sdk_raw" ]]; then
+    sdk_root="$(expand_tilde "$sdk_raw")"
+fi
 ndk_home=""
+ndk_raw=""
 ndk_source=""
 for var in ANDROID_NDK_HOME ANDROID_NDK ANDROID_NDK_ROOT NDK_HOME; do
     value="${!var:-}"
     if [[ -n "$value" ]]; then
-        ndk_home="$value"
+        ndk_raw="$value"
+        ndk_home="$(expand_tilde "$value")"
         ndk_source="$var"
         break
     fi
@@ -62,12 +106,21 @@ if [[ -z "$ndk_home" && -n "$sdk_root" && -d "$sdk_root/ndk" ]]; then
     for candidate in "$sdk_root"/ndk/*/; do
         [[ -d "$candidate" ]] && ndk_home="${candidate%/}"
     done
-    [[ -n "$ndk_home" ]] && ndk_source="$sdk_root/ndk (newest)"
+    if [[ -n "$ndk_home" ]]; then
+        ndk_raw="$ndk_home"
+        ndk_source="$sdk_root/ndk (newest)"
+    fi
 fi
 if [[ -z "$ndk_home" ]]; then
     echo "error: Android NDK not found; searched:" >&2
     echo "       ANDROID_NDK_HOME, ANDROID_NDK, ANDROID_NDK_ROOT, NDK_HOME" >&2
     echo "       \$SDK/ndk/* with SDK from ANDROID_SDK_ROOT, ANDROID_HOME, ANDROID_SDK" >&2
+    exit 1
+fi
+if [[ ! -d "$ndk_home" ]]; then
+    echo "error: NDK directory does not exist: $ndk_home (from $ndk_source='$ndk_raw')" >&2
+    echo "       check $ndk_source and use an unquoted absolute path, e.g.:" >&2
+    echo "       export ANDROID_NDK_HOME=\$HOME/Android/Sdk/ndk/<version>" >&2
     exit 1
 fi
 echo "note: NDK root from $ndk_source: $ndk_home"
@@ -87,9 +140,8 @@ if [[ ! -f "$toolchain" ]]; then
     done
 fi
 if [[ ! -f "$toolchain" ]]; then
-    echo "error: NDK CMake toolchain not found; searched:" >&2
-    echo "       $ndk_home/build/cmake/android.toolchain.cmake" >&2
-    echo "       $ndk_home/android-ndk-*/build/cmake/android.toolchain.cmake" >&2
+    echo "error: NDK directory exists ($ndk_home) but is incomplete: missing build/cmake/android.toolchain.cmake" >&2
+    echo "       reinstall via sdkmanager \"ndk;<version>\" or replace with a complete NDK" >&2
     exit 1
 fi
 command -v cmake >/dev/null || { echo "error: cmake not on PATH" >&2; exit 1; }
@@ -155,7 +207,7 @@ build_abi() {
         cmake_args+=("-DSHIELD_PRIVATE_PEPPER_FP_BYTES=")
     fi
     if [[ -n "${SHIELD_CLANG_BIN:-}" ]]; then
-        cmake_args+=("-DSHIELD_CLANG_BIN=$SHIELD_CLANG_BIN")
+        cmake_args+=("-DSHIELD_CLANG_BIN=$(expand_tilde "$SHIELD_CLANG_BIN")")
     fi
     if [[ -n "${SHIELD_OLLVM_FLAGS:-}" ]]; then
         cmake_args+=("-DSHIELD_OLLVM_FLAGS=$SHIELD_OLLVM_FLAGS")

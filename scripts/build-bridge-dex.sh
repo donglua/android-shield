@@ -30,9 +30,47 @@
 #            would run, without building.
 set -euo pipefail
 
+expand_tilde() {
+    local p="$1"
+    case "$p" in
+        "~")
+            printf '%s\n' "$HOME"
+            ;;
+        "~/"*)
+            printf '%s\n' "$HOME/${p#\~/}"
+            ;;
+        "~"*)
+            local rest="${p#\~}"
+            local user="${rest%%/*}"
+            local tail=""
+            if [[ "$rest" == */* ]]; then
+                tail="/${rest#*/}"
+            fi
+            local user_home=""
+            if command -v getent >/dev/null 2>&1; then
+                user_home="$(getent passwd "$user" 2>/dev/null | cut -d: -f6 || true)"
+            fi
+            if [[ -z "$user_home" ]] && command -v dscl >/dev/null 2>&1; then
+                user_home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '/^NFSHomeDirectory:/{sub(/^NFSHomeDirectory:[[:space:]]*/, ""); print; exit}' || true)"
+            fi
+            if [[ -z "$user_home" ]] && command -v python3 >/dev/null 2>&1; then
+                user_home="$(python3 -c 'import os,sys; u=sys.argv[1]; e=os.path.expanduser("~"+u); print("" if e=="~"+u else e)' "$user" 2>/dev/null || true)"
+            fi
+            if [[ -n "$user_home" ]]; then
+                printf '%s\n' "${user_home%/}$tail"
+            else
+                printf '%s\n' "$p"
+            fi
+            ;;
+        *)
+            printf '%s\n' "$p"
+            ;;
+    esac
+}
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 api="${SHIELD_ANDROID_API:-24}"
-out_dir="${SHIELD_OUT_DIR:-$repo_root/dist/bridge}"
+out_dir="$(expand_tilde "${SHIELD_OUT_DIR:-$repo_root/dist/bridge}")"
 src_dir="$repo_root/runtime-bridge/src/main/java"
 debug_logs="${SHIELD_DEBUG_LOGS:-0}"
 check_only=0
@@ -44,18 +82,28 @@ elif [[ $# -gt 0 ]]; then
 fi
 
 sdk_root=""
+sdk_raw=""
 sdk_source=""
 for var in ANDROID_SDK_ROOT ANDROID_HOME ANDROID_SDK; do
     value="${!var:-}"
     if [[ -n "$value" ]]; then
-        sdk_root="$value"
+        sdk_raw="$value"
+        sdk_root="$(expand_tilde "$value")"
         sdk_source="$var"
         break
     fi
 done
+if [[ -n "$sdk_root" && ! -d "$sdk_root" ]]; then
+    echo "error: SDK directory does not exist: $sdk_root (from $sdk_source='$sdk_raw')" >&2
+    echo "       check $sdk_source and use an unquoted absolute path, e.g.:" >&2
+    echo "       export ANDROID_SDK_ROOT=\$HOME/Android/Sdk" >&2
+    exit 1
+fi
 [[ -n "$sdk_root" ]] && echo "note: SDK root from $sdk_source: $sdk_root"
-android_jar="${ANDROID_JAR:-}"
-if [[ -n "$android_jar" ]]; then
+android_jar_raw="${ANDROID_JAR:-}"
+android_jar=""
+if [[ -n "$android_jar_raw" ]]; then
+    android_jar="$(expand_tilde "$android_jar_raw")"
     echo "note: android.jar from ANDROID_JAR: $android_jar"
 elif [[ -n "$sdk_root" ]]; then
     # Auto-select from installed platforms: exact API preferred,
@@ -97,15 +145,22 @@ elif [[ -n "$sdk_root" ]]; then
     fi
 fi
 if [[ -z "$android_jar" || ! -f "$android_jar" ]]; then
-    echo "error: android.jar not found; searched:" >&2
-    echo "       ANDROID_JAR, and platforms/android-*/android.jar under" >&2
-    echo "       ANDROID_SDK_ROOT, ANDROID_HOME, ANDROID_SDK" >&2
-    echo "       install a platform, e.g.:" >&2
-    echo "       sdkmanager \"platforms;android-$api\"" >&2
+    if [[ -n "$android_jar_raw" ]]; then
+        echo "error: ANDROID_JAR path does not exist: $android_jar (from ANDROID_JAR='$android_jar_raw')" >&2
+    elif [[ -n "$sdk_root" ]]; then
+        echo "error: SDK directory exists ($sdk_root) but is incomplete: missing platforms/android-*/android.jar" >&2
+    else
+        echo "error: android.jar not found; searched ANDROID_JAR and ANDROID_SDK_ROOT/ANDROID_HOME/ANDROID_SDK" >&2
+    fi
+    echo "       install a platform, e.g.: sdkmanager \"platforms;android-$api\"" >&2
     exit 1
 fi
 
-d8_bin="${D8_BIN:-}"
+d8_raw="${D8_BIN:-}"
+d8_bin=""
+if [[ -n "$d8_raw" ]]; then
+    d8_bin="$(expand_tilde "$d8_raw")"
+fi
 if [[ -z "$d8_bin" && -n "$sdk_root" ]]; then
     # Newest build-tools version wins (lexicographic on x.y.z dirs).
     for candidate in "$sdk_root"/build-tools/*/d8; do
@@ -113,9 +168,18 @@ if [[ -z "$d8_bin" && -n "$sdk_root" ]]; then
     done
 fi
 if [[ -z "$d8_bin" || ! -x "$d8_bin" ]]; then
-    echo "error: d8 not found; searched:" >&2
-    echo "       D8_BIN, and build-tools/*/d8 under" >&2
-    echo "       ANDROID_SDK_ROOT, ANDROID_HOME, ANDROID_SDK" >&2
+    if [[ -n "$d8_raw" ]]; then
+        if [[ -e "$d8_bin" ]]; then
+            echo "error: d8 exists ($d8_bin) but is not executable (from D8_BIN='$d8_raw')" >&2
+        else
+            echo "error: D8_BIN path does not exist: $d8_bin (from D8_BIN='$d8_raw')" >&2
+        fi
+    elif [[ -n "$sdk_root" ]]; then
+        echo "error: SDK directory exists ($sdk_root) but is incomplete: missing build-tools/*/d8" >&2
+    else
+        echo "error: d8 not found; searched D8_BIN and ANDROID_SDK_ROOT/ANDROID_HOME/ANDROID_SDK" >&2
+    fi
+    echo "       install build-tools, e.g.: sdkmanager \"build-tools;34.0.0\"" >&2
     exit 1
 fi
 command -v javac >/dev/null || { echo "error: javac not on PATH (JDK required)" >&2; exit 1; }
