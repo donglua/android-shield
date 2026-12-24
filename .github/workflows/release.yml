@@ -77,6 +77,9 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Run shield-gui unit tests
+        run: cargo test --locked -p shield-gui --target aarch64-apple-darwin
+
       - name: Build shield-gui (release)
         run: cargo build --release --locked -p shield-gui --target aarch64-apple-darwin
 

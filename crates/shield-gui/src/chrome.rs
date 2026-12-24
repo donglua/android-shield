@@ -262,11 +262,12 @@ pub fn sidebar(app: &App, cx: &mut Context<App>) -> Div {
                 .child("运行环境: Rust + C++17")
                 .child(bridge_status)
                 .child(native_status)
-                .child(
-                    div()
-                        .pt(px(4.))
-                        .text_color(rgb(theme::muted()))
-                        .child("⌘1/2/3 切页 · ⌘E 规则 · ⌘R 加固"),
-                ),
+                .child(div().pt(px(4.)).text_color(rgb(theme::muted())).child(
+                    if cfg!(target_os = "macos") {
+                        "⌘1/2/3 切页 · ⌘E 规则 · ⌘R 加固"
+                    } else {
+                        "Ctrl+1/2/3 切页 · Ctrl+E 规则 · Ctrl+R 加固"
+                    },
+                )),
         )
 }
