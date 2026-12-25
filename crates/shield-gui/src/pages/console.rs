@@ -435,18 +435,22 @@ fn profile_row(app: &App, cx: &mut Context<App>) -> Div {
                         },
                     ),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&app.ks_env_input).disabled(locked)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&app.key_env_input).disabled(locked)),
-                ),
+                .when(app.secret_ready, |d| {
+                    d.child(badge("口令已就绪（系统钥匙串）", green(), inset()))
+                        .child(
+                            compact_pill(
+                                "clear-profile-secret",
+                                "清除已存口令",
+                                ButtonVariant::Outlined,
+                                locked,
+                            )
+                            .when(!locked, |d| {
+                                d.on_click(cx.listener(|app, _, window, cx| {
+                                    app.clear_profile_secret(window, cx)
+                                }))
+                            }),
+                        )
+                }),
         )
         .when(app.profile_status.is_some(), |d| {
             d.child(
@@ -627,12 +631,169 @@ fn signing_body(app: &App, cx: &mut Context<App>) -> Div {
                         .min_w_0()
                         .child(Input::new(&app.ks_pass_input).disabled(locked)),
                 )
+                .when(!app.key_pass_same_as_ks, |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&app.key_pass_input).disabled(locked)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(14.))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&app.key_pass_input).disabled(locked)),
-                ),
+                        .id("toggle-same-key-pass")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .child(toggle(app.key_pass_same_as_ks, locked))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(text()))
+                                .child("私钥口令与密钥库相同"),
+                        )
+                        .when(!locked, |d| {
+                            d.on_click(cx.listener(|app, _, window, cx| {
+                                app.toggle_key_pass_same_as_ks(window, cx)
+                            }))
+                        }),
+                )
+                .when(app.secret_store_supported(), |d| {
+                    d.child(
+                        div()
+                            .id("toggle-remember-secret")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .child(toggle(app.remember_secret, locked))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(text()))
+                                    .child("记住口令到系统钥匙串"),
+                            )
+                            .when(!locked, |d| {
+                                d.on_click(
+                                    cx.listener(|app, _, _, cx| app.toggle_remember_secret(cx)),
+                                )
+                            }),
+                    )
+                })
+                .when(!app.secret_store_supported(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(muted()))
+                            .child("当前平台不支持系统钥匙串，口令仅本次会话有效"),
+                    )
+                })
+                .when(app.secret_ready, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(muted()))
+                            .child("已保存到系统钥匙串（留空则直接复用）"),
+                    )
+                }),
+        )
+        .when(app.secret_error.is_some(), |d| {
+            d.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(yellow()))
+                    .child(app.secret_error.clone().unwrap_or_default()),
+            )
+        })
+        .when(
+            {
+                let has_legacy = app
+                    .settings
+                    .active_profile()
+                    .map(|p| p.has_legacy_env() && !p.keychain_saved)
+                    .unwrap_or(false);
+                has_legacy || app.signing_advanced_open
+            },
+            |d| {
+                let has_legacy = app
+                    .settings
+                    .active_profile()
+                    .map(|p| p.has_legacy_env() && !p.keychain_saved)
+                    .unwrap_or(false);
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .pt(px(2.))
+                        .child(
+                            compact_pill(
+                                "toggle-signing-advanced",
+                                if app.signing_advanced_open {
+                                    "收起 高级 / 兼容"
+                                } else {
+                                    "高级 / 兼容"
+                                },
+                                ButtonVariant::Outlined,
+                                false,
+                            )
+                            .on_click(cx.listener(|app, _, _, cx| app.toggle_signing_advanced(cx))),
+                        )
+                        .when(has_legacy && !app.migration_dismissed, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(yellow()))
+                                            .child("此档案使用旧版环境变量口令。建议一键迁移到系统钥匙串，之后双击应用即可直接使用。若迁移提示读不到口令（双击打开读不到环境变量），在上方手输口令后再点迁移，或勾选记住口令后保存档案。"),
+                                    )
+                                    .child(
+                                        compact_pill(
+                                            "migrate-to-keychain",
+                                            "迁移到钥匙串",
+                                            ButtonVariant::Tonal,
+                                            locked,
+                                        )
+                                        .when(!locked, |d| {
+                                            d.on_click(cx.listener(|app, _, window, cx| {
+                                                app.migrate_profile_to_keychain(window, cx)
+                                            }))
+                                        }),
+                                    )
+                                    .child(
+                                        compact_pill(
+                                            "dismiss-migration",
+                                            "暂不迁移",
+                                            ButtonVariant::Outlined,
+                                            locked,
+                                        )
+                                        .when(!locked, |d| {
+                                            d.on_click(cx.listener(|app, _, _, cx| {
+                                                app.dismiss_migration(cx)
+                                            }))
+                                        }),
+                                    ),
+                            )
+                        }),
+                )
+            },
         )
         .when(
             app.alias_status.is_some() || !app.aliases.is_empty(),

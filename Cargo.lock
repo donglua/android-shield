@@ -6371,6 +6371,7 @@ version = "0.2.0"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
+ "security-framework",
  "shield-apk",
  "shield-dex",
  "shield-runner",

@@ -9,9 +9,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// 签名档案：只存路径、alias 与口令环境变量名，绝不存口令。
-#[derive(Clone, Debug, Default, PartialEq)]
+/// 签名档案：只存元数据（路径、alias、稳定 ID、钥匙串标记与兼容环境变量名），绝不存口令明文。
+#[derive(Clone, Debug, PartialEq)]
 pub struct SigningProfile {
+    /// 稳定档案 ID（作为系统钥匙串 account 前缀，重命名档案时不丢失绑定）。
+    pub id: Option<String>,
     pub name: String,
     /// 0 密钥库（JKS/PKCS#12） 1 PEM 证书+私钥。
     pub mode: usize,
@@ -20,10 +22,50 @@ pub struct SigningProfile {
     pub pem_cert: Option<PathBuf>,
     pub pem_key: Option<PathBuf>,
     pub output_dir: Option<PathBuf>,
-    /// 密钥库口令环境变量名（仅名字，值不落盘；与 CLI `env:VAR` 同口径）。
+    /// 是否已将口令写入系统钥匙串（仅布尔标记，绝不含密文或明文）。
+    pub keychain_saved: bool,
+    /// 私钥口令是否与密钥库口令相同（默认 true，简化为单口令交互）。
+    pub key_pass_same_as_ks: bool,
+    /// 旧版兼容：密钥库口令环境变量名（仅名字，值不落盘）。
     pub ks_pass_env: Option<String>,
-    /// 私钥口令环境变量名（仅名字）。
+    /// 旧版兼容：私钥口令环境变量名（仅名字）。
     pub key_pass_env: Option<String>,
+}
+
+impl Default for SigningProfile {
+    fn default() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            mode: 0,
+            keystore: None,
+            alias: String::new(),
+            pem_cert: None,
+            pem_key: None,
+            output_dir: None,
+            keychain_saved: false,
+            key_pass_same_as_ks: true,
+            ks_pass_env: None,
+            key_pass_env: None,
+        }
+    }
+}
+
+/// 生成不依赖外部 UUID crate 的稳定档案 ID。
+pub fn generate_profile_id(seed_name: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    seed_name.hash(&mut hasher);
+    nanos.hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    let digest = hasher.finish();
+    format!("p-{digest:016x}")
 }
 
 impl SigningProfile {
@@ -44,6 +86,25 @@ impl SigningProfile {
             }
         }
         missing
+    }
+
+    /// 返回稳定 ID；若缺失则按档案名就地生成。
+    pub fn ensure_id(&mut self) -> &str {
+        if self
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            self.id = Some(generate_profile_id(&self.name));
+        }
+        self.id.as_deref().unwrap_or("")
+    }
+
+    /// 旧版兼容：是否存在未迁移的环境变量引用。
+    pub fn has_legacy_env(&self) -> bool {
+        self.ks_pass_env.is_some() || self.key_pass_env.is_some()
     }
 }
 
@@ -239,8 +300,16 @@ impl GuiSettings {
         }
         for profile in &self.signing_profiles {
             out.push_str("\n[[signing_profiles]]\n");
+            if let Some(id) = profile.id.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("id = {}\n", toml_string(id)));
+            }
             out.push_str(&format!("name = {}\n", toml_string(&profile.name)));
             out.push_str(&format!("mode = {}\n", profile.mode.min(1)));
+            out.push_str(&format!("keychain_saved = {}\n", profile.keychain_saved));
+            out.push_str(&format!(
+                "key_pass_same_as_ks = {}\n",
+                profile.key_pass_same_as_ks
+            ));
             if !profile.alias.is_empty() {
                 out.push_str(&format!("alias = {}\n", toml_string(&profile.alias)));
             }
@@ -287,8 +356,20 @@ impl GuiSettings {
         }
     }
 
-    /// 新增或更新档案（同名覆盖）并设为当前选中。
-    pub fn upsert_profile(&mut self, profile: SigningProfile) {
+    /// 新增或更新档案（同名覆盖，保留既有稳定 id）并设为当前选中。
+    pub fn upsert_profile(&mut self, mut profile: SigningProfile) {
+        if profile.id.is_none() {
+            if let Some(existing_id) = self
+                .signing_profiles
+                .iter()
+                .find(|p| p.name == profile.name)
+                .and_then(|p| p.id.clone())
+            {
+                profile.id = Some(existing_id);
+            } else {
+                profile.ensure_id();
+            }
+        }
         match self
             .signing_profiles
             .iter_mut()
@@ -331,6 +412,8 @@ impl GuiSettings {
                     {
                         return Err(format!("签名档案重名: {}", done.name));
                     }
+                    let mut done = done;
+                    done.ensure_id();
                     settings.signing_profiles.push(done);
                 }
                 Ok(())
@@ -361,7 +444,21 @@ impl GuiSettings {
             let bad = || format!("第 {} 行 {key} 值非法: {value}", index + 1);
             if let Some(profile) = profile.as_mut() {
                 match key {
+                    "id" => {
+                        let parsed = parse_toml_string(value).ok_or_else(bad)?;
+                        profile.id = if parsed.trim().is_empty() {
+                            None
+                        } else {
+                            Some(parsed.trim().to_string())
+                        };
+                    }
                     "name" => profile.name = parse_toml_string(value).ok_or_else(bad)?,
+                    "keychain_saved" => {
+                        profile.keychain_saved = bool_value(value).ok_or_else(bad)?
+                    }
+                    "key_pass_same_as_ks" => {
+                        profile.key_pass_same_as_ks = bool_value(value).ok_or_else(bad)?
+                    }
                     "mode" => {
                         profile.mode = value
                             .parse::<usize>()
@@ -519,6 +616,7 @@ mod tests {
             native_lib_dir: None,
             auto_r8_mapping: true,
             signing_profiles: vec![SigningProfile {
+                id: Some("p-test-release".into()),
                 name: "release".into(),
                 mode: 0,
                 keystore: Some(PathBuf::from("/tmp/keys/release.jks")),
@@ -526,6 +624,8 @@ mod tests {
                 pem_cert: None,
                 pem_key: None,
                 output_dir: Some(PathBuf::from("/tmp/out")),
+                keychain_saved: true,
+                key_pass_same_as_ks: false,
                 ks_pass_env: Some("SHIELD_KS_PASS".into()),
                 key_pass_env: None,
             }],
@@ -563,20 +663,46 @@ mod tests {
 
     #[test]
     fn no_password_fields_in_serialized_form() {
-        // 档案可存路径/alias/环境变量名，但口令本身永不落盘。
+        // 档案只存元数据与布尔标记，口令明文永不落盘。
         let mut settings = GuiSettings::default();
         settings.upsert_profile(SigningProfile {
+            id: Some("p-release".into()),
             name: "release".into(),
             keystore: Some(PathBuf::from("/tmp/release.jks")),
             alias: "app".into(),
-            ks_pass_env: Some("SHIELD_KS_PASS".into()),
+            keychain_saved: true,
+            key_pass_same_as_ks: true,
             ..SigningProfile::default()
         });
         let text = settings.to_toml().to_lowercase();
         for forbidden in ["password", "passwd", "pass:", "secret"] {
             assert!(!text.contains(forbidden), "{forbidden} in {text}");
         }
-        assert!(text.contains("ks_pass_env"));
+        assert!(text.contains("keychain_saved = true"));
+        assert!(text.contains("key_pass_same_as_ks = true"));
+    }
+
+    #[test]
+    fn legacy_toml_loads_with_generated_id_and_defaults() {
+        let legacy = "\
+[[signing_profiles]]
+name = \"legacy\"
+mode = 0
+keystore = \"/tmp/legacy.jks\"
+alias = \"app\"
+ks_pass_env = \"LEGACY_KS_PASS\"
+";
+        let parsed = GuiSettings::parse_toml(legacy).unwrap();
+        let profile = &parsed.signing_profiles[0];
+        assert_eq!(profile.name, "legacy");
+        assert!(profile.id.as_deref().unwrap().starts_with("p-"));
+        assert!(!profile.keychain_saved);
+        assert!(profile.key_pass_same_as_ks);
+        assert_eq!(profile.ks_pass_env.as_deref(), Some("LEGACY_KS_PASS"));
+        assert!(profile.has_legacy_env());
+        // 往返后稳定 id 保持不变。
+        let reparsed = GuiSettings::parse_toml(&parsed.to_toml()).unwrap();
+        assert_eq!(reparsed.signing_profiles[0].id, profile.id);
     }
 
     #[test]

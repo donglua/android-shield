@@ -21,6 +21,8 @@ pub struct CliCommandInput {
     pub pem_key: Option<PathBuf>,
     pub ks_pass_env: Option<String>,
     pub key_pass_env: Option<String>,
+    /// 当未设置旧版 `key_pass_env` 且使用独立私钥口令时，输出固定占位符 `env:SHIELD_KEY_PASS`。
+    pub separate_key_pass: bool,
     pub bridge_dex: Option<PathBuf>,
     pub native_lib_dir: Option<PathBuf>,
     pub effective: Config,
@@ -116,6 +118,8 @@ pub fn build_cli_command(input: &CliCommandInput) -> String {
         push_opt(&mut parts, "--ks-pass", &format!("env:{ks_env}"));
         if let Some(key_env) = &input.key_pass_env {
             push_opt(&mut parts, "--key-pass", &format!("env:{key_env}"));
+        } else if input.separate_key_pass {
+            push_opt(&mut parts, "--key-pass", "env:SHIELD_KEY_PASS");
         }
     }
     if let Some(bridge) = &input.bridge_dex {
@@ -189,6 +193,15 @@ mod tests {
         });
         assert!(cmd.contains("--ks-pass env:SHIELD_KS_PASS"));
         assert!(!cmd.contains("--key-pass"));
+
+        let sep = build_cli_command(&CliCommandInput {
+            input_apk: Some(PathBuf::from("/tmp/a.apk")),
+            keystore: Some(PathBuf::from("/keys/a.jks")),
+            separate_key_pass: true,
+            ..CliCommandInput::default()
+        });
+        assert!(sep.contains("--ks-pass env:SHIELD_KS_PASS"));
+        assert!(sep.contains("--key-pass env:SHIELD_KEY_PASS"));
     }
 
     #[test]

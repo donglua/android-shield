@@ -1,7 +1,7 @@
 //! GUI 核心状态机（严格 8 态）、配置覆盖追踪、日志列表与后台任务调度。
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -18,6 +18,7 @@ use crate::backend::{
     self, ApkSummary, CheckSnapshot, InspectReportView, ProbeSource, RuntimeProbeStatus,
 };
 use crate::cli_cmd::{build_cli_command, CliCommandInput};
+use crate::secret_store::{self, SecretBuf, SecretError, SecretSlot, SecretStore};
 use crate::settings::{self, GuiSettings, SigningProfile};
 
 const MAX_LOGS: usize = 2000;
@@ -180,6 +181,9 @@ pub struct App {
     pub pem_key: Option<PathBuf>,
     pub aliases: Vec<String>,
     pub alias_status: Option<String>,
+    /// 后台枚举出唯一别名时待填入输入框的值：`InputState::set_value`
+    /// 需要 `&mut Window`，后台结果回调没有，延到下一次 render 应用。
+    pub pending_alias: Option<String>,
     pub alias_input: Entity<InputState>,
     pub ks_pass_input: Entity<InputState>,
     pub key_pass_input: Entity<InputState>,
@@ -190,6 +194,22 @@ pub struct App {
     pub key_env_input: Entity<InputState>,
     pub output_dir: Option<PathBuf>,
     pub profile_status: Option<String>,
+    /// 跨平台口令存储抽象（默认 macOS 传统钥匙串 / 非 macOS 降级占位；单测可注入 Mock）。
+    pub secret_store: Arc<dyn SecretStore>,
+    /// 当前编辑档案的稳定 ID（用于拼接钥匙串 account）。
+    pub active_profile_id: Option<String>,
+    /// 「记住口令到系统钥匙串」默认勾选。
+    pub remember_secret: bool,
+    /// 「私钥口令与密钥库相同」默认勾选，隐藏独立私钥口令框。
+    pub key_pass_same_as_ks: bool,
+    /// 「高级 / 兼容」折叠区是否展开（默认折叠）。
+    pub signing_advanced_open: bool,
+    /// 当前会话是否暂不迁移旧版环境变量档案。
+    pub migration_dismissed: bool,
+    /// 缓存的钥匙串就绪标记（避免渲染期反复访问系统钥匙串）。
+    pub secret_ready: bool,
+    /// 最近一次钥匙串或口令校验错误（用于表单内联标红）。
+    pub secret_error: Option<String>,
     pub run_state: RunState,
     pub current_step: Option<usize>,
     pub logs: Vec<LogEntry>,
@@ -435,13 +455,157 @@ pub fn detect_package_drift(package: Option<&str>, config: &Config) -> Option<St
     }
 }
 
-/// 退出作用域时自动清零口令字节，确保未执行的闭包丢弃路径也不会残留明文。
-struct SecretBuf(Vec<u8>);
+pub const fn default_remember_secret() -> bool {
+    true
+}
 
-impl Drop for SecretBuf {
-    fn drop(&mut self) {
-        backend::secure_zero(&mut self.0);
+pub const fn default_key_pass_same_as_ks() -> bool {
+    true
+}
+
+/// 按底层错误文本尽可能准确地区分口令错误、文件缺失与格式损坏，不伪造细粒度。
+pub fn classify_keystore_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("no such file")
+        || lower.contains("not found")
+        || raw.contains("无法读取")
+    {
+        format!("密钥库文件不存在或无法读取: {raw}")
+    } else if lower.contains("password")
+        || lower.contains("mac")
+        || lower.contains("decrypt")
+        || lower.contains("tampered")
+        || lower.contains("integrity")
+        || raw.contains("口令")
+    {
+        "密钥库口令错误或文件已损坏".into()
+    } else if lower.contains("alias") {
+        format!("未找到指定的私钥别名: {raw}")
+    } else {
+        format!("密钥库解析失败: {raw}")
     }
+}
+
+/// 口令解析优先级：手输掩码框 > 系统钥匙串 > （兼容）环境变量。
+pub fn resolve_secret_bytes(
+    manual: &[u8],
+    keychain: Option<SecretBuf>,
+    env_name: Option<&str>,
+) -> SecretBuf {
+    if !manual.is_empty() {
+        return SecretBuf::new(manual.to_vec());
+    }
+    if let Some(buf) = keychain {
+        if !buf.is_empty() {
+            return buf;
+        }
+    }
+    if let Some(name) = env_name {
+        if let Some(val) = std::env::var_os(name) {
+            return SecretBuf::new(val.to_string_lossy().as_bytes().to_vec());
+        }
+    }
+    SecretBuf::new(Vec::new())
+}
+
+/// 幂等删除档案在系统钥匙串中保存的两个口令槽位。
+pub fn delete_profile_secrets(store: &dyn SecretStore, profile_id: &str) -> Result<(), String> {
+    let ks = SecretSlot::KeystorePass.account(profile_id);
+    let key = SecretSlot::KeyPass.account(profile_id);
+    store
+        .delete(&ks)
+        .map_err(|e| format!("清理密钥库口令失败: {e}"))?;
+    store
+        .delete(&key)
+        .map_err(|e| format!("清理私钥口令失败: {e}"))?;
+    Ok(())
+}
+
+/// 分类钥匙串读取结果：条目不存在是正常未保存（无提示）；
+/// 平台不支持是已知降级（无提示）；后端错误（授权被拒、钥匙串锁定等）
+/// 必须显式告知用户，禁止静默回退到环境变量让用户误以为口令已就绪。
+pub fn classify_secret_read(
+    result: Result<Option<SecretBuf>, SecretError>,
+) -> (Option<SecretBuf>, Option<String>) {
+    match result {
+        Ok(buf) => (buf, None),
+        Err(SecretError::Unsupported(_)) => (None, None),
+        Err(err) => (
+            None,
+            Some(format!(
+                "读取系统钥匙串口令失败（可能授权被拒或钥匙串未解锁）: {err}。请重新输入口令，或在钥匙串访问中允许本应用读取后重试"
+            )),
+        ),
+    }
+}
+
+/// 保存档案时若取消勾选「记住口令」，删除钥匙串中既有双槽条目，
+/// 使取消动作真实生效而非只改界面状态。返回是否执行了删除。
+pub fn clear_saved_secret_if_unremembered(
+    store: &dyn SecretStore,
+    profile_id: &str,
+    remember: bool,
+) -> Result<bool, String> {
+    if remember {
+        return Ok(false);
+    }
+    delete_profile_secrets(store, profile_id)?;
+    Ok(true)
+}
+
+/// 将旧版环境变量档案迁移到系统钥匙串：
+/// 先校验口令能解锁密钥库，成功后才写钥匙串、置 `keychain_saved = true`
+/// 并清空 `ks_pass_env`/`key_pass_env`；失败时原字段原样保留。
+pub fn migrate_profile_secret<F>(
+    profile: &mut SigningProfile,
+    ks_pass: &mut [u8],
+    key_pass: &mut [u8],
+    store: &dyn SecretStore,
+    verify: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut [u8], &mut [u8]) -> Result<(), String>,
+{
+    if ks_pass.is_empty() {
+        backend::secure_zero(key_pass);
+        return Err(
+            "未读到旧版环境变量口令（双击打开应用时读不到终端环境变量，属正常）。请在上方手输密钥库口令（私钥口令不同时一并输入）后再点迁移，或勾选「记住口令到系统钥匙串」后保存档案"
+                .into(),
+        );
+    }
+    // 校验前复制一份供校验函数内部清零，避免影响后续写入钥匙串。
+    let mut verify_ks = SecretBuf::new(ks_pass.to_vec());
+    let mut verify_key = SecretBuf::new(key_pass.to_vec());
+    let verified = verify(&mut verify_ks.0, &mut verify_key.0);
+    drop(verify_ks);
+    drop(verify_key);
+    if let Err(err) = verified {
+        backend::secure_zero(ks_pass);
+        backend::secure_zero(key_pass);
+        return Err(format!(
+            "口令校验失败，未修改原档案: {}。若口令来自旧版环境变量且已失效，请手输正确口令后重试迁移",
+            classify_keystore_error(&err)
+        ));
+    }
+    let profile_id = profile.ensure_id().to_string();
+    let write_res = (|| -> Result<(), String> {
+        store
+            .set(&SecretSlot::KeystorePass.account(&profile_id), ks_pass)
+            .map_err(|e| e.to_string())?;
+        if !profile.key_pass_same_as_ks && !key_pass.is_empty() {
+            store
+                .set(&SecretSlot::KeyPass.account(&profile_id), key_pass)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    backend::secure_zero(ks_pass);
+    backend::secure_zero(key_pass);
+    write_res?;
+    profile.keychain_saved = true;
+    profile.ks_pass_env = None;
+    profile.key_pass_env = None;
+    Ok(())
 }
 
 pub fn resolve_run_err_outcome(prev: RunState, message: &str) -> (RunState, bool) {
@@ -482,12 +646,12 @@ impl App {
         // 口令框恒掩码：不启用 mask_toggle 显隐开关，无回掩码窗口。
         let ks_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("密钥库口令（仅会话内存）")
+                .placeholder("输入密钥库口令")
                 .masked(true)
         });
         let key_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("私钥口令（空=同密钥库）")
+                .placeholder("输入私钥口令（可选）")
                 .masked(true)
         });
         let profile_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("档案名"));
@@ -648,6 +812,7 @@ impl App {
             pem_key: init_profile.as_ref().and_then(|p| p.pem_key.clone()),
             aliases: Vec::new(),
             alias_status: None,
+            pending_alias: None,
             alias_input,
             ks_pass_input,
             key_pass_input,
@@ -656,6 +821,17 @@ impl App {
             key_env_input,
             output_dir: init_profile.as_ref().and_then(|p| p.output_dir.clone()),
             profile_status,
+            secret_store: secret_store::default_secret_store(),
+            active_profile_id: init_profile.as_ref().and_then(|p| p.id.clone()),
+            remember_secret: default_remember_secret(),
+            key_pass_same_as_ks: init_profile
+                .as_ref()
+                .map(|p| p.key_pass_same_as_ks)
+                .unwrap_or_else(default_key_pass_same_as_ks),
+            signing_advanced_open: false,
+            migration_dismissed: false,
+            secret_ready: false,
+            secret_error: None,
             run_state: RunState::Empty,
             current_step: None,
             logs,
@@ -705,6 +881,7 @@ impl App {
             runtime_probe_gen: 0,
             _subscriptions: subscriptions,
         };
+        app.refresh_secret_ready();
         app.refresh_runtime_probe(cx);
         app
     }
@@ -1124,13 +1301,23 @@ impl App {
                     self.aliases = aliases;
                     self.alias_status = Some("密钥库中没有私钥条目".into());
                 }
+                Ok(aliases) if aliases.len() == 1 => {
+                    let only = aliases[0].clone();
+                    self.pending_alias = Some(only.clone());
+                    self.alias_status = Some(format!("已自动选中唯一私钥别名: {only}"));
+                    self.secret_error = None;
+                    self.aliases = aliases;
+                }
                 Ok(aliases) => {
-                    self.alias_status = Some(format!("{} 个私钥别名，点击填入", aliases.len()));
+                    self.alias_status = Some(format!("{} 个私钥别名，请选择一个", aliases.len()));
+                    self.secret_error = None;
                     self.aliases = aliases;
                 }
                 Err(e) => {
                     self.aliases.clear();
-                    self.alias_status = Some(format!("枚举失败: {e}"));
+                    let friendly = classify_keystore_error(&e);
+                    self.secret_error = Some(friendly.clone());
+                    self.alias_status = Some(friendly);
                 }
             },
             BgResult::Diagnostics(d) => {
@@ -1319,6 +1506,14 @@ impl App {
         .detach();
     }
 
+    /// render 时应用后台枚举出的唯一别名（此处才有 `&mut Window`）。
+    pub fn apply_pending_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(alias) = self.pending_alias.take() {
+            self.alias_input
+                .update(cx, |state, cx| state.set_value(alias, window, cx));
+        }
+    }
+
     pub fn apply_profile(
         &mut self,
         profile: &SigningProfile,
@@ -1360,19 +1555,200 @@ impl App {
                 cx,
             )
         });
+        // 切换档案时强制清空两处口令输入框，杜绝旧档案口令残留或误用。
+        self.clear_password_inputs(window, cx);
+        self.active_profile_id = profile.id.clone();
+        self.key_pass_same_as_ks = profile.key_pass_same_as_ks;
+        self.migration_dismissed = false;
+        self.secret_error = None;
+        self.refresh_secret_ready();
         let missing = profile.missing_paths();
-        self.profile_status = if missing.is_empty() {
-            Some(format!(
-                "已选择签名档案: {}（口令不落盘，运行时输入或 env:VAR）",
-                profile.name
-            ))
-        } else {
+        self.profile_status = if !missing.is_empty() {
             Some(format!(
                 "档案 {} 路径失效: {}，重新选择后点保存档案",
                 profile.name,
                 missing.join("、")
             ))
+        } else if self.secret_ready {
+            Some(format!("已选择签名档案: {}（口令已就绪）", profile.name))
+        } else if profile.has_legacy_env() {
+            Some(format!("已选择旧版签名档案: {}（建议迁移到系统钥匙串）", profile.name))
+        } else {
+            Some(format!("已选择签名档案: {}", profile.name))
         };
+    }
+
+    /// 当前平台是否有真实系统钥匙串（非 macOS 降级为仅会话内存）。
+    pub fn secret_store_supported(&self) -> bool {
+        self.secret_store.is_supported()
+    }
+
+    pub fn refresh_secret_ready(&mut self) {
+        let Some(id) = self.active_profile_id.clone() else {
+            self.secret_ready = false;
+            return;
+        };
+        let (buf, read_error) = classify_secret_read(
+            self.secret_store
+                .get(&SecretSlot::KeystorePass.account(&id)),
+        );
+        self.secret_ready = buf.map(|b| !b.is_empty()).unwrap_or(false);
+        if let Some(note) = read_error {
+            // 档案声称已存口令却读不出来（授权被拒等）必须明示，
+            // 不能只把就绪徽标悄悄熄掉。
+            self.secret_error = Some(note);
+        }
+    }
+
+    pub fn clear_password_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ks_pass_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.key_pass_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    pub fn toggle_remember_secret(&mut self, cx: &mut Context<Self>) {
+        if self.is_form_locked() {
+            return;
+        }
+        self.remember_secret = !self.remember_secret;
+        cx.notify();
+    }
+
+    pub fn toggle_key_pass_same_as_ks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_form_locked() {
+            return;
+        }
+        self.key_pass_same_as_ks = !self.key_pass_same_as_ks;
+        if self.key_pass_same_as_ks {
+            self.key_pass_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_signing_advanced(&mut self, cx: &mut Context<Self>) {
+        self.signing_advanced_open = !self.signing_advanced_open;
+        cx.notify();
+    }
+
+    pub fn dismiss_migration(&mut self, cx: &mut Context<Self>) {
+        self.migration_dismissed = true;
+        cx.notify();
+    }
+
+    pub fn clear_profile_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_form_locked() {
+            return;
+        }
+        let Some(profile_id) = self.active_profile_id.clone() else {
+            return;
+        };
+        if let Err(e) = delete_profile_secrets(self.secret_store.as_ref(), &profile_id) {
+            self.secret_error = Some(e.clone());
+            self.profile_status = Some(e);
+            cx.notify();
+            return;
+        }
+        self.clear_password_inputs(window, cx);
+        self.secret_ready = false;
+        self.secret_error = None;
+        if let Some(active_name) = self.settings.active_signing_profile.clone() {
+            if let Some(profile) = self
+                .settings
+                .signing_profiles
+                .iter_mut()
+                .find(|p| p.name == active_name)
+            {
+                profile.keychain_saved = false;
+                let _ = self.settings.save();
+                self.settings_draft.signing_profiles = self.settings.signing_profiles.clone();
+            }
+        }
+        self.profile_status = Some("已清除该档案在系统钥匙串中的口令".into());
+        cx.notify();
+    }
+
+    pub fn migrate_profile_to_keychain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_form_locked() {
+            return;
+        }
+        let Some(active_name) = self.settings.active_signing_profile.clone() else {
+            return;
+        };
+        let Some(mut profile) = self
+            .settings
+            .signing_profiles
+            .iter()
+            .find(|p| p.name == active_name)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(keystore) = profile.keystore.clone().or_else(|| self.keystore.clone()) else {
+            self.secret_error = Some("密钥库文件不存在，请先重新选择密钥库".into());
+            self.profile_status = self.secret_error.clone();
+            cx.notify();
+            return;
+        };
+        let (mut ks_pass, ks_read_error) = self.resolve_pass_slot(
+            SecretSlot::KeystorePass,
+            &self.ks_pass_input,
+            &self.ks_env_input,
+            cx,
+        );
+        let (mut key_pass, key_read_error) = if profile.key_pass_same_as_ks {
+            (SecretBuf::new(Vec::new()), None)
+        } else {
+            self.resolve_pass_slot(
+                SecretSlot::KeyPass,
+                &self.key_pass_input,
+                &self.key_env_input,
+                cx,
+            )
+        };
+        if let Some(note) = ks_read_error.or(key_read_error) {
+            self.secret_error = Some(note);
+        }
+        let alias = profile.alias.clone();
+        let res = migrate_profile_secret(
+            &mut profile,
+            &mut ks_pass.0,
+            &mut key_pass.0,
+            self.secret_store.as_ref(),
+            |v_ks, v_key| backend::load_signing(&keystore, v_ks, v_key, &alias).map(|_| ()),
+        );
+        match res {
+            Ok(()) => {
+                self.active_profile_id = profile.id.clone();
+                self.settings.upsert_profile(profile);
+                match self.settings.save() {
+                    Ok(_) => {
+                        self.settings_draft.signing_profiles =
+                            self.settings.signing_profiles.clone();
+                        self.settings_draft.active_signing_profile =
+                            self.settings.active_signing_profile.clone();
+                        self.ks_env_input
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        self.key_env_input
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        self.clear_password_inputs(window, cx);
+                        self.secret_ready = true;
+                        self.secret_error = None;
+                        self.migration_dismissed = false;
+                        self.profile_status = Some("已迁移到系统钥匙串，旧版环境变量已移除".into());
+                    }
+                    Err(e) => {
+                        self.profile_status = Some(format!("钥匙串已写入，但保存档案失败: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.secret_error = Some(e.clone());
+                self.profile_status = Some(e);
+            }
+        }
+        cx.notify();
     }
 
     pub fn select_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1394,15 +1770,15 @@ impl App {
         cx.notify();
     }
 
-    /// 控制台当次签名配置保存回档案（同名更新，改名即新档案；
-    /// 口令永不写入，只存环境变量名）。
+    /// 控制台当次签名配置保存回档案（同名更新，改名即新档案）。
+    /// 若勾选「记住口令到系统钥匙串」且输入了新口令，先校验口令可解锁密钥库再写入钥匙串。
     pub fn save_profile(&mut self, cx: &mut Context<Self>) {
         if self.is_form_locked() {
             return;
         }
         let name = self.profile_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.profile_status = Some("先填档案名再保存".into());
+            self.profile_status = Some("请先填写档案名".into());
             cx.notify();
             return;
         }
@@ -1417,7 +1793,15 @@ impl App {
             cx.notify();
             return;
         }
-        let profile = SigningProfile {
+        let existing_id = self
+            .settings
+            .signing_profiles
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.id.clone())
+            .or_else(|| self.active_profile_id.clone());
+        let mut profile = SigningProfile {
+            id: existing_id,
             name: name.clone(),
             mode: self.sign_mode,
             keystore: self.keystore.clone(),
@@ -1425,18 +1809,104 @@ impl App {
             pem_cert: self.pem_cert.clone(),
             pem_key: self.pem_key.clone(),
             output_dir: self.output_dir.clone(),
+            keychain_saved: self.secret_ready,
+            key_pass_same_as_ks: self.key_pass_same_as_ks,
             ks_pass_env,
             key_pass_env,
         };
+        let profile_id = profile.ensure_id().to_string();
+
+        // 保存时如果输入了口令且勾选了记住到钥匙串，先校验再写入。
+        let typed_ks = SecretBuf::new(self.ks_pass_input.read(cx).value().as_bytes().to_vec());
+        let typed_key = if self.key_pass_same_as_ks {
+            SecretBuf::new(Vec::new())
+        } else {
+            SecretBuf::new(self.key_pass_input.read(cx).value().as_bytes().to_vec())
+        };
+        let mut keychain_note = String::new();
+        if self.remember_secret && self.sign_mode == 0 && !typed_ks.is_empty() {
+            if let Some(ks_path) = profile.keystore.as_deref() {
+                let mut v_ks = SecretBuf::new(typed_ks.0.clone());
+                let mut v_key = SecretBuf::new(typed_key.0.clone());
+                let verify_res =
+                    backend::list_keystore_aliases(ks_path, &mut v_ks.0, &mut v_key.0);
+                if let Err(err) = verify_res {
+                    let friendly = classify_keystore_error(&err);
+                    self.secret_error = Some(friendly.clone());
+                    self.profile_status = Some(format!("未保存口令：{friendly}"));
+                    cx.notify();
+                    return;
+                }
+            }
+            match self
+                .secret_store
+                .set(&SecretSlot::KeystorePass.account(&profile_id), typed_ks.as_slice())
+            {
+                Ok(()) => {
+                    let mut key_write_error = None;
+                    if !self.key_pass_same_as_ks && !typed_key.is_empty() {
+                        if let Err(e) = self.secret_store.set(
+                            &SecretSlot::KeyPass.account(&profile_id),
+                            typed_key.as_slice(),
+                        ) {
+                            key_write_error = Some(e.to_string());
+                        }
+                    }
+                    profile.keychain_saved = true;
+                    profile.ks_pass_env = None;
+                    profile.key_pass_env = None;
+                    self.secret_ready = true;
+                    match key_write_error {
+                        Some(e) => {
+                            // 库口令已存、私钥口令没存：明示部分成功，不假装全好。
+                            self.secret_error = Some(format!("私钥口令写入钥匙串失败: {e}"));
+                            keychain_note =
+                                format!("（库口令已保存，私钥口令写入失败: {e}，请重试保存）");
+                        }
+                        None => {
+                            self.secret_error = None;
+                            keychain_note = "（口令已保存到系统钥匙串）".into();
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.secret_error = Some(e.to_string());
+                    keychain_note = format!("（未能写入系统钥匙串: {e}，本次仅会话内存有效）");
+                }
+            }
+        }
+        if !self.remember_secret {
+            // 取消勾选「记住口令」保存 = 删除钥匙串既有条目，口令只留会话内存。
+            let had_saved = profile.keychain_saved || self.secret_ready;
+            match clear_saved_secret_if_unremembered(
+                self.secret_store.as_ref(),
+                &profile_id,
+                self.remember_secret,
+            ) {
+                Ok(_) => {
+                    profile.keychain_saved = false;
+                    self.secret_ready = false;
+                    if had_saved {
+                        keychain_note = "（已删除系统钥匙串中保存的口令）".into();
+                    }
+                }
+                Err(e) => {
+                    self.secret_error = Some(e.clone());
+                    keychain_note = format!("（删除钥匙串口令失败，条目可能仍在: {e}）");
+                }
+            }
+        }
+        drop(typed_ks);
+        drop(typed_key);
+
+        self.active_profile_id = Some(profile_id);
         self.settings.upsert_profile(profile);
         match self.settings.save() {
             Ok(_) => {
                 self.settings_draft.signing_profiles = self.settings.signing_profiles.clone();
                 self.settings_draft.active_signing_profile =
                     self.settings.active_signing_profile.clone();
-                self.profile_status = Some(format!(
-                    "已保存签名档案: {name}（口令不落盘，下次启动自动带出）"
-                ));
+                self.profile_status = Some(format!("已保存签名档案: {name}{keychain_note}"));
             }
             Err(e) => self.profile_status = Some(format!("签名档案保存失败: {e}")),
         }
@@ -1462,6 +1932,14 @@ impl App {
         ] {
             input.update(cx, |state, cx| state.set_value("", window, cx));
         }
+        // 新建档案强制清空两处口令框，避免旧档案口令泄露。
+        self.clear_password_inputs(window, cx);
+        self.active_profile_id = None;
+        self.remember_secret = default_remember_secret();
+        self.key_pass_same_as_ks = default_key_pass_same_as_ks();
+        self.secret_ready = false;
+        self.secret_error = None;
+        self.migration_dismissed = false;
         self.profile_status = Some("新建档案：填好签名配置与档案名后点保存档案".into());
         cx.notify();
     }
@@ -1471,10 +1949,20 @@ impl App {
             return;
         }
         let name = self.profile_name_input.read(cx).value().trim().to_string();
+        let target_id = self
+            .settings
+            .signing_profiles
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.id.clone());
         if name.is_empty() || !self.settings.remove_profile(&name) {
             self.profile_status = Some("没有可删除的同名档案".into());
             cx.notify();
             return;
+        }
+        self.clear_password_inputs(window, cx);
+        if let Some(id) = target_id {
+            let _ = delete_profile_secrets(self.secret_store.as_ref(), &id);
         }
         match self.settings.save() {
             Ok(_) => {
@@ -1485,7 +1973,7 @@ impl App {
                     Some(profile) => self.apply_profile(&profile, window, cx),
                     None => self.new_profile(window, cx),
                 }
-                self.profile_status = Some(format!("已删除签名档案: {name}"));
+                self.profile_status = Some(format!("已删除签名档案及关联钥匙串口令: {name}"));
             }
             Err(e) => self.profile_status = Some(format!("签名档案删除保存失败: {e}")),
         }
@@ -1519,24 +2007,31 @@ impl App {
         .detach();
     }
 
-    /// 口令解析：输入框优先；为空时按档案环境变量名读取（env:VAR，
-    /// 与 CLI 同口径）。只返回字节，不记录来源值。
-    fn resolve_pass(
+    /// 口令解析：手输 > 系统钥匙串 > （兼容）环境变量。
+    /// 第二个返回值是钥匙串读取错误提示（授权被拒等）：即使随后回退
+    /// 环境变量成功，调用方也必须把它显式呈现，不静默吞掉。
+    /// 只返回字节与提示文案，不记录来源值。
+    fn resolve_pass_slot(
         &self,
+        slot: SecretSlot,
         input: &Entity<InputState>,
         env_input: &Entity<InputState>,
         cx: &Context<Self>,
-    ) -> Vec<u8> {
-        let typed = input.read(cx).value().as_bytes().to_vec();
-        if !typed.is_empty() {
-            return typed;
-        }
-        match settings::normalize_env_name(&env_input.read(cx).value()) {
-            Some(name) => std::env::var_os(&name)
-                .map(|v| v.to_string_lossy().as_bytes().to_vec())
-                .unwrap_or_default(),
-            None => Vec::new(),
-        }
+    ) -> (SecretBuf, Option<String>) {
+        let manual = SecretBuf::new(input.read(cx).value().as_bytes().to_vec());
+        let (keychain, read_error) = if manual.is_empty() {
+            match self.active_profile_id.as_deref() {
+                Some(id) => classify_secret_read(self.secret_store.get(&slot.account(id))),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let env_name = settings::normalize_env_name(&env_input.read(cx).value());
+        (
+            resolve_secret_bytes(manual.as_slice(), keychain, env_name.as_deref()),
+            read_error,
+        )
     }
 
     /// 导入 APK（选择器与拖放共用）：文件信息、摘要解析与自动关联 mapping 走后台。
@@ -1753,13 +2248,29 @@ impl App {
             cx.notify();
             return;
         };
-        let ks_pass = SecretBuf(self.resolve_pass(&self.ks_pass_input, &self.ks_env_input, cx));
-        let key_pass = SecretBuf(self.resolve_pass(&self.key_pass_input, &self.key_env_input, cx));
-        if ks_pass.0.is_empty() {
+        let (ks_pass, ks_read_error) = self.resolve_pass_slot(
+            SecretSlot::KeystorePass,
+            &self.ks_pass_input,
+            &self.ks_env_input,
+            cx,
+        );
+        let (key_pass, key_read_error) = if self.key_pass_same_as_ks {
+            (SecretBuf::new(Vec::new()), None)
+        } else {
+            self.resolve_pass_slot(
+                SecretSlot::KeyPass,
+                &self.key_pass_input,
+                &self.key_env_input,
+                cx,
+            )
+        };
+        if let Some(note) = ks_read_error.or(key_read_error) {
+            self.secret_error = Some(note);
+        }
+        if ks_pass.is_empty() {
             drop(key_pass);
             drop(ks_pass);
-            self.alias_status =
-                Some("先输入密钥库口令（或填口令环境变量 env:VAR）再列出别名".into());
+            self.alias_status = Some("请先输入密钥库口令".into());
             cx.notify();
             return;
         }
@@ -1898,6 +2409,7 @@ impl App {
             pem_key: self.pem_key.clone(),
             ks_pass_env: settings::normalize_env_name(&self.ks_env_input.read(cx).value()),
             key_pass_env: settings::normalize_env_name(&self.key_env_input.read(cx).value()),
+            separate_key_pass: !self.key_pass_same_as_ks,
             bridge_dex,
             native_lib_dir,
             effective: self.working_config.clone(),
@@ -1912,8 +2424,11 @@ impl App {
     pub fn copy_cli_command(&mut self, cx: &mut Context<Self>) {
         let cmd = self.build_cli_command_text(cx);
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-        self.log(false, "已复制等价 CLI 命令（不含口令）".into());
-        self.show_toast("已复制 CLI 命令", cx);
+        self.log(
+            false,
+            "已复制等价 CLI 命令（不含口令；运行前请在终端设置 SHIELD_KS_PASS 等环境变量）".into(),
+        );
+        self.show_toast("已复制 CLI 命令（需在终端设置 SHIELD_KS_PASS）", cx);
     }
 
     pub fn inspect_import_apk(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -2185,21 +2700,36 @@ impl App {
         let pem_key = self.pem_key.clone();
         let sign_mode = self.sign_mode;
         let alias = self.alias_input.read(cx).value().trim().to_string();
-        let ks_pass = SecretBuf(self.resolve_pass(&self.ks_pass_input, &self.ks_env_input, cx));
-        let key_pass = SecretBuf(self.resolve_pass(&self.key_pass_input, &self.key_env_input, cx));
+        let (ks_pass, ks_read_error) = self.resolve_pass_slot(
+            SecretSlot::KeystorePass,
+            &self.ks_pass_input,
+            &self.ks_env_input,
+            cx,
+        );
+        let (key_pass, key_read_error) = if sign_mode == 0 && self.key_pass_same_as_ks {
+            (SecretBuf::new(Vec::new()), None)
+        } else {
+            self.resolve_pass_slot(
+                SecretSlot::KeyPass,
+                &self.key_pass_input,
+                &self.key_env_input,
+                cx,
+            )
+        };
+        let read_error = ks_read_error.or(key_read_error);
+        if let Some(note) = &read_error {
+            self.secret_error = Some(note.clone());
+        }
         // 口令只进会话内存：取走后立即清空输入框，不落盘、不进日志。
-        self.ks_pass_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.key_pass_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        if sign_mode == 0 && ks_pass.0.is_empty() {
+        self.clear_password_inputs(window, cx);
+        if sign_mode == 0 && ks_pass.is_empty() {
             drop(key_pass);
             drop(ks_pass);
             self.run_state = RunState::Ready;
-            self.log(
-                true,
-                "密钥库口令为空（输入口令或填环境变量 env:VAR）".into(),
-            );
+            // 钥匙串读取失败是空口令的根因时，提示它而非泛泛的「请输入」。
+            let msg = read_error.unwrap_or_else(|| "请输入密钥库口令".to_string());
+            self.secret_error = Some(msg.clone());
+            self.log(true, msg);
             cx.notify();
             return;
         }
@@ -2439,9 +2969,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_rule_to_config, detect_package_drift, override_notes_between, plan_yaml_write,
-        remove_rule_from_config, resolve_run_err_outcome, validate_annotation_name,
-        validate_rule_pattern, RuleKind, RunState, YamlWriteTarget,
+        add_rule_to_config, classify_secret_read, clear_saved_secret_if_unremembered,
+        default_key_pass_same_as_ks, default_remember_secret, delete_profile_secrets,
+        detect_package_drift, migrate_profile_secret, override_notes_between, plan_yaml_write,
+        remove_rule_from_config, resolve_run_err_outcome, resolve_secret_bytes, secret_store,
+        validate_annotation_name, validate_rule_pattern, RuleKind, RunState, SecretBuf,
+        SecretError, SecretSlot, SecretStore, SigningProfile, YamlWriteTarget,
     };
     use shield_dex::rules::MethodPattern;
     use shield_runner::config::{AbiFilter, Config, OptimizeLevel, Scope};
@@ -2622,5 +3155,160 @@ mod tests {
         );
         assert_eq!(plan_yaml_write(None, false), YamlWriteTarget::SaveAs);
         assert_eq!(plan_yaml_write(None, true), YamlWriteTarget::SaveAs);
+    }
+
+    #[test]
+    fn defaults_remember_secret_and_same_key_pass_are_checked() {
+        assert!(default_remember_secret());
+        assert!(default_key_pass_same_as_ks());
+        let profile = SigningProfile::default();
+        assert!(profile.key_pass_same_as_ks);
+        assert!(!profile.keychain_saved);
+    }
+
+    #[test]
+    fn migrate_profile_secret_clears_env_on_ok_and_preserves_on_err() {
+        let store = secret_store::MemorySecretStore::new();
+        let mut legacy = SigningProfile {
+            id: None,
+            name: "release".into(),
+            ks_pass_env: Some("LEGACY_KS".into()),
+            key_pass_env: Some("LEGACY_KEY".into()),
+            key_pass_same_as_ks: true,
+            ..SigningProfile::default()
+        };
+        let mut bad_ks = b"wrong".to_vec();
+        let mut bad_key = Vec::new();
+        let err = migrate_profile_secret(&mut legacy, &mut bad_ks, &mut bad_key, &store, |_, _| {
+            Err("incorrect password".into())
+        });
+        assert!(err.is_err());
+        assert_eq!(legacy.ks_pass_env.as_deref(), Some("LEGACY_KS"));
+        assert_eq!(legacy.key_pass_env.as_deref(), Some("LEGACY_KEY"));
+        assert!(!legacy.keychain_saved);
+        assert!(bad_ks.iter().all(|b| *b == 0));
+
+        let mut good_ks = b"right".to_vec();
+        let mut good_key = Vec::new();
+        migrate_profile_secret(&mut legacy, &mut good_ks, &mut good_key, &store, |_, _| Ok(()))
+            .unwrap();
+        assert!(legacy.keychain_saved);
+        assert!(legacy.ks_pass_env.is_none());
+        assert!(legacy.key_pass_env.is_none());
+        let id = legacy.id.clone().unwrap();
+        assert_eq!(
+            store
+                .get(&SecretSlot::KeystorePass.account(&id))
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"right"
+        );
+        delete_profile_secrets(&store, &id).unwrap();
+        assert!(store.get(&SecretSlot::KeystorePass.account(&id)).unwrap().is_none());
+        assert!(good_ks.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn resolve_secret_priority_manual_over_keychain_over_env() {
+        let kc = Some(SecretBuf::new(b"from-keychain".to_vec()));
+        assert_eq!(
+            resolve_secret_bytes(b"manual", kc, None).as_slice(),
+            b"manual"
+        );
+        let kc2 = Some(SecretBuf::new(b"from-keychain".to_vec()));
+        assert_eq!(
+            resolve_secret_bytes(b"", kc2, None).as_slice(),
+            b"from-keychain"
+        );
+    }
+
+    #[test]
+    fn classify_secret_read_surfaces_backend_error_only() {
+        // 条目不存在：正常未保存，不提示。
+        let (buf, note) = classify_secret_read(Ok(None));
+        assert!(buf.is_none());
+        assert!(note.is_none());
+        // 平台不支持：已知降级，不提示。
+        let (buf, note) =
+            classify_secret_read(Err(SecretError::Unsupported("no keychain".into())));
+        assert!(buf.is_none());
+        assert!(note.is_none());
+        // 授权被拒等后端错误：必须显式提示，禁止静默回退。
+        let (buf, note) =
+            classify_secret_read(Err(SecretError::Backend("errSecAuthFailed".into())));
+        assert!(buf.is_none());
+        let note = note.expect("backend read error must be surfaced");
+        assert!(note.contains("读取系统钥匙串口令失败"));
+        assert!(note.contains("errSecAuthFailed"));
+        // 正常读到：原样返回，无提示。
+        let (buf, note) = classify_secret_read(Ok(Some(SecretBuf::new(b"pw".to_vec()))));
+        assert_eq!(buf.unwrap().as_slice(), b"pw");
+        assert!(note.is_none());
+    }
+
+    #[test]
+    fn unremembered_save_deletes_both_secret_slots() {
+        let store = secret_store::MemorySecretStore::new();
+        store
+            .set(&SecretSlot::KeystorePass.account("p1"), b"ks")
+            .unwrap();
+        store
+            .set(&SecretSlot::KeyPass.account("p1"), b"key")
+            .unwrap();
+        // 仍勾选记住：不动既有条目。
+        assert!(!clear_saved_secret_if_unremembered(&store, "p1", true).unwrap());
+        assert!(store.get(&SecretSlot::KeystorePass.account("p1")).unwrap().is_some());
+        // 取消勾选保存：双槽都删。
+        assert!(clear_saved_secret_if_unremembered(&store, "p1", false).unwrap());
+        assert!(store.get(&SecretSlot::KeystorePass.account("p1")).unwrap().is_none());
+        assert!(store.get(&SecretSlot::KeyPass.account("p1")).unwrap().is_none());
+        // 无条目时重复取消仍幂等成功。
+        assert!(clear_saved_secret_if_unremembered(&store, "p1", false).unwrap());
+    }
+
+    #[test]
+    fn migrate_empty_password_guides_manual_entry() {
+        let store = secret_store::MemorySecretStore::new();
+        let mut legacy = SigningProfile {
+            name: "release".into(),
+            ks_pass_env: Some("LEGACY_KS".into()),
+            ..SigningProfile::default()
+        };
+        let mut empty_ks: Vec<u8> = Vec::new();
+        let mut empty_key: Vec<u8> = Vec::new();
+        let err = migrate_profile_secret(
+            &mut legacy,
+            &mut empty_ks,
+            &mut empty_key,
+            &store,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("双击打开应用时读不到"));
+        assert!(err.contains("手输密钥库口令"));
+        // 失败保留旧字段，不静默删除。
+        assert_eq!(legacy.ks_pass_env.as_deref(), Some("LEGACY_KS"));
+        assert!(!legacy.keychain_saved);
+    }
+
+    #[test]
+    fn migrate_keychain_write_failure_preserves_legacy_env() {
+        let store = secret_store::MemorySecretStore::new();
+        store.set_next_write_error(Some(SecretError::Backend("keychain locked".into())));
+        let mut legacy = SigningProfile {
+            name: "release".into(),
+            ks_pass_env: Some("LEGACY_KS".into()),
+            ..SigningProfile::default()
+        };
+        let mut ks = b"right".to_vec();
+        let mut key: Vec<u8> = Vec::new();
+        let err =
+            migrate_profile_secret(&mut legacy, &mut ks, &mut key, &store, |_, _| Ok(()))
+                .unwrap_err();
+        assert!(err.contains("keychain locked"));
+        assert_eq!(legacy.ks_pass_env.as_deref(), Some("LEGACY_KS"));
+        assert!(!legacy.keychain_saved);
+        assert!(ks.iter().all(|b| *b == 0));
     }
 }
