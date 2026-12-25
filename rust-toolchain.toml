@@ -1,0 +1,5 @@
+[toolchain]
+# 钉版 1.101.0：release profile 的 trim-paths 需 Cargo >= 1.101，
+# 旧版解析 manifest 直接报错；钉版让 CI 与本地使用同一编译器，
+# 升级时改这一行。CI 未用 rustfmt/clippy，故不声明 components。
+channel = "1.101.0"
