@@ -464,25 +464,58 @@ pub const fn default_key_pass_same_as_ks() -> bool {
 }
 
 /// 按底层错误文本尽可能准确地区分口令错误、文件缺失与格式损坏，不伪造细粒度。
-pub fn classify_keystore_error(raw: &str) -> String {
+/// keystore 加载错误的分类：把文件缺失、store 口令错误、key 口令
+/// 解密失败、无私钥条目、别名问题与格式不受支持区分开，避免笼统
+/// 报「加载失败」。匹配子串取自 shield-apk 两个解析器的实际错误
+/// 文案（JKS 完整性校验 / PKCS#12 MAC 校验 / 条目解密），由单元
+/// 测试锁定；注意顺序：别名未找到的文案同样含 "private key"，
+/// 必须先于「无私钥条目」判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeystoreErrorKind {
+    FileUnreadable,
+    WrongStorePassword,
+    KeyDecryptFailed,
+    AliasNotFound,
+    AliasRequired,
+    NoPrivateKeyEntry,
+    UnsupportedFormat,
+}
+
+pub fn classify_keystore_error_kind(raw: &str) -> KeystoreErrorKind {
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("no such file")
-        || lower.contains("not found")
-        || raw.contains("无法读取")
+    if lower.contains("no such file") || lower.contains("not found") || raw.contains("无法读取") {
+        KeystoreErrorKind::FileUnreadable
+    } else if lower.contains("with the requested alias") {
+        KeystoreErrorKind::AliasNotFound
+    } else if lower.contains("an alias is required") {
+        KeystoreErrorKind::AliasRequired
+    } else if lower.contains("integrity check failed") || lower.contains("mac verification failed")
     {
-        format!("密钥库文件不存在或无法读取: {raw}")
-    } else if lower.contains("password")
-        || lower.contains("mac")
-        || lower.contains("decrypt")
-        || lower.contains("tampered")
-        || lower.contains("integrity")
-        || raw.contains("口令")
-    {
-        "密钥库口令错误或文件已损坏".into()
-    } else if lower.contains("alias") {
-        format!("未找到指定的私钥别名: {raw}")
+        KeystoreErrorKind::WrongStorePassword
+    } else if lower.contains("decryption failed") {
+        KeystoreErrorKind::KeyDecryptFailed
+    } else if lower.contains("contains no private key") || lower.contains("no key bag") {
+        KeystoreErrorKind::NoPrivateKeyEntry
     } else {
-        format!("密钥库解析失败: {raw}")
+        KeystoreErrorKind::UnsupportedFormat
+    }
+}
+
+pub fn classify_keystore_error(raw: &str) -> String {
+    match classify_keystore_error_kind(raw) {
+        KeystoreErrorKind::FileUnreadable => format!("密钥库文件不存在或无法读取: {raw}"),
+        KeystoreErrorKind::WrongStorePassword => {
+            "store 口令错误（或文件已损坏）：请核对 store 口令后重试".into()
+        }
+        KeystoreErrorKind::KeyDecryptFailed => {
+            "私钥解密失败：key 口令错误或条目已损坏（store 口令已通过校验）".into()
+        }
+        KeystoreErrorKind::AliasNotFound => format!("未找到指定的私钥别名: {raw}"),
+        KeystoreErrorKind::AliasRequired => "密钥库中有多个私钥条目，请先点选一个别名".into(),
+        KeystoreErrorKind::NoPrivateKeyEntry => "该密钥库中没有私钥条目，无法用于签名".into(),
+        KeystoreErrorKind::UnsupportedFormat => {
+            format!("密钥库格式不受支持或文件已损坏（仅支持 JKS v2 与 PKCS#12）: {raw}")
+        }
     }
 }
 
@@ -2979,8 +3012,8 @@ mod tests {
         add_rule_to_config, classify_secret_read, clear_saved_secret_if_unremembered,
         default_key_pass_same_as_ks, default_remember_secret, delete_profile_secrets,
         detect_package_drift, migrate_profile_secret, override_notes_between, plan_yaml_write,
-        remove_rule_from_config, resolve_alias_selection, resolve_run_err_outcome,
-        resolve_secret_bytes, secret_store,
+        classify_keystore_error, classify_keystore_error_kind, remove_rule_from_config,
+        resolve_alias_selection, resolve_run_err_outcome, resolve_secret_bytes, secret_store,
         validate_annotation_name, validate_rule_pattern, RuleKind, RunState, SecretBuf,
         SecretError, SecretSlot, SecretStore, SigningProfile, YamlWriteTarget,
     };
@@ -3238,6 +3271,57 @@ mod tests {
         );
         assert_eq!(resolve_alias_selection(&names(&["a", "b"]), Some("gone")), None);
         assert_eq!(resolve_alias_selection(&names(&["a", "b"]), None), None);
+    }
+
+    #[test]
+    fn keystore_error_kinds_distinguish_password_format_and_entries() {
+        use super::KeystoreErrorKind::*;
+        let kind = classify_keystore_error_kind;
+        // 以下错误串为 shield-apk 两个解析器的实际文案（含实测捕获）。
+        // store 口令错误：JKS 完整性校验 / PKCS#12 MAC 校验失败。
+        assert_eq!(
+            kind("bad keystore: JKS integrity check failed: wrong store password (or the file is corrupted)"),
+            WrongStorePassword
+        );
+        assert_eq!(
+            kind("bad keystore: PKCS#12 MAC verification failed (wrong store password or corrupted file)"),
+            WrongStorePassword
+        );
+        // key 口令错误：store 已通过、私钥条目解密失败。
+        assert_eq!(
+            kind("bad keystore: JKS private key decryption failed (wrong key password or corrupted entry)"),
+            KeyDecryptFailed
+        );
+        assert_eq!(
+            kind("bad keystore: PKCS#12 private key decryption failed (wrong key password or corrupted entry)"),
+            KeyDecryptFailed
+        );
+        // 格式不支持 / 文件损坏：不得被误报成口令错误（旧实现按
+        // 子串 "mac" 匹配会把 malformed MacData 误判为口令问题）。
+        assert_eq!(kind("bad keystore: malformed PKCS#12 container"), UnsupportedFormat);
+        assert_eq!(kind("bad keystore: malformed MacData"), UnsupportedFormat);
+        assert_eq!(kind("bad keystore: bad JKS magic (not a JKS keystore)"), UnsupportedFormat);
+        assert_eq!(kind("bad keystore: only JKS version 2 is supported"), UnsupportedFormat);
+        // 无私钥条目与别名问题各自成类；别名未找到的文案含
+        // "private key"，必须先于无条目判定命中。
+        assert_eq!(kind("bad keystore: JKS contains no private key entry"), NoPrivateKeyEntry);
+        assert_eq!(
+            kind("bad keystore: no JKS private key entry with the requested alias"),
+            AliasNotFound
+        );
+        assert_eq!(
+            kind("bad keystore: PKCS#12 contains multiple private key bags; an alias is required"),
+            AliasRequired
+        );
+        // 文件缺失保持原有分类。
+        assert_eq!(kind("无法读取 /tmp/x.jks: No such file or directory (os error 2)"), FileUnreadable);
+        // 三类核心提示文案互不相同，用户能一眼区分。
+        let wrong_pw = classify_keystore_error("bad keystore: PKCS#12 MAC verification failed");
+        let bad_fmt = classify_keystore_error("bad keystore: malformed PKCS#12 container");
+        let no_entry = classify_keystore_error("bad keystore: JKS contains no private key entry");
+        assert!(wrong_pw.contains("store 口令错误"));
+        assert!(bad_fmt.contains("格式不受支持"));
+        assert!(no_entry.contains("没有私钥条目"));
     }
 
     #[test]
