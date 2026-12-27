@@ -181,10 +181,10 @@ pub struct App {
     pub pem_key: Option<PathBuf>,
     pub aliases: Vec<String>,
     pub alias_status: Option<String>,
-    /// 后台枚举出唯一别名时待填入输入框的值：`InputState::set_value`
-    /// 需要 `&mut Window`，后台结果回调没有，延到下一次 render 应用。
-    pub pending_alias: Option<String>,
-    pub alias_input: Entity<InputState>,
+    /// 当前选中的私钥别名：只能从枚举结果中点选，或带出已存档案的
+    /// 别名，不再手敲输入。`None` 表示未选择；签名加载时空别名由
+    /// 加载层在单条目时自动选中、多条目时报错。
+    pub selected_alias: Option<String>,
     pub ks_pass_input: Entity<InputState>,
     pub key_pass_input: Entity<InputState>,
     /// 签名档案名（控制台内管理：选择/新建/改名/删除/保存）。
@@ -486,6 +486,21 @@ pub fn classify_keystore_error(raw: &str) -> String {
     }
 }
 
+/// 枚举结果与既有选择合并：空列表无可选；唯一别名自动选中；
+/// 多别名时既有选择仍在列表中则保留，否则清空等待点选。
+pub fn resolve_alias_selection(
+    aliases: &[String],
+    current: Option<&str>,
+) -> Option<String> {
+    match aliases {
+        [] => None,
+        [only] => Some(only.clone()),
+        _ => current
+            .filter(|selected| aliases.iter().any(|alias| alias == selected))
+            .map(str::to_string),
+    }
+}
+
 /// 口令解析优先级：手输掩码框 > 系统钥匙串 > （兼容）环境变量。
 pub fn resolve_secret_bytes(
     manual: &[u8],
@@ -641,8 +656,6 @@ fn summarize_protect_report(report: &ProtectReport, strict_verify: bool) -> Stri
 impl App {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let alias_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("别名（单条目可留空）"));
         // 口令框恒掩码：不启用 mask_toggle 显隐开关，无回掩码窗口。
         let ks_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -765,9 +778,6 @@ impl App {
                 push_init_log(true, msg.clone());
                 profile_status = Some(msg);
             }
-            alias_input.update(cx, |state, cx| {
-                state.set_value(profile.alias.clone(), window, cx)
-            });
             profile_name_input.update(cx, |state, cx| {
                 state.set_value(profile.name.clone(), window, cx)
             });
@@ -812,8 +822,10 @@ impl App {
             pem_key: init_profile.as_ref().and_then(|p| p.pem_key.clone()),
             aliases: Vec::new(),
             alias_status: None,
-            pending_alias: None,
-            alias_input,
+            selected_alias: init_profile
+                .as_ref()
+                .map(|p| p.alias.clone())
+                .filter(|alias| !alias.is_empty()),
             ks_pass_input,
             key_pass_input,
             profile_name_input,
@@ -1297,20 +1309,19 @@ impl App {
                 self.run_state = RunState::Ready;
             }
             BgResult::Aliases(result) => match result {
-                Ok(aliases) if aliases.is_empty() => {
-                    self.aliases = aliases;
-                    self.alias_status = Some("密钥库中没有私钥条目".into());
-                }
-                Ok(aliases) if aliases.len() == 1 => {
-                    let only = aliases[0].clone();
-                    self.pending_alias = Some(only.clone());
-                    self.alias_status = Some(format!("已自动选中唯一私钥别名: {only}"));
-                    self.secret_error = None;
-                    self.aliases = aliases;
-                }
                 Ok(aliases) => {
-                    self.alias_status = Some(format!("{} 个私钥别名，请选择一个", aliases.len()));
                     self.secret_error = None;
+                    self.selected_alias =
+                        resolve_alias_selection(&aliases, self.selected_alias.as_deref());
+                    self.alias_status = Some(if aliases.is_empty() {
+                        "密钥库中没有私钥条目".into()
+                    } else if aliases.len() == 1 {
+                        format!("已自动选中唯一私钥别名: {}", aliases[0])
+                    } else if self.selected_alias.is_some() {
+                        format!("已枚举 {} 个私钥别名", aliases.len())
+                    } else {
+                        format!("{} 个私钥别名，请点选一个", aliases.len())
+                    });
                     self.aliases = aliases;
                 }
                 Err(e) => {
@@ -1506,14 +1517,6 @@ impl App {
         .detach();
     }
 
-    /// render 时应用后台枚举出的唯一别名（此处才有 `&mut Window`）。
-    pub fn apply_pending_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(alias) = self.pending_alias.take() {
-            self.alias_input
-                .update(cx, |state, cx| state.set_value(alias, window, cx));
-        }
-    }
-
     pub fn apply_profile(
         &mut self,
         profile: &SigningProfile,
@@ -1527,9 +1530,11 @@ impl App {
         self.output_dir = profile.output_dir.clone();
         self.aliases.clear();
         self.alias_status = None;
-        self.alias_input.update(cx, |state, cx| {
-            state.set_value(profile.alias.clone(), window, cx)
-        });
+        self.selected_alias = if profile.alias.is_empty() {
+            None
+        } else {
+            Some(profile.alias.clone())
+        };
         self.profile_name_input.update(cx, |state, cx| {
             state.set_value(profile.name.clone(), window, cx)
         });
@@ -1805,7 +1810,7 @@ impl App {
             name: name.clone(),
             mode: self.sign_mode,
             keystore: self.keystore.clone(),
-            alias: self.alias_input.read(cx).value().trim().to_string(),
+            alias: self.selected_alias.clone().unwrap_or_default(),
             pem_cert: self.pem_cert.clone(),
             pem_key: self.pem_key.clone(),
             output_dir: self.output_dir.clone(),
@@ -1924,8 +1929,8 @@ impl App {
         self.output_dir = None;
         self.aliases.clear();
         self.alias_status = None;
+        self.selected_alias = None;
         for input in [
-            &self.alias_input,
             &self.profile_name_input,
             &self.ks_env_input,
             &self.key_env_input,
@@ -2307,7 +2312,9 @@ impl App {
                         }
                         app.keystore = Some(settings::absolutize(&path));
                         app.aliases.clear();
-                        app.alias_status = None;
+                        app.selected_alias = None;
+                        app.alias_status =
+                            Some("已选择密钥库，输入库口令后点「列出别名」选择私钥别名".into());
                         cx.notify();
                     });
                 }
@@ -2404,7 +2411,7 @@ impl App {
             r8_mapping: self.r8_mapping_path.clone(),
             sign_mode: self.sign_mode,
             keystore: self.keystore.clone(),
-            alias: self.alias_input.read(cx).value().trim().to_string(),
+            alias: self.selected_alias.clone().unwrap_or_default(),
             pem_cert: self.pem_cert.clone(),
             pem_key: self.pem_key.clone(),
             ks_pass_env: settings::normalize_env_name(&self.ks_env_input.read(cx).value()),
@@ -2699,7 +2706,7 @@ impl App {
         let pem_cert = self.pem_cert.clone();
         let pem_key = self.pem_key.clone();
         let sign_mode = self.sign_mode;
-        let alias = self.alias_input.read(cx).value().trim().to_string();
+        let alias = self.selected_alias.clone().unwrap_or_default();
         let (ks_pass, ks_read_error) = self.resolve_pass_slot(
             SecretSlot::KeystorePass,
             &self.ks_pass_input,
@@ -2972,7 +2979,8 @@ mod tests {
         add_rule_to_config, classify_secret_read, clear_saved_secret_if_unremembered,
         default_key_pass_same_as_ks, default_remember_secret, delete_profile_secrets,
         detect_package_drift, migrate_profile_secret, override_notes_between, plan_yaml_write,
-        remove_rule_from_config, resolve_run_err_outcome, resolve_secret_bytes, secret_store,
+        remove_rule_from_config, resolve_alias_selection, resolve_run_err_outcome,
+        resolve_secret_bytes, secret_store,
         validate_annotation_name, validate_rule_pattern, RuleKind, RunState, SecretBuf,
         SecretError, SecretSlot, SecretStore, SigningProfile, YamlWriteTarget,
     };
@@ -3207,6 +3215,29 @@ mod tests {
         delete_profile_secrets(&store, &id).unwrap();
         assert!(store.get(&SecretSlot::KeystorePass.account(&id)).unwrap().is_none());
         assert!(good_ks.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn alias_selection_merges_enumeration_with_current_choice() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // 空列表：无可选，别名清空。
+        assert_eq!(resolve_alias_selection(&[], Some("old")), None);
+        // 唯一别名：自动选中，覆盖旧选择。
+        assert_eq!(
+            resolve_alias_selection(&names(&["only"]), Some("old")),
+            Some("only".to_string())
+        );
+        assert_eq!(
+            resolve_alias_selection(&names(&["only"]), None),
+            Some("only".to_string())
+        );
+        // 多别名：旧选择仍在列表中则保留，不在则清空等待点选。
+        assert_eq!(
+            resolve_alias_selection(&names(&["a", "b"]), Some("b")),
+            Some("b".to_string())
+        );
+        assert_eq!(resolve_alias_selection(&names(&["a", "b"]), Some("gone")), None);
+        assert_eq!(resolve_alias_selection(&names(&["a", "b"]), None), None);
     }
 
     #[test]

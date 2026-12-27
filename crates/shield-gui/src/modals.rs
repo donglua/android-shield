@@ -305,9 +305,9 @@ fn confirm_run_modal(app: &App, cx: &mut Context<App>) -> Div {
             .as_ref()
             .map(|p| backend::file_name(p))
             .unwrap_or_else(|| "未选密钥库".into());
-        let alias = app.alias_input.read(cx).value().trim().to_string();
+        let alias = app.selected_alias.clone().unwrap_or_default();
         let alias_desc = if alias.is_empty() {
-            "单条目自动".to_string()
+            "未选择（单条目自动）".to_string()
         } else {
             alias
         };

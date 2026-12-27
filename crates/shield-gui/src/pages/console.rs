@@ -597,6 +597,19 @@ fn signing_body(app: &App, cx: &mut Context<App>) -> Div {
                     .when(!locked, |d| {
                         d.on_click(cx.listener(|app, _, _, cx| app.pick_keystore(cx)))
                     }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&app.ks_pass_input).disabled(locked)),
                 )
                 .child(
                     compact_pill(
@@ -614,32 +627,35 @@ fn signing_body(app: &App, cx: &mut Context<App>) -> Div {
                     }),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(7.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&app.alias_input).disabled(locked)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&app.ks_pass_input).disabled(locked)),
-                )
-                .when(!app.key_pass_same_as_ks, |d| {
-                    d.child(
+        .when(
+            app.alias_status.is_some()
+                || !app.aliases.is_empty()
+                || app.selected_alias.is_some(),
+            |d| d.child(alias_picker(app, cx)),
+        )
+        .when(!app.key_pass_same_as_ks, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .child(Input::new(&app.key_pass_input).disabled(locked)),
                     )
-                }),
-        )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(rgb(muted()))
+                            .child("私钥口令与库口令不同时填写"),
+                    ),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -795,44 +811,86 @@ fn signing_body(app: &App, cx: &mut Context<App>) -> Div {
                 )
             },
         )
-        .when(
-            app.alias_status.is_some() || !app.aliases.is_empty(),
-            |d| {
-                d.child(
+}
+
+/// 别名选择区：枚举结果渲染为可点选列表（选中态品牌蓝填充），
+/// 不再回填文本框。尚未枚举但档案已带出别名时，展示当前别名与
+/// 更换提示；状态文案（枚举进度/无私钥条目/错误分类）同区呈现。
+fn alias_picker(app: &App, cx: &mut Context<App>) -> Div {
+    let locked = app.is_form_locked();
+    let mut area = div().flex().flex_col().gap(px(5.));
+    if let Some(status) = &app.alias_status {
+        area = area.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(muted()))
+                .child(status.clone()),
+        );
+    }
+    if !app.aliases.is_empty() {
+        area = area.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .when(app.alias_status.is_some(), |d| {
-                            d.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(muted()))
-                                    .child(app.alias_status.clone().unwrap_or_default()),
-                            )
-                        })
-                        .children(app.aliases.iter().map(|alias| {
-                            let fill = alias.clone();
-                            compact_pill(
-                                SharedString::from(format!("alias-{alias}")),
-                                alias.clone(),
-                                ButtonVariant::Tonal,
-                                locked,
-                            )
-                            .when(!locked, |d| {
-                                d.on_click(cx.listener(move |app, _, window, cx| {
-                                    app.alias_input.update(cx, |state, cx| {
-                                        state.set_value(fill.clone(), window, cx)
-                                    });
-                                    cx.notify();
-                                }))
-                            })
-                        })),
+                        .text_size(px(12.))
+                        .text_color(rgb(muted()))
+                        .child("私钥别名"),
                 )
-            },
-        )
+                .children(app.aliases.iter().map(|alias| {
+                    let selected = app.selected_alias.as_deref() == Some(alias.as_str());
+                    let fill = alias.clone();
+                    compact_pill(
+                        SharedString::from(format!("alias-{alias}")),
+                        alias.clone(),
+                        if selected {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Tonal
+                        },
+                        locked,
+                    )
+                    .when(!locked, |d| {
+                        d.on_click(cx.listener(move |app, _, _, cx| {
+                            app.selected_alias = Some(fill.clone());
+                            cx.notify();
+                        }))
+                    })
+                })),
+        );
+    } else if let Some(selected) = &app.selected_alias {
+        area = area.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(muted()))
+                        .child("私钥别名"),
+                )
+                .child(compact_pill(
+                    SharedString::from(format!("alias-{selected}")),
+                    selected.clone(),
+                    ButtonVariant::Primary,
+                    true,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(muted()))
+                        .child("来自已存档案；输入库口令后点「列出别名」可更换"),
+                ),
+        );
+    }
+    area
 }
 
 /// YAML / R8 mapping 挂载行（scope 卡内）：使用 `path_field`，展示精确覆盖徽章与写回/放弃按钮。

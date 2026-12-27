@@ -33,7 +33,6 @@ use widgets::WhenExt;
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.apply_pending_alias(window, cx);
         // 设置页预览草稿主题，其余页面用已保存主题；跟随系统读窗口外观。
         let theme_choice = if self.page == Page::Settings {
             self.settings_draft.theme
