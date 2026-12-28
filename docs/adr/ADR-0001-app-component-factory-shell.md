@@ -1,12 +1,19 @@
-# RFC: AppComponentFactory 独立壳 DEX 加密架构
+# ADR-0001: AppComponentFactory 独立壳 DEX 加密架构
 
-- 状态：Phase 1 已实现（双入口独立壳）；真机启动矩阵待验证，后续阶段仍为规划
+- 状态：Accepted（核心决策已落地，部分设计点已演变，见 Consequences）
+- 来源：由 `docs/rfc-app-component-factory-shell.md` 迁移（2026-12-28）；RFC 原文保留在 git 历史中
 - 适用范围：`dex_encrypt` 模块（API 28 及以上独立壳加载，`minSdk` 低于 28 的双轨降级策略）
-- 关联文档：`docs/rules.md`
+- 关联文档：`docs/rules.md`、`docs/architecture.md` §3.6
 
-## 1. 背景与目标
+## Status
 
-### 1.1 问题
+Accepted。核心决策（独立壳 + 全量抽取 + 壳工厂委托）已实现并合入主线，`dexEncrypt` 默认关闭、显式开启。落地实现与 Decision 中若干设计点已有演变，逐项记于 Consequences 的「后续演变」；现行实现口径以 `docs/architecture.md` §3.6 为准。本文技术内容以原 RFC 为准，迁移只做结构重排与状态标注，不改技术结论。
+
+## Context
+
+### 1. 背景与目标
+
+#### 1.1 问题
 
 基于 `ContentProvider` 触发 DEX 解密的方案存在结构性缺陷：
 
@@ -19,7 +26,7 @@
 3. 拆 DEX 剥离不可行：精准拆分启动闭包到独立 Boot DEX 面临索引全量重排、
    方法数上限、反射盲区与跨 `ClassLoader` 包私有访问风险，投入产出比低。
 
-### 1.2 目标
+#### 1.2 目标
 
 - 100% 业务 DEX 加密：原包全部 `classes*.dex` 加密移出根目录，
   仅保留极简独立壳 `classes.dex`，消除启动闭包扫描与 DEX 位置限制。
@@ -30,15 +37,18 @@
   `fail` / `split_apk` / `auto_degrade` 构建期策略。
 - 防假开启与可审计：改写参数、加密统计、降级原因与风险写入 `report.json`。
 
-### 1.3 非目标
+#### 1.3 非目标
 
 - 一期不实现 API 21 到 27 的 `StubApplication` 运行时替换
   （预留 `dual_entry` 配置位供后续按需扩展）。
 - 不替代 VMP 方法虚拟化；两者正交叠加。
 
-## 2. 总体架构与冷启动时序
 
-### 2.1 API 29 及以上（零反射主路径）
+## Decision
+
+### 2. 总体架构与冷启动时序
+
+#### 2.1 API 29 及以上（零反射主路径）
 
 1. 系统从根目录极简 `classes.dex` 加载壳工厂 `StubAppComponentFactory`。
 2. 系统回调 `instantiateClassLoader(cl, aInfo)`。
@@ -49,7 +59,7 @@
 5. 从新 `ClassLoader` 懒加载原包 `AppComponentFactory`
    （如 `androidx.core.app.CoreComponentFactory`），透传全部组件回调。
 
-### 2.2 API 28（最小灰名单合并）
+#### 2.2 API 28（最小灰名单合并）
 
 1. 系统实例化壳工厂后直接回调 `instantiateApplication(cl, className)`
    （API 28 无 `instantiateClassLoader`）。
@@ -60,7 +70,7 @@
 一期单入口模式不改写 `application` 的 `android:name`；真实
 `Application` 在业务 DEX 挂载后由系统直接创建。
 
-## 3. 极简壳 `classes.dex` 约束
+### 3. 极简壳 `classes.dex` 约束
 
 - 零第三方依赖：不引入 AndroidX、Kotlin Stdlib 等，仅依赖 `android.jar`。
 - Java 8 字节码、DEX 035，单文件控制在 50 KB 以内、方法数低于 200。
@@ -81,7 +91,7 @@
 - `Api28DexInjector`：仅 API 28 调用，临时加载器产出 `Element[]` 后
   反射拼接 `pathList` / `dexElements`，不依赖私有 `makeInMemoryDexElements`。
 
-## 4. `AndroidManifest.xml` 改写规则
+### 4. `AndroidManifest.xml` 改写规则
 
 对二进制 AXML 结构化修改，不依赖反编译回编。
 
@@ -105,7 +115,7 @@
 3. `extractNativeLibs` 保持原值；为 `false` 时壳 `.so` 以 `STORED`
    且 16KB 对齐写入。
 
-## 5. 载荷封装格式
+### 5. 载荷封装格式
 
 - 路径默认 `assets/shield_dex.bin`，可配置。
 - 强制 `STORED` 且 4 字节（推荐 4096）对齐，零落盘，支持多进程与
@@ -154,7 +164,7 @@ DexEntry（48 字节，按原 DEX 顺序）：
    与进程同生命周期保活。
 3. 写入壳 DEX、壳 `.so` 与载荷后统一 `zipalign -p 4` 再 V2/V3 签名。
 
-## 6. 低版本策略 `legacy_sdk_policy`
+### 6. 低版本策略 `legacy_sdk_policy`
 
 ```yaml
 dex_encrypt:
@@ -215,7 +225,10 @@ versionCode 上限为 2100000000，`orig * multiplier + 2`（默认
 }
 ```
 
-## 7. 验收矩阵
+
+## Consequences
+
+### 7. 验收矩阵
 
 静态门禁：
 
@@ -240,7 +253,7 @@ versionCode 上限为 2100000000，`orig * multiplier + 2`（默认
 | RT-07 | 载荷篡改 1 字节 | AEAD 验签失败干净中止 |
 | RT-08 | 性能内存门禁 | 冷启动增量与 PSS 增量在门禁内，无双份拷贝泄漏 |
 
-## 8. 实施阶段
+### 8. 实施阶段
 
 1. Milestone 1：载荷格式、打包侧加密封装、Native 读取与 AEAD，
    单测含篡改 Fail-Closed。
@@ -248,3 +261,16 @@ versionCode 上限为 2100000000，`orig * multiplier + 2`（默认
    跑通 RT-01 至 RT-05。
 3. Milestone 3：`legacy_sdk_policy` 与审计字段，
    跑完 ST-01 至 ST-05、RT-06 至 RT-08。
+
+
+### 后续演变（迁移时补记）
+
+Decision 记录的是决策形成时的设计；落地实现已在以下各点演变，现行口径以 `docs/architecture.md` §3.6 为准：
+
+- 载荷格式：抽取载荷未采用独立的 `assets/shield_dex.bin`（SHDX）格式，而是并入 `SHLD` 容器（`assets/shield.dat` 的 `0x0100` 段，每 DEX 一段），与 VMP 段共用容器、会话密钥与 AEAD；段内为 `dex_index | raw_size | compressed_size | crc32` 头加压缩流（raw LZ4 优先、无收益时原文，DEFLATE 仅作兼容保留）。
+- 壳 DEX：未单独构建极简壳 DEX，而是复用桥接 DEX（`vmp-bridge.dex`，含 `StubAppComponentFactory` 与 `StubApplication`）作为唯一 `classes.dex`。
+- 低版本策略：未采用构建期 `legacy_sdk_policy`（fail / split_apk / auto_degrade）分包策略，改为单包运行时双入口——API 28+ 由 `StubAppComponentFactory` 挂载并委托原工厂与 Application，API 24–27 由 `StubApplication` 降级挂载；§1.3 所列「一期不实现 StubApplication 运行时替换」已被实现取代。`--legacy-sdk-policy` 与 `--strict` 未实现。
+- Manifest 改写：除 `appComponentFactory` 外，Application `name` 一并改写为壳入口，原工厂与原 Application 类名保存在 meta-data 中（与 §2「一期不改写 `android:name`」不同）。
+- 加载路径：未采用「壳 ClassLoader 直接成为进程业务 ClassLoader」的零反射主路径；实现为 Native 解密后，Java 侧经 `InMemoryDexClassLoader`（API 26+）装载，再合并进应用 ClassLoader 的 `dexElements`，合并依赖 `BaseDexClassLoader.pathList` 反射（灰名单隐藏 API），未来版本收紧时显式抛错而非静默缺类；API 24/25 回退为明文 DEX 写入私有 code cache 后以 `DexClassLoader` 装载，明文在该版本段会落盘。
+- 入口收敛：早期基于 `ContentProvider` 触发的解密入口已全量删除，独立壳为唯一入口。
+- 验证状态：真机启动矩阵（§7 的 RT-01 至 RT-08）尚未完成，启用 `dexEncrypt` 前须在目标版本实测；静态门禁与构造夹具端到端测试已覆盖。

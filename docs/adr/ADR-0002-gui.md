@@ -1,10 +1,17 @@
-# RFC: GUI 桌面端（shield-gui）
+# ADR-0002: GUI 桌面端（shield-gui）
 
-- 状态：已实现；runner 解耦与 GUI 三页桌面端已落地，实机人工冒烟待完成，偏离处须先修订本文
+- 状态：Accepted（已实现并随 v0.2.0 发布，实机人工冒烟待完成）
+- 来源：由 `docs/rfc-gui.md` 迁移（2026-12-28）；RFC 原文保留在 git 历史中
 - 适用范围：桌面 GUI、执行层解耦（shield-runner）、配置与口令边界
 - 关联文档：`docs/architecture.md`、`docs/rules.md`、`shield-config.example.yaml`
 
-## 1. 背景与目标
+## Status
+
+Accepted。执行层解耦（shield-runner）与三页桌面端已按本文落地，并随 v0.2.0 发布。未完成项只有实机人工冒烟（见 Consequences），属验证事项，不改变决策本身。本文技术内容以原 RFC 为准，迁移只做结构重排与状态标注，不改技术结论。
+
+## Context
+
+### 1. 背景与目标
 
 CLI 已覆盖 protect / inspect / verify 全流水线，但商业交付的主要形态是
 GUI：选包、配规则、看进度与报告、处理签名，都应在图形界面内闭环，
@@ -28,9 +35,12 @@ GUI：选包、配规则、看进度与报告、处理签名，都应在图形�
   主导航不预留空壳占位页。
 - 暂停任务：流水线只有协作式取消，不做暂停。
 
-## 2. 架构契约
 
-### 2.1 执行层解耦：shield-runner
+## Decision
+
+### 2. 架构契约
+
+#### 2.1 执行层解耦：shield-runner
 
 流水线执行拆为独立 crate `shield-runner`（或并入 `shield-core` 的
 runner 模块，以实现时依赖关系为准），GUI 与 CLI 均调用同一入口：
@@ -47,7 +57,7 @@ runner 模块，以实现时依赖关系为准），GUI 与 CLI 均调用同一�
   界面可提供「复制等价 shield-cli 命令」供复现与支持排查，命令中
   口令一律以 `env:VAR` 形式出现，不含明文。
 
-### 2.2 配置优先级
+#### 2.2 配置优先级
 
 四层单向覆盖，低到高：
 
@@ -70,7 +80,7 @@ YAML 子集并覆盖全部字段，须满足往返等价
 同目录临时文件 + `rename` 的原子写，写失败保留原文件，不静默落盘；
 目标 YAML 不可解析时拒绝覆盖，防止误毁用户配置。
 
-### 2.3 口令与敏感信息
+#### 2.3 口令与敏感信息
 
 - 口令零明文落盘：不写入全局设置、项目 YAML、日志与报告；不自研本地加密 vault 文件。
 - GUI 默认使用系统钥匙串持久化（通过 `SecretStore` 抽象，默认勾选「记住口令到系统钥匙串」）；
@@ -91,14 +101,14 @@ YAML 子集并覆盖全部字段，须满足往返等价
 - 日志与「复制等价命令」中绝不出现口令明文；未设置旧版自定义变量名时统一输出固定占位符
   `env:SHIELD_KS_PASS`（使用独立私钥口令时追加 `env:SHIELD_KEY_PASS`）。
 
-### 2.4 全局设置存放
+#### 2.4 全局设置存放
 
 `gui-settings.toml` 固定存放于平台配置目录
 （`dirs::config_dir()/android-shield/`），禁止相对路径与工作目录
 依赖；路径类设置保存时归一化为绝对路径。设置页有未保存改动时，
 离开页面须三选一拦截：保存 / 放弃 / 取消。
 
-## 3. 信息架构（三页原生桌面端）
+### 3. 信息架构（三页原生桌面端）
 
 应用采用三页工作台布局：「加固控制台（Protect Workbench）」「检查与审计（Inspect & Verify）」
 与「全局系统设置（Settings）」，配合系统原生菜单栏（`android-shield` / `文件` / `操作` / `视图`
@@ -118,7 +128,7 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
 窗口内不另绘文字菜单栏。
 控制台顶部五步流程条与进度圆环由 runner 阶段事件推导（已完成阶段 / 6），不做伪精确 ETA。
 
-### 3.1 加固控制台（Protect Workbench）
+#### 3.1 加固控制台（Protect Workbench）
 
 单页完成从选包、配规则、签名到执行与报告复核的闭环：
 
@@ -165,7 +175,7 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
   未填口令环境变量名时以 `env:SHIELD_KS_PASS` 等占位符代替；存在当次覆盖时
   自动附加对应参数，使 CLI 复现行为与 GUI 一致。
 
-### 3.2 全局系统设置（Settings）
+#### 3.2 全局系统设置（Settings）
 
 - 工具链探测状态与路径配置：后台异步探测桥接 DEX 与 native 库目录及可用 ABI（支持「重新检测」，
   渲染期不做同步 IO；草稿与已保存配置不一致时明示提示重新探测），支持显式指定或开启
@@ -180,7 +190,7 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
   （测试可通过 `SHIELD_GUI_SETTINGS` 覆盖），路径归一化为绝对路径；有未保存改动时切页或关窗
   触发「保存 / 放弃 / 取消」三选一弹窗。
 
-### 3.3 检查与审计（Inspect & Verify）
+#### 3.3 检查与审计（Inspect & Verify）
 
 独立只读审计工作台，复用 `shield_runner::inspect_file` 与 `shield_runner::verify_file`，
 可在不启动加固流水线的前提下独立核验任意原包或加固产物：
@@ -197,7 +207,7 @@ success / warning / info 扩展角色，深色主按钮为浅蓝底深字），t
   4. **64 位 ELF 16KB 审计**：逐条目展示 64 位 `STORED` `.so` 的 16KB 页对齐与 LOAD 段审计结论（通过 / 异常 / 审计失败）。
 - 可折叠原始输出：默认折叠，支持展开查看合并后的 `inspect` / `verify` 原始文本并一键复制。
 
-## 4. 状态机
+### 4. 状态机
 
 控制台状态严格八态，逐状态锁定表单与按钮可用性：
 
@@ -226,9 +236,9 @@ Confirming / Running / Cancelling 三态锁定全部表单与拖放：
 「继续运行」取消拦截；设置页有未保存改动时同样拦截（见 §2.4），
 三选一为保存并退出 / 放弃并退出 / 取消。
 
-## 5. 语义色与报告对齐
+### 5. 语义色与报告对齐
 
-### 5.1 语义色
+#### 5.1 语义色
 
 - 软降级（功能降级但产物可用）：黄。
 - 硬失败（无产物或产物不可用）：红。
@@ -238,7 +248,7 @@ Confirming / Running / Cancelling 三态锁定全部表单与拖放：
   以高对比轨道 + 位置双重区分，不只靠颜色。文本与控件
   对比度达到 WCAG AA（文本 ≥ 4.5:1），深浅双主题均以单测校验。
 
-### 5.2 与 report.json 对齐
+#### 5.2 与 report.json 对齐
 
 结果区数据全部来自同一次运行的 `report.json`，不另算口径：
 
@@ -249,7 +259,7 @@ Confirming / Running / Cancelling 三态锁定全部表单与拖放：
   无内容时整段隐藏，不留空占位。
 - effective rules 预览抽屉，字段与报告一一对应。
 
-## 6. 技术选型与落地门禁
+### 6. 技术选型与落地门禁
 
 - 框架：GPUI（与既有 GPUI 工程经验复用）；`shield-gui` 作为
   workspace 成员但排除出 `default-members`，CLI 构建不被 GUI
@@ -272,7 +282,10 @@ Confirming / Running / Cancelling 三态锁定全部表单与拖放：
 - 冒烟门禁（开工前与发版前各一轮）：中文输入与 IME、文件弹窗、
   长日志滚动、深浅主题、Windows 核显渲染；任一不过不发版。
 
-## 7. 分阶段推进
+
+## Consequences
+
+### 7. 分阶段推进
 
 1. 本 RFC 冻结（本文）。✅
 2. shield-runner 解耦：CLI 先切到 runner 入口并全量回归，
@@ -292,7 +305,7 @@ Confirming / Running / Cancelling 三态锁定全部表单与拖放：
 4. 真机矩阵与等价 harness 仍优先于 GUI 功能扩张；
    GUI 不得阻塞兼容性验证排期。
 
-## 8. 验收清单
+### 8. 验收清单
 
 - [x] runner 入口与事件流类型定义评审通过，CLI 回归全绿
 - [x] 配置四层优先级与当次覆盖标示有界面稿对照
@@ -301,3 +314,9 @@ Confirming / Running / Cancelling 三态锁定全部表单与拖放：
 - [x] 语义色与三桶口径与 `report.json` 字段逐项映射（`backend::tests::three_bucket_summary`、`pages::console::tests::runtime_indicator_and_report_badge_stay_truthful`）
 - [x] 深浅主题对比度 AA 校验（`theme::md3_tests::wcag_aa_contrast_both_themes`）
 - [ ] GPUI 实机人工冒烟：IME、文件弹窗、长日志、Windows 核显
+
+
+### 后续演变（迁移时补记）
+
+- §7、§8 中未完成项只剩实机人工冒烟（IME、文件弹窗、长日志滚动、Windows 核显渲染），仍未完成，属验证欠账；其余分阶段推进与验收项均已落地。
+- v0.2.0 之后签名档案录入继续按 §2.3 的边界迭代：密钥库改为选文件后输口令、枚举 alias 供点选（单条目自动选中），密钥库与钥匙串加载失败按错误类型区分提示；口令只进系统钥匙串与会话内存、不落盘的约束未变。
