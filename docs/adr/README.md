@@ -8,4 +8,4 @@
 | --- | --- | --- |
 | [ADR-0001](ADR-0001-app-component-factory-shell.md) | AppComponentFactory 独立壳 DEX 加密架构 | Accepted（核心决策已落地，部分设计点已演进） |
 | [ADR-0002](ADR-0002-gui.md) | GUI 桌面端（shield-gui） | Accepted（已实现并随 v0.2.0 发布，实机人工冒烟待完成） |
-| [ADR-0003](ADR-0003-hardening-roadmap.md) | 对照 Shellsmith 评估后的加固路线图采纳范围 | Accepted（规划决策，未排期） |
+| [ADR-0003](ADR-0003-hardening-roadmap.md) | 加固路线图采纳范围 | Accepted（规划决策，未排期） |
