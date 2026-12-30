@@ -509,7 +509,14 @@ pub fn classify_keystore_error(raw: &str) -> String {
             "store 口令错误（或文件已损坏）：请核对 store 口令后重试".into()
         }
         KeystoreErrorKind::KeyDecryptFailed => {
-            "私钥解密失败：key 口令错误或条目已损坏（store 口令已通过校验）".into()
+            if raw
+                .to_ascii_lowercase()
+                .contains("differs from the store password")
+            {
+                "私钥解密失败：该条目的私钥口令与密钥库口令不同，请取消勾选「私钥口令与密钥库相同」并填写私钥口令".into()
+            } else {
+                "私钥解密失败：key 口令错误或条目已损坏（store 口令已通过校验）".into()
+            }
         }
         KeystoreErrorKind::AliasNotFound => format!("未找到指定的私钥别名: {raw}"),
         KeystoreErrorKind::AliasRequired => "密钥库中有多个私钥条目，请先点选一个别名".into(),
@@ -661,6 +668,133 @@ pub fn classify_secret_read(
                 "读取系统钥匙串口令失败（可能授权被拒或钥匙串未解锁）: {err}。请重新输入口令，或在钥匙串访问中允许本应用读取后重试"
             )),
         ),
+    }
+}
+
+/// 保存签名档案时同步系统钥匙串双槽（`{id}:ks` 与 `{id}:key`）的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretSaveOutcome {
+    /// 本次未输入新口令（保持原状；若切回 `same_as_ks` 则顺带清理残留 `:key` 槽）。
+    Unchanged,
+    /// 口令校验通过并写入钥匙串，附带界面状态后缀文案。
+    Saved { note: String },
+    /// 口令校验通过，但钥匙串后端写入失败（如平台不支持或被锁定），不阻断档案元数据保存。
+    WriteWarning { error: String, note: String },
+}
+
+/// 在勾选「记住口令」且为密钥库模式时校验并同步双口令槽位：
+/// 1. 新输了 `typed_ks`：连同 `typed_key`（独立私钥口令且未重输时复用已存 `:key`）做完整密钥库校验，
+///    通过后写 `:ks`，并按 `key_pass_same_as_ks` 写或删 `:key`；
+/// 2. `typed_ks` 留空但新输了独立 `typed_key`：读取钥匙串已存 `:ks` 联合校验后写入 `:key`；
+/// 3. 均留空但勾选了 `key_pass_same_as_ks` 且档案已存钥匙串：幂等清理可能残留的旧 `:key` 槽位。
+///
+/// 口令校验不通过时返回 `Err(友好中文说明)`，调用方中止保存以免把错误口令写入钥匙串。
+pub fn sync_keystore_secrets_on_save<F>(
+    store: &dyn SecretStore,
+    profile: &mut SigningProfile,
+    profile_id: &str,
+    typed_ks: &[u8],
+    typed_key: &[u8],
+    mut verify: F,
+) -> Result<SecretSaveOutcome, String>
+where
+    F: FnMut(&mut [u8], &mut [u8]) -> Result<(), String>,
+{
+    let ks_acct = SecretSlot::KeystorePass.account(profile_id);
+    let key_acct = SecretSlot::KeyPass.account(profile_id);
+
+    if !typed_ks.is_empty() {
+        let existing_key = if !profile.key_pass_same_as_ks && typed_key.is_empty() {
+            let (buf, read_err) = classify_secret_read(store.get(&key_acct));
+            if let Some(note) = read_err {
+                return Err(note);
+            }
+            buf
+        } else {
+            None
+        };
+        let mut v_ks = SecretBuf::new(typed_ks.to_vec());
+        let mut v_key = if profile.key_pass_same_as_ks {
+            SecretBuf::new(Vec::new())
+        } else if !typed_key.is_empty() {
+            SecretBuf::new(typed_key.to_vec())
+        } else {
+            existing_key.unwrap_or_else(|| SecretBuf::new(Vec::new()))
+        };
+        if let Err(err) = verify(&mut v_ks.0, &mut v_key.0) {
+            return Err(classify_keystore_error(&err));
+        }
+        drop(v_ks);
+        drop(v_key);
+
+        match store.set(&ks_acct, typed_ks) {
+            Ok(()) => {
+                profile.keychain_saved = true;
+                profile.ks_pass_env = None;
+                profile.key_pass_env = None;
+                if profile.key_pass_same_as_ks {
+                    let _ = store.delete(&key_acct);
+                    Ok(SecretSaveOutcome::Saved {
+                        note: "（口令已保存到系统钥匙串）".into(),
+                    })
+                } else if !typed_key.is_empty() {
+                    match store.set(&key_acct, typed_key) {
+                        Ok(()) => Ok(SecretSaveOutcome::Saved {
+                            note: "（口令已保存到系统钥匙串）".into(),
+                        }),
+                        Err(e) => {
+                            let err = format!("私钥口令写入钥匙串失败: {e}");
+                            let note = format!(
+                                "（库口令已保存，私钥口令写入失败: {e}，请重试保存）"
+                            );
+                            Ok(SecretSaveOutcome::WriteWarning { error: err, note })
+                        }
+                    }
+                } else {
+                    Ok(SecretSaveOutcome::Saved {
+                        note: "（口令已保存到系统钥匙串）".into(),
+                    })
+                }
+            }
+            Err(e) => Ok(SecretSaveOutcome::WriteWarning {
+                error: e.to_string(),
+                note: format!("（未能写入系统钥匙串: {e}，本次仅会话内存有效）"),
+            }),
+        }
+    } else if !profile.key_pass_same_as_ks && !typed_key.is_empty() {
+        let (saved_ks, read_err) = classify_secret_read(store.get(&ks_acct));
+        if let Some(note) = read_err {
+            return Err(note);
+        }
+        let Some(mut v_ks) = saved_ks.filter(|b| !b.is_empty()) else {
+            return Err("尚未保存密钥库口令，请先一并输入密钥库口令后再保存档案".into());
+        };
+        let mut v_key = SecretBuf::new(typed_key.to_vec());
+        if let Err(err) = verify(&mut v_ks.0, &mut v_key.0) {
+            return Err(classify_keystore_error(&err));
+        }
+        drop(v_ks);
+        drop(v_key);
+
+        match store.set(&key_acct, typed_key) {
+            Ok(()) => {
+                profile.keychain_saved = true;
+                profile.ks_pass_env = None;
+                profile.key_pass_env = None;
+                Ok(SecretSaveOutcome::Saved {
+                    note: "（独立私钥口令已保存到系统钥匙串）".into(),
+                })
+            }
+            Err(e) => Ok(SecretSaveOutcome::WriteWarning {
+                error: e.to_string(),
+                note: format!("（未能写入系统钥匙串: {e}，本次仅会话内存有效）"),
+            }),
+        }
+    } else {
+        if profile.key_pass_same_as_ks && profile.keychain_saved {
+            let _ = store.delete(&key_acct);
+        }
+        Ok(SecretSaveOutcome::Unchanged)
     }
 }
 
@@ -1926,54 +2060,47 @@ impl App {
             SecretBuf::new(self.key_pass_input.read(cx).value().as_bytes().to_vec())
         };
         let mut keychain_note = String::new();
-        if self.remember_secret && self.sign_mode == 0 && !typed_ks.is_empty() {
-            if let Some(ks_path) = profile.keystore.as_deref() {
-                let mut v_ks = SecretBuf::new(typed_ks.0.clone());
-                let mut v_key = SecretBuf::new(typed_key.0.clone());
-                let verify_res =
-                    backend::list_keystore_aliases(ks_path, &mut v_ks.0, &mut v_key.0);
-                if let Err(err) = verify_res {
-                    let friendly = classify_keystore_error(&err);
+        let mut wrote_secret = false;
+        if self.remember_secret && self.sign_mode == 0 {
+            let ks_path_opt = profile.keystore.clone();
+            let verify_alias = profile.alias.clone();
+            match sync_keystore_secrets_on_save(
+                self.secret_store.as_ref(),
+                &mut profile,
+                &profile_id,
+                typed_ks.as_slice(),
+                typed_key.as_slice(),
+                |v_ks, v_key| match ks_path_opt.as_deref() {
+                    Some(ks_path) => {
+                        backend::verify_keystore_credentials(ks_path, v_ks, v_key, &verify_alias)
+                    }
+                    None => {
+                        backend::secure_zero(v_ks);
+                        backend::secure_zero(v_key);
+                        Ok(())
+                    }
+                },
+            ) {
+                Ok(SecretSaveOutcome::Saved { note }) => {
+                    self.secret_ready = true;
+                    self.secret_error = None;
+                    wrote_secret = true;
+                    keychain_note = note;
+                }
+                Ok(SecretSaveOutcome::WriteWarning { error, note }) => {
+                    if profile.keychain_saved {
+                        self.secret_ready = true;
+                        wrote_secret = true;
+                    }
+                    self.secret_error = Some(error);
+                    keychain_note = note;
+                }
+                Ok(SecretSaveOutcome::Unchanged) => {}
+                Err(friendly) => {
                     self.secret_error = Some(friendly.clone());
                     self.profile_status = Some(format!("未保存口令：{friendly}"));
                     cx.notify();
                     return;
-                }
-            }
-            match self
-                .secret_store
-                .set(&SecretSlot::KeystorePass.account(&profile_id), typed_ks.as_slice())
-            {
-                Ok(()) => {
-                    let mut key_write_error = None;
-                    if !self.key_pass_same_as_ks && !typed_key.is_empty() {
-                        if let Err(e) = self.secret_store.set(
-                            &SecretSlot::KeyPass.account(&profile_id),
-                            typed_key.as_slice(),
-                        ) {
-                            key_write_error = Some(e.to_string());
-                        }
-                    }
-                    profile.keychain_saved = true;
-                    profile.ks_pass_env = None;
-                    profile.key_pass_env = None;
-                    self.secret_ready = true;
-                    match key_write_error {
-                        Some(e) => {
-                            // 库口令已存、私钥口令没存：明示部分成功，不假装全好。
-                            self.secret_error = Some(format!("私钥口令写入钥匙串失败: {e}"));
-                            keychain_note =
-                                format!("（库口令已保存，私钥口令写入失败: {e}，请重试保存）");
-                        }
-                        None => {
-                            self.secret_error = None;
-                            keychain_note = "（口令已保存到系统钥匙串）".into();
-                        }
-                    }
-                }
-                Err(e) => {
-                    self.secret_error = Some(e.to_string());
-                    keychain_note = format!("（未能写入系统钥匙串: {e}，本次仅会话内存有效）");
                 }
             }
         }
@@ -1997,7 +2124,6 @@ impl App {
                 }
             }
         }
-        let wrote_secret = self.remember_secret && self.sign_mode == 0 && !typed_ks.is_empty();
         drop(typed_ks);
         drop(typed_key);
 
@@ -2888,7 +3014,8 @@ impl App {
                 }
             } else {
                 match keystore.as_deref() {
-                    Some(ks) => backend::load_signing(ks, &mut ks_pass.0, &mut key_pass.0, &alias),
+                    Some(ks) => backend::load_signing(ks, &mut ks_pass.0, &mut key_pass.0, &alias)
+                        .map_err(|e| classify_keystore_error(&e)),
                     None => Err("未选择签名密钥库（JKS / PKCS#12）".into()),
                 }
             };
@@ -3084,9 +3211,10 @@ mod tests {
         detect_package_drift, migrate_profile_secret, override_notes_between, plan_yaml_write,
         classify_keystore_error, classify_keystore_error_kind, remove_rule_from_config,
         resolve_alias_selection, resolve_keystore_enumeration, resolve_profile_identity_for_save,
-        resolve_run_err_outcome, resolve_secret_bytes, secret_store, validate_annotation_name,
-        validate_rule_pattern, KeystoreAliases, RuleKind, RunState, SecretBuf, SecretError,
-        SecretSlot, SecretStore, SigningProfile, YamlWriteTarget,
+        resolve_run_err_outcome, resolve_secret_bytes, secret_store, sync_keystore_secrets_on_save,
+        validate_annotation_name, validate_rule_pattern, KeystoreAliases, RuleKind, RunState,
+        SecretBuf, SecretError, SecretSaveOutcome, SecretSlot, SecretStore, SigningProfile,
+        YamlWriteTarget,
     };
     use shield_dex::rules::MethodPattern;
     use shield_runner::config::{AbiFilter, Config, OptimizeLevel, Scope};
@@ -3426,9 +3554,14 @@ mod tests {
         let wrong_pw = classify_keystore_error("bad keystore: PKCS#12 MAC verification failed");
         let bad_fmt = classify_keystore_error("bad keystore: malformed PKCS#12 container");
         let no_entry = classify_keystore_error("bad keystore: JKS contains no private key entry");
+        let diff_key = classify_keystore_error(
+            "bad keystore: JKS private key decryption failed: the key password likely differs from the store password; provide it separately (--key-pass)",
+        );
         assert!(wrong_pw.contains("store 口令错误"));
         assert!(bad_fmt.contains("格式不受支持"));
         assert!(no_entry.contains("没有私钥条目"));
+        assert!(diff_key.contains("私钥口令与密钥库口令不同"));
+        assert!(!diff_key.contains("--key-pass"));
     }
 
     #[test]
@@ -3569,6 +3702,76 @@ mod tests {
                 .unwrap()
                 .as_slice(),
             b"rel-pw"
+        );
+    }
+
+    #[test]
+    fn sync_keystore_secrets_updates_separate_key_pass_and_cleans_stale_key_slot() {
+        let store = secret_store::MemorySecretStore::new();
+        let pid = "p-sync-1";
+        let mut profile = SigningProfile {
+            id: Some(pid.into()),
+            name: "release".into(),
+            key_pass_same_as_ks: true,
+            ..SigningProfile::default()
+        };
+
+        // 1. 先保存与库口令相同的 store 口令。
+        let res = sync_keystore_secrets_on_save(
+            &store,
+            &mut profile,
+            pid,
+            b"store-pw",
+            b"",
+            |ks, key| {
+                assert_eq!(ks, b"store-pw");
+                assert!(key.is_empty());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(res, SecretSaveOutcome::Saved { .. }));
+        assert!(profile.keychain_saved);
+
+        // 2. 改为独立私钥口令：库口令框留空（复用钥匙串已存 store-pw），仅输入新的 key-pw。
+        profile.key_pass_same_as_ks = false;
+        let res = sync_keystore_secrets_on_save(
+            &store,
+            &mut profile,
+            pid,
+            b"",
+            b"key-pw",
+            |ks, key| {
+                assert_eq!(ks, b"store-pw");
+                assert_eq!(key, b"key-pw");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(res, SecretSaveOutcome::Saved { .. }));
+        assert_eq!(
+            store
+                .get(&SecretSlot::KeyPass.account(pid))
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"key-pw"
+        );
+
+        // 3. 切回「私钥口令与密钥库相同」并保存：必须清理旧的 :key 槽位，不留陈旧口令。
+        profile.key_pass_same_as_ks = true;
+        let res =
+            sync_keystore_secrets_on_save(&store, &mut profile, pid, b"", b"", |_, _| Ok(()))
+                .unwrap();
+        assert_eq!(res, SecretSaveOutcome::Unchanged);
+        assert!(store.get(&SecretSlot::KeyPass.account(pid)).unwrap().is_none());
+        assert_eq!(
+            store
+                .get(&SecretSlot::KeystorePass.account(pid))
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"store-pw"
         );
     }
 }

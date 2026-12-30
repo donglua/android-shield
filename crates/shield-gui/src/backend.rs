@@ -706,6 +706,41 @@ pub fn list_keystore_aliases(
     result
 }
 
+/// 保存签名档案前的完整口令校验：
+/// - 已选定 `alias` 时直接经 [`load_signing`] 校验 store 口令、别名存在性与私钥解密；
+/// - 未选 `alias` 时先枚举条目：0 条目拒绝保存；唯一条目经 [`load_signing`] 完整校验到
+///   私钥解密（可拦截 JKS 私钥口令与库口令不一致或私钥口令填错）；多条目时若填了独立
+///   私钥口令则要求先点选目标别名再保存。
+///
+/// 返回前始终清零 `ks_pass` 与 `key_pass`。
+pub fn verify_keystore_credentials(
+    keystore: &Path,
+    ks_pass: &mut [u8],
+    key_pass: &mut [u8],
+    alias: &str,
+) -> Result<(), String> {
+    let result = (|| {
+        if !alias.is_empty() {
+            return load_signing(keystore, ks_pass, key_pass, alias).map(|_| ());
+        }
+        let mut list_ks = ks_pass.to_vec();
+        let mut list_key = key_pass.to_vec();
+        let entries = list_keystore_aliases(keystore, &mut list_ks, &mut list_key)?;
+        match entries.total_private_keys() {
+            0 => Err("bad keystore: keystore contains no private key entry".into()),
+            1 => load_signing(keystore, ks_pass, key_pass, "").map(|_| ()),
+            _ if !key_pass.is_empty() => Err(
+                "bad keystore: keystore contains multiple private key entries; an alias is required"
+                    .into(),
+            ),
+            _ => Ok(()),
+        }
+    })();
+    secure_zero(ks_pass);
+    secure_zero(key_pass);
+    result
+}
+
 fn probe_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -1379,6 +1414,39 @@ verify: ok
         assert_eq!(listed_mixed.named, vec!["named-key".to_string()]);
         assert_eq!(listed_mixed.unnamed_count, 1);
         assert_eq!(listed_mixed.total_private_keys(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_keystore_credentials_checks_jks_private_key_decryption() {
+        let dir = temp_dir("verify-jks-keypass");
+        let jks_path = dir.join("diff-keypass.jks");
+        let jks_bytes = decode_b64(include_str!(
+            "../../shield-apk/src/test_fixtures/keytool-diff-keypass.jks.b64.txt"
+        ));
+        std::fs::write(&jks_path, jks_bytes).unwrap();
+
+        // 该 JKS 的私钥口令与 store 口令不同：仅填 store 口令（key_pass 留空）必须在保存校验阶段失败。
+        let mut ks = b"shield-store-pass".to_vec();
+        let mut empty_key = Vec::new();
+        let err = verify_keystore_credentials(&jks_path, &mut ks, &mut empty_key, "").unwrap_err();
+        assert!(err.contains("decryption failed"), "unexpected err: {err}");
+        assert!(ks.iter().all(|&b| b == 0));
+
+        // 填入错误的独立 key_pass 也必须失败并清零缓冲。
+        let mut ks = b"shield-store-pass".to_vec();
+        let mut bad_key = b"wrong-key-pass".to_vec();
+        assert!(verify_keystore_credentials(&jks_path, &mut ks, &mut bad_key, "").is_err());
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(bad_key.iter().all(|&b| b == 0));
+
+        // 填入正确的 store + key 口令校验通过并清零缓冲。
+        let mut ks = b"shield-store-pass".to_vec();
+        let mut good_key = b"shield-key-pass".to_vec();
+        verify_keystore_credentials(&jks_path, &mut ks, &mut good_key, "").unwrap();
+        assert!(ks.iter().all(|&b| b == 0));
+        assert!(good_key.iter().all(|&b| b == 0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
