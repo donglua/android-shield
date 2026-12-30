@@ -31,8 +31,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
         with:
           targets: ${{ matrix.target }}
 
@@ -69,8 +69,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
         with:
           targets: aarch64-apple-darwin
 
@@ -110,8 +110,10 @@ jobs:
             $1=="LOAD" { found=1; if (hexval($NF) < 16384) bad=1 }
             END { exit !(found && !bad) }'
 
-      - name: Run shield-gui unit tests
-        run: cargo test --locked -p shield-gui --target aarch64-apple-darwin
+      - name: Run shield-runner & shield-gui clippy and unit tests
+        run: |
+          cargo clippy --locked -p shield-runner -p shield-gui --all-targets --target aarch64-apple-darwin -- -D warnings
+          cargo test --locked -p shield-gui --target aarch64-apple-darwin
 
       - name: Build shield-gui (release, embedded runtime)
         env:

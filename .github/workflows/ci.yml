@@ -21,11 +21,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace clippy (excluding desktop GUI)
+        run: cargo clippy --locked --workspace --exclude shield-gui --all-targets -- -D warnings
 
       - name: Run protocol check, Rust workspace tests, C++17 CTest & Golden verify
         run: bash scripts/verify-cross-lang.sh
