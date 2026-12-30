@@ -14,6 +14,7 @@
 - [兼容性边界与适配说明](docs/compatibility.md)：Android 版本、ABI、语言框架特性、MultiDex、性能资源与商店合规边界及规则排查清单。
 - [VMP 虚拟化完整性审计](docs/vmp-audit.md)：Dalvik 指令覆盖矩阵、语义边角、性能与风险分级。
 - [规则系统](docs/rules.md)：当前 YAML 规则语法、求值优先级、内置排除层、mapping 原名还原、effective rules 与命中计数审计，及规划中的统一规则 IR / keep DSL 子集（标注已实现与规划中）。
+- [架构决策记录（ADR）](docs/adr/README.md)：独立壳 DEX 加密、桌面端 GUI 与加固路线图范围的架构决策背景、结论及后续演变记录。
 
 ## 架构概览
 
@@ -35,7 +36,9 @@ android-shield/
 │   ├── shield-dex/        # 纯 Rust DEX 解析、指令解码、Stub 生成与重映射写回
 │   ├── shield-apk/        # 纯 Rust ZIP 16 KB 对齐打包与 APK v2/v3 签名校验
 │   ├── shield-optimize/   # 虚拟化前优化：类层次分析、无痕迹死 private 方法消除、未引用字符串清理
-│   └── shield-cli/        # 单二进制 CLI、Pass 调度、YAML 配置与映射报告输出
+│   ├── shield-runner/     # CLI 与 GUI 共用的加固流水线执行层、配置解析与事件流契约
+│   ├── shield-cli/        # 单二进制 CLI、Pass 调度、YAML 配置与映射报告输出
+│   └── shield-gui/        # 原生桌面端 GUI（加固控制台、检查与审计、全局系统设置）
 ├── runtime-bridge/        # 极简 Java 桥接层（编译为 vmp-bridge.dex）
 ├── runtime-native/        # 模块化 C/C++17 Native 运行时（CMake + NDK / OLLVM Clang）
 ├── samples/               # 端到端验证用样本 APK

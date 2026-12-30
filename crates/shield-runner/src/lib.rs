@@ -1,4 +1,4 @@
-//! GUI 与 CLI 共用的执行层（`docs/rfc-gui.md`）。
+//! GUI 与 CLI 共用的执行层（`docs/adr/ADR-0002-gui.md`）。
 //!
 //! GUI 只消费结构化事件，不拼命令行、不解析 stdout；CLI 与
 //! GUI 共用同一条 [`pipeline::protect`] 流水线，行为不分叉。

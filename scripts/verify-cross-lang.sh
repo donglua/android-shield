@@ -9,7 +9,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 "${ROOT}/scripts/gen-protocol.sh" --check
 # shield-gui is excluded: it needs a desktop GPUI toolchain and
-# is verified separately (docs/rfc-gui.md); default-members
+# is verified separately (docs/adr/ADR-0002-gui.md); default-members
 # already keeps it out of plain `cargo test`.
 cargo test --manifest-path "${ROOT}/Cargo.toml" --workspace --exclude shield-gui
 

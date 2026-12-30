@@ -1,4 +1,4 @@
-//! 等价 `shield-cli protect` 命令构造器（`docs/rfc-gui.md` §2.1、§2.3）。
+//! 等价 `shield-cli protect` 命令构造器（`docs/adr/ADR-0002-gui.md` §2.1、§2.3）。
 //!
 //! 本模块只接收路径、配置与环境变量名（`ks_pass_env` / `key_pass_env`），
 //! 从类型签名上杜绝口令明文进入命令串。

@@ -1,4 +1,4 @@
-//! `gui-settings.toml` 持久化（`docs/rfc-gui.md` §2.4）。
+//! `gui-settings.toml` 持久化（`docs/adr/ADR-0002-gui.md` §2.4）。
 //!
 //! 文件固定存放在平台配置目录 `dirs::config_dir()/android-shield/`，
 //! 禁止相对路径与工作目录依赖。保存新建任务默认值、界面偏好与
