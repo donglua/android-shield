@@ -1043,10 +1043,12 @@ verify: ok
     fn save_yaml_atomic_round_trips() {
         let dir = temp_dir("yaml");
         let path = dir.join("nested").join("shield-config.yaml");
-        let mut cfg = Config::default();
-        cfg.scope = Some(Scope::App);
-        cfg.dex_encrypt_enabled = true;
-        cfg.optimize = OptimizeLevel::Conservative;
+        let mut cfg = Config {
+            scope: Some(Scope::App),
+            dex_encrypt_enabled: true,
+            optimize: OptimizeLevel::Conservative,
+            ..Config::default()
+        };
         cfg.rules
             .include
             .push(MethodPattern::parse("com.demo.core.*").unwrap());

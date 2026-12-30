@@ -138,10 +138,12 @@ mod tests {
 
     #[test]
     fn builds_jks_command_with_env_only_no_plaintext() {
-        let mut cfg = Config::default();
-        cfg.scope = Some(Scope::App);
-        cfg.dex_encrypt_enabled = true;
-        cfg.optimize = OptimizeLevel::Conservative;
+        let mut cfg = Config {
+            scope: Some(Scope::App),
+            dex_encrypt_enabled: true,
+            optimize: OptimizeLevel::Conservative,
+            ..Config::default()
+        };
         cfg.rules
             .include
             .push(MethodPattern::parse("com.demo.core.*").unwrap());
@@ -215,10 +217,12 @@ mod tests {
 
     #[test]
     fn yaml_suppresses_non_overridden_flags_and_emits_overrides() {
-        let mut cfg = Config::default();
-        cfg.scope = Some(Scope::Core);
-        cfg.dex_encrypt_enabled = true;
-        cfg.optimize = OptimizeLevel::Strict;
+        let mut cfg = Config {
+            scope: Some(Scope::Core),
+            dex_encrypt_enabled: true,
+            optimize: OptimizeLevel::Strict,
+            ..Config::default()
+        };
         cfg.rules
             .include
             .push(MethodPattern::parse("com.demo.inc.*").unwrap());
@@ -264,8 +268,10 @@ mod tests {
 
     #[test]
     fn no_yaml_core_scope_with_include_emits_scope_core() {
-        let mut cfg = Config::default();
-        cfg.scope = Some(Scope::Core);
+        let mut cfg = Config {
+            scope: Some(Scope::Core),
+            ..Config::default()
+        };
         cfg.rules
             .include
             .push(MethodPattern::parse("com.demo.core.*").unwrap());

@@ -63,6 +63,8 @@ impl Drop for SecretBuf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretError {
     /// 当前平台或运行环境不支持系统钥匙串持久化。
+    /// macOS 非测试构建走真实钥匙串不构造此变体。
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Unsupported(String),
     /// 底层系统钥匙串拒绝访问、被取消或发生 I/O 错误。
     /// 非 macOS 降级实现不构造此变体，仅分类匹配引用。
@@ -111,6 +113,7 @@ pub fn default_secret_store() -> std::sync::Arc<dyn SecretStore> {
 }
 
 /// 非 macOS 平台 MVP 降级实现：返回显式不支持错误，界面仅使用会话内存。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Default)]
 pub struct UnavailableSecretStore;
 

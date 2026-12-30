@@ -4028,7 +4028,7 @@ com.example.Unrenamed -> com.example.Unrenamed:
                 descriptor_idx: base_str + i,
             });
         }
-        let t_sys = (base_type + 0) as u16;
+        let t_sys = base_type as u16;
         let t_rt = (base_type + 1) as u16;
         let t_cls = (base_type + 2) as u16;
         let t_str = (base_type + 3) as u16;

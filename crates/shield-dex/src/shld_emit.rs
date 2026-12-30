@@ -92,6 +92,9 @@ pub struct EmittedSections {
     pub dispatch: Option<Vec<u8>>,
 }
 
+/// (owner, name, desc, params, flags, ret, dispatch_idx_plus_1)
+type PoolMethodEntry = (u32, u32, u32, Vec<u8>, u16, u8, u32);
+
 #[derive(Default)]
 struct Pools {
     strings: Vec<Vec<u8>>,
@@ -100,8 +103,7 @@ struct Pools {
     type_map: BTreeMap<String, u32>,
     fields: Vec<(u32, u32, u32, u16, u8)>, // owner, name, desc, flags, kind
     field_map: BTreeMap<u32, u32>,         // dex field_idx -> pool idx
-    // owner,name,desc,params,flags,ret,dispatch_idx_plus_1
-    methods: Vec<(u32, u32, u32, Vec<u8>, u16, u8, u32)>,
+    methods: Vec<PoolMethodEntry>,
     /// (owner descriptor, name, proto) per pool method, for
     /// closed-world dispatch resolution after collection.
     method_keys: Vec<(String, String, String)>,

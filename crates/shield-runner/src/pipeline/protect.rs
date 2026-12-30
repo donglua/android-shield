@@ -274,7 +274,7 @@ impl<'a> ProtectContext<'a> {
             .as_ref()
             .ok_or_else(|| message("protect stage order: rules not resolved".to_string()))?;
         let dex_names: &[String] = &self.dex_names;
-        let mut report = self
+        let report = self
             .report
             .as_mut()
             .ok_or_else(|| message("protect stage order: report not created".to_string()))?;
@@ -521,7 +521,7 @@ impl<'a> ProtectContext<'a> {
                         });
                     };
                     if let Err(reason) = dex_gate {
-                        skip(&mut report, reason);
+                        skip(report, reason);
                         continue;
                     }
                     let code = dex
@@ -596,7 +596,7 @@ impl<'a> ProtectContext<'a> {
                         .unwrap_or(Ok(()))
                     });
                     if let Err(reason) = eligibility {
-                        skip(&mut report, reason);
+                        skip(report, reason);
                         continue;
                     }
                     let code = code.ok_or_else(|| message("eligible method missing code item"))?;
@@ -633,7 +633,7 @@ impl<'a> ProtectContext<'a> {
                         }
                         Err(ExtractError::Skip(reason)) => {
                             if config.skip_unsupported {
-                                skip(&mut report, reason);
+                                skip(report, reason);
                             } else {
                                 return Err(message(format!(
                                     "{dex_entry}: {}.{}{} cannot be virtualized: {}",
@@ -646,7 +646,7 @@ impl<'a> ProtectContext<'a> {
                         }
                         Err(e) => {
                             if config.skip_unsupported {
-                                skip(&mut report, SkipReason::UnsupportedOpcode);
+                                skip(report, SkipReason::UnsupportedOpcode);
                                 report.warnings.push(format!(
                                     "{dex_entry}: {}.{}{} skipped after extraction failure: {e}",
                                     method.class_name, method.method_name, method.params
