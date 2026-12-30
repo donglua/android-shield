@@ -637,14 +637,28 @@ pub fn load_signing_pem(
     result
 }
 
+/// 密钥库私钥条目枚举结果：区分具名别名列表与未设置 `friendlyName`
+/// 的匿名私钥袋计数（常见于未传 `-name` 的 OpenSSL PKCS#12 导出）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeystoreAliases {
+    pub named: Vec<String>,
+    pub unnamed_count: usize,
+}
+
+impl KeystoreAliases {
+    pub fn total_private_keys(&self) -> usize {
+        self.named.len() + self.unnamed_count
+    }
+}
+
 /// 枚举密钥库私钥 alias（JKS 私钥条目 / PKCS#12 key bag
-/// friendlyName）。需要密钥库口令校验完整性；无论成功或失败，
-/// 返回前都会清零 `ks_pass` 与 `key_pass`。
+/// friendlyName）及未命名私钥袋数量。需要密钥库口令校验完整性；
+/// 无论成功或失败，返回前都会清零 `ks_pass` 与 `key_pass`。
 pub fn list_keystore_aliases(
     keystore: &Path,
     ks_pass: &mut [u8],
     key_pass: &mut [u8],
-) -> Result<Vec<String>, String> {
+) -> Result<KeystoreAliases, String> {
     let result = (|| {
         let bytes =
             std::fs::read(keystore).map_err(|e| format!("无法读取 {}: {e}", keystore.display()))?;
@@ -652,7 +666,7 @@ pub fn list_keystore_aliases(
         if is_jks {
             let entries =
                 shield_apk::keystore::parse_jks(&bytes, ks_pass).map_err(|e| e.to_string())?;
-            Ok(entries
+            let named = entries
                 .iter()
                 .filter_map(|entry| match entry {
                     shield_apk::keystore::JksEntry::PrivateKey(private) => {
@@ -660,7 +674,11 @@ pub fn list_keystore_aliases(
                     }
                     shield_apk::keystore::JksEntry::TrustedCert(_) => None,
                 })
-                .collect())
+                .collect();
+            Ok(KeystoreAliases {
+                named,
+                unnamed_count: 0,
+            })
         } else {
             let key = if key_pass.is_empty() {
                 None
@@ -669,11 +687,18 @@ pub fn list_keystore_aliases(
             };
             let contents =
                 shield_apk::pkcs12::parse_pkcs12(&bytes, ks_pass, key).map_err(|e| e.to_string())?;
-            Ok(contents
-                .key_bags
-                .into_iter()
-                .filter_map(|bag| bag.alias)
-                .collect())
+            let mut named = Vec::new();
+            let mut unnamed_count = 0;
+            for bag in contents.key_bags {
+                match bag.alias.filter(|a| !a.is_empty()) {
+                    Some(alias) => named.push(alias),
+                    None => unnamed_count += 1,
+                }
+            }
+            Ok(KeystoreAliases {
+                named,
+                unnamed_count,
+            })
         }
     })();
     secure_zero(ks_pass);
@@ -1238,15 +1263,122 @@ verify: ok
         let mut ks = b"shield-store-pass".to_vec();
         let mut key = b"shield-key-pass".to_vec();
         let aliases = list_keystore_aliases(&valid_jks, &mut ks, &mut key).unwrap();
-        assert!(!aliases.is_empty());
+        assert!(!aliases.named.is_empty());
+        assert_eq!(aliases.unnamed_count, 0);
         assert!(ks.iter().all(|&b| b == 0));
         assert!(key.iter().all(|&b| b == 0));
 
         let mut ks = b"shield-store-pass".to_vec();
         let mut key = b"shield-key-pass".to_vec();
-        assert!(load_signing(&valid_jks, &mut ks, &mut key, &aliases[0]).is_ok());
+        assert!(load_signing(&valid_jks, &mut ks, &mut key, &aliases.named[0]).is_ok());
         assert!(ks.iter().all(|&b| b == 0));
         assert!(key.iter().all(|&b| b == 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.extend_from_slice(&[0x81, len as u8]);
+        } else {
+            out.extend_from_slice(&[0x82, (len >> 8) as u8, (len & 0xff) as u8]);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn pem_body_der(pem: &str) -> Vec<u8> {
+        let body: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        decode_b64(&body)
+    }
+
+    fn build_unencrypted_pkcs12(key_aliases: &[Option<&str>]) -> Vec<u8> {
+        // OID bytes (DER tag 0x06 + length + value)
+        const OID_DATA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
+        const OID_KEY_BAG: &[u8] = &[
+            0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x01,
+        ];
+        const OID_CERT_BAG: &[u8] = &[
+            0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01, 0x03,
+        ];
+        const OID_X509_CERT: &[u8] = &[
+            0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01,
+        ];
+        const OID_FRIENDLY_NAME: &[u8] =
+            &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x14];
+
+        let key_der = pem_body_der(include_str!(
+            "../../shield-apk/src/test_fixtures/key_pkcs8.pem.txt"
+        ));
+        let cert_der = pem_body_der(include_str!(
+            "../../shield-apk/src/test_fixtures/cert.pem.txt"
+        ));
+
+        let mut safe_bags = Vec::new();
+        for alias in key_aliases {
+            let mut bag_inner = Vec::from(OID_KEY_BAG);
+            bag_inner.extend_from_slice(&der_tlv(0xa0, &key_der));
+            if let Some(name) = alias {
+                let bmp: Vec<u8> = name
+                    .encode_utf16()
+                    .flat_map(|u| u.to_be_bytes())
+                    .collect();
+                let val_set = der_tlv(0x31, &der_tlv(0x1e, &bmp));
+                let mut attr_seq = Vec::from(OID_FRIENDLY_NAME);
+                attr_seq.extend_from_slice(&val_set);
+                bag_inner.extend_from_slice(&der_tlv(0x31, &der_tlv(0x30, &attr_seq)));
+            }
+            safe_bags.extend_from_slice(&der_tlv(0x30, &bag_inner));
+        }
+
+        let mut cert_bag_val = Vec::from(OID_X509_CERT);
+        cert_bag_val.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x04, &cert_der)));
+        let mut cert_safe_bag = Vec::from(OID_CERT_BAG);
+        cert_safe_bag.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x30, &cert_bag_val)));
+        safe_bags.extend_from_slice(&der_tlv(0x30, &cert_safe_bag));
+
+        let safe_contents = der_tlv(0x30, &safe_bags);
+        let mut ci_inner = Vec::from(OID_DATA);
+        ci_inner.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x04, &safe_contents)));
+        let auth_safe = der_tlv(0x30, &der_tlv(0x30, &ci_inner));
+
+        let mut outer_ci = Vec::from(OID_DATA);
+        outer_ci.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x04, &auth_safe)));
+
+        let mut pfx = vec![0x02, 0x01, 0x03]; // INTEGER 3
+        pfx.extend_from_slice(&der_tlv(0x30, &outer_ci));
+        der_tlv(0x30, &pfx)
+    }
+
+    #[test]
+    fn list_keystore_aliases_counts_unnamed_pkcs12_key_bags() {
+        let dir = temp_dir("unnamed-p12");
+
+        // 单匿名私钥袋（OpenSSL 未传 -name 的常见情形）：枚举统计到 1 个匿名条目，且空 alias 可直接签名加载。
+        let single_unnamed = dir.join("unnamed.p12");
+        std::fs::write(&single_unnamed, build_unencrypted_pkcs12(&[None])).unwrap();
+        let mut ks = Vec::new();
+        let mut key = Vec::new();
+        let listed = list_keystore_aliases(&single_unnamed, &mut ks, &mut key).unwrap();
+        assert_eq!(listed.named, Vec::<String>::new());
+        assert_eq!(listed.unnamed_count, 1);
+        assert_eq!(listed.total_private_keys(), 1);
+        assert!(load_signing(&single_unnamed, &mut ks, &mut key, "").is_ok());
+
+        // 1 具名 + 1 匿名：必须同时报出 named 与 unnamed_count，避免误判为唯一条目。
+        let mixed = dir.join("mixed.p12");
+        std::fs::write(&mixed, build_unencrypted_pkcs12(&[Some("named-key"), None])).unwrap();
+        let listed_mixed = list_keystore_aliases(&mixed, &mut ks, &mut key).unwrap();
+        assert_eq!(listed_mixed.named, vec!["named-key".to_string()]);
+        assert_eq!(listed_mixed.unnamed_count, 1);
+        assert_eq!(listed_mixed.total_private_keys(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

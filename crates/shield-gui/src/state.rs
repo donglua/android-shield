@@ -15,7 +15,8 @@ use shield_runner::{
 };
 
 use crate::backend::{
-    self, ApkSummary, CheckSnapshot, InspectReportView, ProbeSource, RuntimeProbeStatus,
+    self, ApkSummary, CheckSnapshot, InspectReportView, KeystoreAliases, ProbeSource,
+    RuntimeProbeStatus,
 };
 use crate::cli_cmd::{build_cli_command, CliCommandInput};
 use crate::secret_store::{self, SecretBuf, SecretError, SecretSlot, SecretStore};
@@ -149,7 +150,7 @@ pub enum BgResult {
         summary: ApkSummary,
         auto_mapping: Option<PathBuf>,
     },
-    Aliases(Result<Vec<String>, String>),
+    Aliases(Result<KeystoreAliases, String>),
     Diagnostics(Vec<(u8, String)>),
     Report {
         lines: Vec<String>,
@@ -517,6 +518,60 @@ pub fn classify_keystore_error(raw: &str) -> String {
             format!("密钥库格式不受支持或文件已损坏（仅支持 JKS v2 与 PKCS#12）: {raw}")
         }
     }
+}
+
+/// 结合具名别名与匿名私钥袋计数产出 `(可选具名列表, 选中别名, 状态提示)`：
+/// - 0 私钥：无可选，明示无私钥条目；
+/// - 仅 1 个未命名私钥（如 OpenSSL 未传 `-name`）：`selected_alias = None`，
+///   签名加载层会自动选用唯一私钥袋，不得误报「没有私钥条目」；
+/// - 仅 1 个具名私钥：自动选中该别名；
+/// - 多私钥且含未命名袋：禁止把仅有的 1 个具名袋误判为「唯一私钥」自动选中，
+///   如实提示总条目数与未命名条目数。
+pub fn resolve_keystore_enumeration(
+    entries: KeystoreAliases,
+    current: Option<&str>,
+) -> (Vec<String>, Option<String>, String) {
+    let total = entries.total_private_keys();
+    if total == 0 {
+        return (Vec::new(), None, "密钥库中没有私钥条目".into());
+    }
+    if entries.unnamed_count == 0 {
+        let selected = resolve_alias_selection(&entries.named, current);
+        let status = if entries.named.len() == 1 {
+            format!("已自动选中唯一私钥别名: {}", entries.named[0])
+        } else if selected.is_some() {
+            format!("已枚举 {} 个私钥别名", entries.named.len())
+        } else {
+            format!("{} 个私钥别名，请点选一个", entries.named.len())
+        };
+        return (entries.named, selected, status);
+    }
+    if total == 1 {
+        return (
+            Vec::new(),
+            None,
+            "已识别唯一私钥条目（未设置别名，签名时将自动选用）".into(),
+        );
+    }
+    if entries.named.is_empty() {
+        return (
+            Vec::new(),
+            None,
+            format!(
+                "密钥库含 {} 个未命名私钥条目，缺少 friendlyName 无法区分，请先为目标条目设置别名",
+                entries.unnamed_count
+            ),
+        );
+    }
+    // 多条目混合（既有具名又有未命名）：仅当既有选择仍在具名列表中才保留，不自动选中。
+    let selected = current
+        .filter(|sel| entries.named.iter().any(|alias| alias == sel))
+        .map(str::to_string);
+    let status = format!(
+        "共 {} 个私钥条目（含 {} 个未命名条目），请点选具名别名",
+        total, entries.unnamed_count
+    );
+    (entries.named, selected, status)
 }
 
 /// 枚举结果与既有选择合并：空列表无可选；唯一别名自动选中；
@@ -1364,20 +1419,13 @@ impl App {
                 self.run_state = RunState::Ready;
             }
             BgResult::Aliases(result) => match result {
-                Ok(aliases) => {
+                Ok(entries) => {
                     self.secret_error = None;
-                    self.selected_alias =
-                        resolve_alias_selection(&aliases, self.selected_alias.as_deref());
-                    self.alias_status = Some(if aliases.is_empty() {
-                        "密钥库中没有私钥条目".into()
-                    } else if aliases.len() == 1 {
-                        format!("已自动选中唯一私钥别名: {}", aliases[0])
-                    } else if self.selected_alias.is_some() {
-                        format!("已枚举 {} 个私钥别名", aliases.len())
-                    } else {
-                        format!("{} 个私钥别名，请点选一个", aliases.len())
-                    });
+                    let (aliases, selected, status) =
+                        resolve_keystore_enumeration(entries, self.selected_alias.as_deref());
                     self.aliases = aliases;
+                    self.selected_alias = selected;
+                    self.alias_status = Some(status);
                 }
                 Err(e) => {
                     self.aliases.clear();
@@ -3035,10 +3083,10 @@ mod tests {
         default_key_pass_same_as_ks, default_remember_secret, delete_profile_secrets,
         detect_package_drift, migrate_profile_secret, override_notes_between, plan_yaml_write,
         classify_keystore_error, classify_keystore_error_kind, remove_rule_from_config,
-        resolve_alias_selection, resolve_profile_identity_for_save, resolve_run_err_outcome,
-        resolve_secret_bytes, secret_store,
-        validate_annotation_name, validate_rule_pattern, RuleKind, RunState, SecretBuf,
-        SecretError, SecretSlot, SecretStore, SigningProfile, YamlWriteTarget,
+        resolve_alias_selection, resolve_keystore_enumeration, resolve_profile_identity_for_save,
+        resolve_run_err_outcome, resolve_secret_bytes, secret_store, validate_annotation_name,
+        validate_rule_pattern, KeystoreAliases, RuleKind, RunState, SecretBuf, SecretError,
+        SecretSlot, SecretStore, SigningProfile, YamlWriteTarget,
     };
     use shield_dex::rules::MethodPattern;
     use shield_runner::config::{AbiFilter, Config, OptimizeLevel, Scope};
@@ -3294,6 +3342,42 @@ mod tests {
         );
         assert_eq!(resolve_alias_selection(&names(&["a", "b"]), Some("gone")), None);
         assert_eq!(resolve_alias_selection(&names(&["a", "b"]), None), None);
+
+        // 单匿名 PKCS#12 条目：不报「没有私钥条目」，清空旧别名以便签名层自动选唯一袋。
+        let (listed, sel, status) = resolve_keystore_enumeration(
+            KeystoreAliases {
+                named: Vec::new(),
+                unnamed_count: 1,
+            },
+            Some("stale"),
+        );
+        assert!(listed.is_empty());
+        assert_eq!(sel, None);
+        assert!(status.contains("唯一私钥条目") && status.contains("自动选用"));
+
+        // 1 具名 + 1 匿名（共 2 个私钥）：禁止把唯一的具名袋误当成单条目自动选中。
+        let (listed, sel, status) = resolve_keystore_enumeration(
+            KeystoreAliases {
+                named: names(&["named-one"]),
+                unnamed_count: 1,
+            },
+            None,
+        );
+        assert_eq!(listed, names(&["named-one"]));
+        assert_eq!(sel, None);
+        assert!(status.contains("共 2 个私钥条目"));
+
+        // 多个全匿名条目：明示缺少 friendlyName 无法区分。
+        let (listed, sel, status) = resolve_keystore_enumeration(
+            KeystoreAliases {
+                named: Vec::new(),
+                unnamed_count: 2,
+            },
+            None,
+        );
+        assert!(listed.is_empty());
+        assert_eq!(sel, None);
+        assert!(status.contains("2 个未命名私钥条目"));
     }
 
     #[test]
