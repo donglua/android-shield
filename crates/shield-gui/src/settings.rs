@@ -54,7 +54,10 @@ impl Default for SigningProfile {
 /// 生成不依赖外部 UUID crate 的稳定档案 ID。
 pub fn generate_profile_id(seed_name: &str) -> String {
     use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -64,6 +67,7 @@ pub fn generate_profile_id(seed_name: &str) -> String {
     seed_name.hash(&mut hasher);
     nanos.hash(&mut hasher);
     std::process::id().hash(&mut hasher);
+    SEQ.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
     let digest = hasher.finish();
     format!("p-{digest:016x}")
 }

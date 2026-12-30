@@ -556,6 +556,28 @@ pub fn resolve_secret_bytes(
     SecretBuf::new(Vec::new())
 }
 
+/// 为待保存档案解析稳定 ID 与既有 `keychain_saved` 标记：
+/// 仅当存在同名档案时复用其 `id` 与已存标记；改名另存视为新档案，
+/// 必须分配全新 `id` 且初始未存口令，禁止回退复用上一个激活档案的 ID
+/// 导致两个档案共享同一组系统钥匙串槽位。
+pub fn resolve_profile_identity_for_save(
+    existing_profiles: &[SigningProfile],
+    target_name: &str,
+) -> (String, bool) {
+    if let Some(existing) = existing_profiles.iter().find(|p| p.name == target_name) {
+        let id = existing
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| settings::generate_profile_id(target_name));
+        (id, existing.keychain_saved)
+    } else {
+        (settings::generate_profile_id(target_name), false)
+    }
+}
+
 /// 幂等删除档案在系统钥匙串中保存的两个口令槽位。
 pub fn delete_profile_secrets(store: &dyn SecretStore, profile_id: &str) -> Result<(), String> {
     let ks = SecretSlot::KeystorePass.account(profile_id);
@@ -1831,15 +1853,10 @@ impl App {
             cx.notify();
             return;
         }
-        let existing_id = self
-            .settings
-            .signing_profiles
-            .iter()
-            .find(|p| p.name == name)
-            .and_then(|p| p.id.clone())
-            .or_else(|| self.active_profile_id.clone());
+        let (profile_id, existing_keychain_saved) =
+            resolve_profile_identity_for_save(&self.settings.signing_profiles, &name);
         let mut profile = SigningProfile {
-            id: existing_id,
+            id: Some(profile_id.clone()),
             name: name.clone(),
             mode: self.sign_mode,
             keystore: self.keystore.clone(),
@@ -1847,12 +1864,11 @@ impl App {
             pem_cert: self.pem_cert.clone(),
             pem_key: self.pem_key.clone(),
             output_dir: self.output_dir.clone(),
-            keychain_saved: self.secret_ready,
+            keychain_saved: existing_keychain_saved,
             key_pass_same_as_ks: self.key_pass_same_as_ks,
             ks_pass_env,
             key_pass_env,
         };
-        let profile_id = profile.ensure_id().to_string();
 
         // 保存时如果输入了口令且勾选了记住到钥匙串，先校验再写入。
         let typed_ks = SecretBuf::new(self.ks_pass_input.read(cx).value().as_bytes().to_vec());
@@ -1914,8 +1930,8 @@ impl App {
             }
         }
         if !self.remember_secret {
-            // 取消勾选「记住口令」保存 = 删除钥匙串既有条目，口令只留会话内存。
-            let had_saved = profile.keychain_saved || self.secret_ready;
+            // 取消勾选「记住口令」保存 = 删除该档案自身在钥匙串中的既有条目，口令只留会话内存。
+            let had_saved = profile.keychain_saved;
             match clear_saved_secret_if_unremembered(
                 self.secret_store.as_ref(),
                 &profile_id,
@@ -1923,7 +1939,6 @@ impl App {
             ) {
                 Ok(_) => {
                     profile.keychain_saved = false;
-                    self.secret_ready = false;
                     if had_saved {
                         keychain_note = "（已删除系统钥匙串中保存的口令）".into();
                     }
@@ -1934,10 +1949,17 @@ impl App {
                 }
             }
         }
+        let wrote_secret = self.remember_secret && self.sign_mode == 0 && !typed_ks.is_empty();
         drop(typed_ks);
         drop(typed_key);
 
+        let id_changed = self.active_profile_id.as_deref() != Some(profile_id.as_str());
         self.active_profile_id = Some(profile_id);
+        if !profile.keychain_saved {
+            self.secret_ready = false;
+        } else if id_changed && !wrote_secret {
+            self.refresh_secret_ready();
+        }
         self.settings.upsert_profile(profile);
         match self.settings.save() {
             Ok(_) => {
@@ -3013,7 +3035,8 @@ mod tests {
         default_key_pass_same_as_ks, default_remember_secret, delete_profile_secrets,
         detect_package_drift, migrate_profile_secret, override_notes_between, plan_yaml_write,
         classify_keystore_error, classify_keystore_error_kind, remove_rule_from_config,
-        resolve_alias_selection, resolve_run_err_outcome, resolve_secret_bytes, secret_store,
+        resolve_alias_selection, resolve_profile_identity_for_save, resolve_run_err_outcome,
+        resolve_secret_bytes, secret_store,
         validate_annotation_name, validate_rule_pattern, RuleKind, RunState, SecretBuf,
         SecretError, SecretSlot, SecretStore, SigningProfile, YamlWriteTarget,
     };
@@ -3425,5 +3448,43 @@ mod tests {
         assert_eq!(legacy.ks_pass_env.as_deref(), Some("LEGACY_KS"));
         assert!(!legacy.keychain_saved);
         assert!(ks.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn saving_under_new_profile_name_allocates_distinct_id_and_preserves_original_secret() {
+        let store = secret_store::MemorySecretStore::new();
+        let release = SigningProfile {
+            id: Some("p-release-1".into()),
+            name: "release".into(),
+            keychain_saved: true,
+            ..SigningProfile::default()
+        };
+        store
+            .set(&SecretSlot::KeystorePass.account("p-release-1"), b"rel-pw")
+            .unwrap();
+        let profiles = vec![release];
+
+        // 同名保存复用既有 ID 与 keychain_saved 状态。
+        let (same_id, same_saved) = resolve_profile_identity_for_save(&profiles, "release");
+        assert_eq!(same_id, "p-release-1");
+        assert!(same_saved);
+
+        // 改名另存必须生成全新 ID 且不继承原档案的 keychain_saved，
+        // 随后对新档案取消记住或删除都不会波及原档案钥匙串条目。
+        let (new_id, new_saved) = resolve_profile_identity_for_save(&profiles, "staging");
+        assert_ne!(new_id, "p-release-1");
+        assert!(new_id.starts_with("p-"));
+        assert!(!new_saved);
+
+        clear_saved_secret_if_unremembered(&store, &new_id, false).unwrap();
+        delete_profile_secrets(&store, &new_id).unwrap();
+        assert_eq!(
+            store
+                .get(&SecretSlot::KeystorePass.account("p-release-1"))
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"rel-pw"
+        );
     }
 }
