@@ -1,11 +1,8 @@
-//! Material Design 3 色彩角色（种子色 #1B6EF3，深/浅双主题）。
+//! 2026-12-30 定稿色彩角色：深色中性黑灰 + `#1E5DDC` 强调蓝，浅色同布局 AA 加深。
 //!
 //! 当前是否浅色由 `App::render` 按设置（深/浅/跟随系统）通过 `set_light` 写入，
 //! 取色函数据此返回对应 token，避免把 palette 穿过每个组件签名。
-//! 旧函数名映射到 MD3 角色：bg=surface、sidebar/panel=surfaceContainerLow、
-//! panel_2=surfaceContainer、inset=surfaceContainerLowest、border=outlineVariant、
-//! text=onSurface、muted=onSurfaceVariant、faint=outline、blue=primary、
-//! selected=secondaryContainer、on_blue=onPrimary（深色浅蓝底深字，严格 MD3）。
+//! 原则：底压到近黑、面板靠明度提亮分层、描边用中性透明白、品牌蓝仅作强调位。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,163 +25,171 @@ fn pick(dark: u32, light: u32) -> u32 {
 }
 
 pub fn bg() -> u32 {
-    pick(0x101318, 0xf8f9fc)
-} // surface
+    pick(0x060708, 0xf3f5f9)
+}
 
 pub fn sidebar() -> u32 {
-    pick(0x181c23, 0xf2f4f9)
-} // surfaceContainerLow
+    pick(0x0a0b0e, 0xeef1f6)
+}
 
 pub fn panel() -> u32 {
-    pick(0x181c23, 0xf2f4f9)
-} // surfaceContainerLow (Filled Card)
+    pick(0x161920, 0xffffff)
+}
 
 pub fn panel_2() -> u32 {
-    pick(0x1c2028, 0xeceff6)
-} // surfaceContainer
+    pick(0x20232b, 0xedf0f6)
+}
 
 pub fn surface_high() -> u32 {
-    pick(0x262b35, 0xe6eaf2)
-} // surfaceContainerHigh
+    pick(0x272c38, 0xe4e8f1)
+}
 
 pub fn inset() -> u32 {
-    pick(0x0b0e13, 0xffffff)
-} // surfaceContainerLowest
+    pick(0x050607, 0xf6f8fb)
+}
 
 pub fn border() -> u32 {
-    pick(0x434854, 0xc3c7d5)
-} // outlineVariant
+    pick(0x343844, 0xc9d0dd)
+}
+
+pub fn card_border() -> gpui_kit::Rgba {
+    if is_light() {
+        gpui_kit::rgba(0x1018281c)
+    } else {
+        gpui_kit::rgba(0xffffff1c)
+    }
+}
 
 pub fn outline() -> u32 {
-    pick(0x8d92a0, 0x737885)
+    pick(0x525866, 0x677082)
 }
 
 pub fn text() -> u32 {
-    pick(0xe2e5ee, 0x191c22)
-} // onSurface
+    pick(0xf2f4f8, 0x161a22)
+}
 
 pub fn muted() -> u32 {
-    pick(0xc3c7d5, 0x434854)
-} // onSurfaceVariant
+    pick(0xacb4c4, 0x454d5e)
+}
 
 pub fn faint() -> u32 {
-    pick(0x8d92a0, 0x737885)
-} // outline
+    pick(0x8891a4, 0x5d6577)
+}
 
+/// 品牌强调蓝（按钮、开关、选中描边、覆盖条主段）。
 pub fn blue() -> u32 {
-    pick(0xadc6ff, 0x1b5fd1)
-} // primary
+    pick(0x1e5ddc, 0x1e5ddc)
+}
 
+/// 浅底/深面板上作文字或图标使用的亮蓝（确保深底对比度 >= 4.5:1）。
 pub fn blue_bright() -> u32 {
-    pick(0xadc6ff, 0x1b5fd1)
-} // primary
+    pick(0x6b9cff, 0x174cb5)
+}
 
 pub fn primary_container() -> u32 {
-    pick(0x004498, 0xd8e2ff)
+    pick(0x17356e, 0xd9e5ff)
 }
 
 pub fn on_primary_container() -> u32 {
-    pick(0xd8e2ff, 0x001a43)
+    pick(0xe4edff, 0x0b2559)
 }
 
-/// 五步条/scope 选中浅底：primaryContainer 向 surface 稀释，
-/// 深色避免饱和蓝底（对齐 MD3 效果图），文字仍 onPrimaryContainer。
+/// 五步条/scope 选中浅底。
 pub fn primary_container_soft() -> u32 {
-    pick(0x1e3350, 0xd8e2ff)
+    pick(0x142442, 0xe5edff)
 }
 
 pub fn selected() -> u32 {
-    pick(0x3c475b, 0xd7e2f9)
-} // secondaryContainer
+    pick(0x272f40, 0xdde6f8)
+}
 
 pub fn on_secondary_container() -> u32 {
-    pick(0xd7e2f9, 0x101c2d)
+    pick(0xedf2fc, 0x12223f)
 }
 
 #[allow(dead_code)]
 pub fn tertiary_container() -> u32 {
-    pick(0x004d61, 0xc0ecff)
+    pick(0x0b3a4a, 0xc9effb)
 }
 
 #[allow(dead_code)]
 pub fn on_tertiary_container() -> u32 {
-    pick(0xc0ecff, 0x001f29)
+    pick(0xc9effb, 0x002633)
 }
 
 pub fn yellow() -> u32 {
-    pick(0xf7bd56, 0x8a5300)
-} // warning
+    pick(0xf0b23e, 0x875600)
+}
 
 pub fn warning_container() -> u32 {
-    pick(0x683d00, 0xffdead)
+    pick(0x36260a, 0xfff0cc)
 }
 
 pub fn on_warning_container() -> u32 {
-    pick(0xffdead, 0x2c1700)
+    pick(0xfde09f, 0x3b2400)
 }
 
 pub fn soft_text() -> u32 {
-    pick(0xc3c7d5, 0x434854)
-} // onSurfaceVariant
+    pick(0xcdd3df, 0x313847)
+}
 
 pub fn on_blue() -> u32 {
-    pick(0x002e6b, 0xffffff)
-} // onPrimary
+    pick(0xffffff, 0xffffff)
+}
 
 pub fn green() -> u32 {
-    pick(0x7fda9e, 0x176b3a)
-} // success
+    pick(0x2fbf8f, 0x127350)
+}
 
 pub fn success_container() -> u32 {
-    pick(0x00522a, 0xc8f1d5)
+    pick(0x0d2b22, 0xd1f5e6)
 }
 
 pub fn on_success_container() -> u32 {
-    pick(0xc8f1d5, 0x00210e)
+    pick(0x98ebd0, 0x073b27)
 }
 
 pub fn error() -> u32 {
-    pick(0xffb4ab, 0xba1a1a)
+    pick(0xf26076, 0xb8233e)
 }
 
 pub fn error_container() -> u32 {
-    pick(0x93000a, 0xffdad6)
+    pick(0x3d141c, 0xffe0e5)
 }
 
 pub fn on_error_container() -> u32 {
-    pick(0xffdad6, 0x410002)
+    pick(0xffcbd2, 0x4f0815)
 }
 
 pub fn info() -> u32 {
-    pick(0x93ccff, 0x006399)
+    pick(0x78b8ff, 0x0f5c99)
 }
 
 pub fn ring_track() -> u32 {
-    pick(0x434854, 0xe1e4ee)
-} // surfaceVariant
+    pick(0x272c38, 0xdde2ec)
+}
 
 pub fn disabled_blue() -> u32 {
-    pick(0x313743, 0xe0e5ee)
-} // surfaceContainerHighest
+    pick(0x20232b, 0xe3e7ef)
+}
 
 pub fn toggle_disabled() -> u32 {
-    pick(0x262b35, 0xe6eaf2)
-} // surfaceContainerHigh
+    pick(0x20232b, 0xe3e7ef)
+}
 
 pub fn toggle_off() -> u32 {
-    pick(0x262b35, 0xe6eaf2)
-} // surfaceContainerHigh
+    pick(0x272c38, 0xdde2ec)
+}
 
 pub fn knob_disabled() -> u32 {
-    pick(0x8d92a0, 0x737885)
-} // outline
+    pick(0x636b7c, 0x868e9f)
+}
 
 pub fn rgba_pick(color: u32, alpha: u32) -> gpui_kit::Rgba {
     gpui_kit::rgba((color << 8) | alpha)
 }
 
-/// MD3 state layer：把 overlay 按 alpha 混入底色（hover 8% / focus·pressed 10%）。
-/// 纯 u32 sRGB 混合，不假设 Hsla 字段公开。
+/// state layer：把 overlay 按 alpha 混入底色（hover 8% / focus·pressed 10%）。
 pub fn state_layer(base: u32, overlay: u32, alpha: f32) -> u32 {
     let a = alpha.clamp(0.0, 1.0);
     let mix = |shift: u32| {
@@ -224,22 +229,41 @@ mod md3_tests {
     fn wcag_aa_contrast_both_themes() {
         // (前景, 背景) 深/浅成对：正文与语义色须 >= 4.5:1。
         let pairs = [
-            (0xe2e5ee, 0x101318),
-            (0x191c22, 0xf8f9fc),
-            (0x002e6b, 0xadc6ff),
-            (0xffffff, 0x1b5fd1),
-            (0xc3c7d5, 0x181c23),
-            (0x434854, 0xf2f4f9),
-            (0xf7bd56, 0x0b0e13),
-            (0x8a5300, 0xffffff),
-            (0xd8e2ff, 0x1e3350),
-            (0x001a43, 0xd8e2ff),
-            (0xd7e2f9, 0x3c475b),
-            (0x101c2d, 0xd7e2f9),
-            (0xffb4ab, 0x0b0e13),
-            (0xba1a1a, 0xffffff),
-            (0x7fda9e, 0x181c23),
-            (0x176b3a, 0xf2f4f9),
+            // 深色主文本 / 次文本 / 弱文本
+            (0xf2f4f8, 0x060708),
+            (0xf2f4f8, 0x161920),
+            (0xacb4c4, 0x161920),
+            (0xacb4c4, 0x20232b),
+            (0x8891a4, 0x161920),
+            // 浅色主文本 / 次文本 / 弱文本
+            (0x161a22, 0xf3f5f9),
+            (0x161a22, 0xffffff),
+            (0x454d5e, 0xffffff),
+            (0x5d6577, 0xffffff),
+            // 主按钮
+            (0xffffff, 0x1e5ddc),
+            // 容器配对
+            (0xe4edff, 0x142442),
+            (0x0b2559, 0xe5edff),
+            (0xedf2fc, 0x272f40),
+            (0x12223f, 0xdde6f8),
+            // 语义色
+            (0x2fbf8f, 0x050607),
+            (0x127350, 0xf6f8fb),
+            (0xf0b23e, 0x050607),
+            (0x875600, 0xf6f8fb),
+            (0xf26076, 0x050607),
+            (0xb8233e, 0xf6f8fb),
+            // 告警与成功容器
+            (0xfde09f, 0x36260a),
+            (0x3b2400, 0xfff0cc),
+            (0x98ebd0, 0x0d2b22),
+            (0x073b27, 0xd1f5e6),
+            (0xffcbd2, 0x3d141c),
+            (0x4f0815, 0xffe0e5),
+            // 亮蓝文本
+            (0x6b9cff, 0x161920),
+            (0x174cb5, 0xffffff),
         ];
         for (fg, bg) in pairs {
             assert!(
@@ -252,11 +276,11 @@ mod md3_tests {
 
     #[test]
     fn state_layer_blends_monotonically() {
-        let base = 0x181c23;
-        let hover = state_layer(base, 0xe2e5ee, 0.08);
-        let pressed = state_layer(base, 0xe2e5ee, 0.10);
-        assert_eq!(state_layer(base, 0xe2e5ee, 0.0), base);
-        assert_eq!(state_layer(base, 0xe2e5ee, 1.0), 0xe2e5ee);
+        let base = 0x20232b;
+        let hover = state_layer(base, 0xf2f4f8, 0.08);
+        let pressed = state_layer(base, 0xf2f4f8, 0.10);
+        assert_eq!(state_layer(base, 0xf2f4f8, 0.0), base);
+        assert_eq!(state_layer(base, 0xf2f4f8, 1.0), 0xf2f4f8);
         assert!(hover > base && pressed > hover);
     }
 
@@ -264,9 +288,9 @@ mod md3_tests {
     fn set_light_switches_tokens() {
         set_light(true);
         assert!(is_light());
-        assert_eq!(bg(), 0xf8f9fc);
+        assert_eq!(bg(), 0xf3f5f9);
         set_light(false);
         assert!(!is_light());
-        assert_eq!(bg(), 0x101318);
+        assert_eq!(bg(), 0x060708);
     }
 }

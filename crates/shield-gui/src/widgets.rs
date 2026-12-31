@@ -171,13 +171,74 @@ pub fn path_field(
 }
 
 pub fn card() -> Div {
-    // MD3 Filled Card：surfaceContainerLow + outlineVariant，L0 无阴影。
+    // 2026-12-30 定稿卡片：提亮中性面板 + 中性透明白描边。
     div()
-        .rounded(px(12.))
+        .rounded(px(10.))
         .border_1()
-        .border_color(rgb(theme::border()))
+        .border_color(theme::card_border())
         .bg(rgb(theme::panel()))
         .p(px(10.))
+}
+
+/// 分段选择器（用于 `裁剪模式 (optimize)`、`签名类型` 等 2-3 项互斥选项）。
+pub fn segmented_control<const N: usize>(
+    id_prefix: &'static str,
+    labels: [&'static str; N],
+    selected_idx: usize,
+    disabled: bool,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let cb = std::rc::Rc::new(on_select);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .p(px(2.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(theme::card_border())
+        .bg(rgb(theme::inset()))
+        .gap(px(2.))
+        .children(labels.into_iter().enumerate().map(|(i, label)| {
+            let sel = i == selected_idx;
+            let cb = cb.clone();
+            div()
+                .id(SharedString::from(format!("{id_prefix}-{i}")))
+                .px(px(9.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .text_size(px(11.))
+                .font_weight(if sel {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .bg(rgb(if sel {
+                    if disabled {
+                        theme::disabled_blue()
+                    } else {
+                        theme::blue()
+                    }
+                } else {
+                    theme::inset()
+                }))
+                .text_color(rgb(if disabled {
+                    theme::faint()
+                } else if sel {
+                    theme::on_blue()
+                } else {
+                    theme::muted()
+                }))
+                .when(!disabled, |d| {
+                    d.cursor_pointer()
+                        .when(!sel, |h| {
+                            h.hover(|s| s.bg(rgb(theme::panel_2())))
+                        })
+                        .on_click(move |_, window, cx| cb(i, window, cx))
+                })
+                .child(label)
+        }))
 }
 
 pub fn toggle(on: bool, disabled: bool) -> Div {
@@ -225,13 +286,13 @@ pub fn toggle(on: bool, disabled: bool) -> Div {
 
 pub fn badge(text: &str, color: u32, bg: u32) -> Div {
     div()
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(8.))
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(6.))
         .border_1()
-        .border_color(theme::rgba_pick(theme::border(), 0x80))
+        .border_color(theme::card_border())
         .bg(rgb(bg))
-        .text_size(px(12.))
+        .text_size(px(11.))
         .text_color(rgb(color))
         .child(text.to_string())
 }
