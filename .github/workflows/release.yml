@@ -31,9 +31,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      - name: Read pinned Rust toolchain channel
+        id: rust-toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies and build artifacts
@@ -69,9 +77,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      - name: Read pinned Rust toolchain channel
+        id: rust-toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: clippy
           targets: aarch64-apple-darwin
 
       - name: Cache Cargo dependencies and build artifacts
