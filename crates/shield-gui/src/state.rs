@@ -152,10 +152,6 @@ pub enum BgResult {
     },
     Aliases(Result<KeystoreAliases, String>),
     Diagnostics(Vec<(u8, String)>),
-    Report {
-        lines: Vec<String>,
-        log: (bool, String),
-    },
 }
 
 pub enum GuiEvent {
@@ -243,8 +239,6 @@ pub struct App {
     pub applied_light: Option<bool>,
     /// 配置检查诊断：(0 通过 / 1 警告 / 2 错误, 文案)。
     pub diagnostics: Vec<(u8, String)>,
-    /// 查看报告解析出的三桶摘要行。
-    pub report_lines: Vec<String>,
     pub rules_drawer_open: bool,
     pub rules_draft: RuleDraft,
     pub inspect: InspectState,
@@ -286,6 +280,28 @@ pub fn baseline_config_from(yaml_config: Option<&Config>, settings: &GuiSettings
             ..Config::default()
         },
     }
+}
+
+pub fn resolve_dist_dir(dist_root: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let bridge_candidates = [
+        dist_root.join("bridge").join("vmp-bridge.dex"),
+        dist_root.join("vmp-bridge.dex"),
+    ];
+    let bridge = bridge_candidates.into_iter().find(|p| p.is_file());
+
+    let native_candidates = [dist_root.join("native"), dist_root.to_path_buf()];
+    let native = native_candidates.into_iter().find(|dir| {
+        dir.is_dir()
+            && std::fs::read_dir(dir)
+                .ok()
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .any(|entry| entry.path().join("libshield.so").is_file())
+                })
+                .unwrap_or(false)
+    });
+    (bridge, native)
 }
 
 pub fn override_notes_between(baseline: &Config, working: &Config) -> Vec<&'static str> {
@@ -1111,7 +1127,6 @@ impl App {
             allow_immediate_close: false,
             applied_light: None,
             diagnostics: Vec::new(),
-            report_lines: Vec::new(),
             rules_drawer_open: false,
             rules_draft: RuleDraft {
                 include_input: rule_include_input,
@@ -1165,6 +1180,76 @@ impl App {
             .scope
             .map(scope_to_index)
             .unwrap_or(self.settings.default_scope)
+    }
+
+    pub fn optimize_index(&self) -> usize {
+        match self.working_config.optimize {
+            OptimizeLevel::Off => 0,
+            OptimizeLevel::Strict => 1,
+            OptimizeLevel::Conservative => 2,
+        }
+    }
+
+    pub fn set_optimize_index(&mut self, idx: usize) {
+        self.working_config.optimize = match idx {
+            1 => OptimizeLevel::Strict,
+            2 => OptimizeLevel::Conservative,
+            _ => OptimizeLevel::Off,
+        };
+    }
+
+    pub fn reset_to_config_view(&mut self, cx: &mut Context<Self>) {
+        if self.is_form_locked() {
+            return;
+        }
+        self.run_state = if self.apk.is_some() {
+            RunState::Ready
+        } else {
+            RunState::Empty
+        };
+        self.current_step = None;
+        cx.notify();
+    }
+
+    pub fn copy_text_with_toast(&mut self, text: String, toast: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast(toast, cx);
+    }
+
+    pub fn export_report_json(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = &self.last_report else {
+            self.show_toast("暂无可导出的报告", cx);
+            return;
+        };
+        let json = shield_runner::pipeline::report_json(report);
+        let default_dir = self
+            .output_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .or_else(|| self.output_dir.clone())
+            .or_else(|| {
+                self.apk
+                    .as_ref()
+                    .and_then(|(p, _)| p.parent().map(|d| d.to_path_buf()))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        let rx = cx.prompt_for_new_path(&default_dir, Some("report.json"));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(dest))) = rx.await {
+                let res = std::fs::write(&dest, json.as_bytes());
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(()) => {
+                        app.log(false, format!("已导出 report.json: {}", dest.display()));
+                        app.show_toast("已导出 report.json", cx);
+                    }
+                    Err(e) => {
+                        app.log(true, format!("导出 report.json 失败: {e}"));
+                        app.show_toast("导出失败", cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn sync_idle_state(&mut self) {
@@ -1580,10 +1665,6 @@ impl App {
                 );
                 self.diagnostics = d;
             }
-            BgResult::Report { lines, log } => {
-                self.report_lines = lines;
-                self.log(log.0, log.1);
-            }
         }
     }
 
@@ -1722,6 +1803,56 @@ impl App {
                 false
             }
         }
+    }
+
+    pub fn use_embedded_runtime(&mut self, cx: &mut Context<Self>) {
+        self.settings_draft.bridge_dex = None;
+        self.settings_draft.native_lib_dir = None;
+        self.settings_draft.auto_detect_dist = true;
+        self.settings_status = Some("已切换为内嵌默认运行时，点击「保存设置」后生效".into());
+        cx.notify();
+    }
+
+    pub fn pick_dist_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择自备 dist 运行时目录（含 bridge/vmp-bridge.dex 与 native/）".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let abs = settings::absolutize(&path);
+                    let (bridge, native) = resolve_dist_dir(&abs);
+                    let _ = this.update(cx, |app, cx| {
+                        let mut parts = Vec::new();
+                        if let Some(b) = bridge {
+                            parts.push(format!("桥接 DEX: {}", backend::file_name(&b)));
+                            app.settings_draft.bridge_dex = Some(b);
+                        }
+                        if let Some(n) = native {
+                            parts.push(format!("native 目录: {}", backend::file_name(&n)));
+                            app.settings_draft.native_lib_dir = Some(n);
+                        }
+                        if parts.is_empty() {
+                            app.settings_status = Some(format!(
+                                "在 {} 下未发现 vmp-bridge.dex 或 native/libshield.so",
+                                abs.display()
+                            ));
+                        } else {
+                            app.settings_draft.auto_detect_dist = false;
+                            app.settings_status = Some(format!(
+                                "已填入 {}，点击「保存设置」后生效",
+                                parts.join(" · ")
+                            ));
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn pick_settings_path(&mut self, kind: &'static str, cx: &mut Context<Self>) {
@@ -2178,6 +2309,16 @@ impl App {
         cx.notify();
     }
 
+    pub fn new_pem_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_profile(window, cx);
+        if self.is_form_locked() {
+            return;
+        }
+        self.sign_mode = 1;
+        self.profile_status = Some("导入 PEM 证书与私钥：选择文件并填写档案名后保存".into());
+        cx.notify();
+    }
+
     pub fn delete_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_form_locked() {
             return;
@@ -2578,41 +2719,6 @@ impl App {
         };
         self.run_bg("配置检查中…", cx, move || {
             BgResult::Diagnostics(backend::compute_diagnostics(&snapshot))
-        });
-    }
-
-    /// 查看报告：后台读取输出目录旁的 report.json，展示三桶摘要。
-    pub fn view_report(&mut self, cx: &mut Context<Self>) {
-        let candidates: Vec<PathBuf> = [
-            self.output_path
-                .as_ref()
-                .and_then(|p| p.parent().map(|d| d.join("report.json"))),
-            self.apk
-                .as_ref()
-                .and_then(|(p, _)| p.parent().map(|d| d.join("report.json"))),
-            self.output_dir.as_ref().map(|d| d.join("report.json")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        self.run_bg("读取报告中…", cx, move || {
-            let found = candidates.iter().find(|p| p.is_file());
-            match found {
-                Some(path) => match std::fs::read_to_string(path) {
-                    Ok(text) => BgResult::Report {
-                        lines: backend::summarize_report_json(&text),
-                        log: (false, format!("已读取报告: {}", path.display())),
-                    },
-                    Err(e) => BgResult::Report {
-                        lines: vec![format!("报告读取失败: {e}")],
-                        log: (true, format!("报告读取失败: {e}")),
-                    },
-                },
-                None => BgResult::Report {
-                    lines: vec!["未找到 report.json：先完成一次加固并开启自动导出".into()],
-                    log: (true, "未找到 report.json".into()),
-                },
-            }
         });
     }
 
